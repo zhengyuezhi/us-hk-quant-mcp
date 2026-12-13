@@ -16,12 +16,12 @@ async def health_check(request):
 
 
 def _normalize_ticker(ticker: str) -> str:
-    """统一股票代码格式，自动补齐港股 4 位代码（如 700.HK -> 0700.HK）。"""
+    """统一股票代码格式，自动将港股代码规范为 Yahoo Finance 要求的 4 位数字（如 700.HK -> 0700.HK，06166.HK -> 6166.HK）。"""
     ticker_clean = ticker.strip().upper()
     if ticker_clean.endswith(".HK"):
         code = ticker_clean.split(".")[0]
-        if code.isdigit() and len(code) < 4:
-            ticker_clean = f"{code.zfill(4)}.HK"
+        if code.isdigit():
+            ticker_clean = f"{str(int(code)).zfill(4)}.HK"
     return ticker_clean
 
 
@@ -69,7 +69,7 @@ def _calc_metrics(ret_series: pd.Series, equity_series: pd.Series) -> dict:
 
 @mcp.tool()
 def get_stock_snapshot(ticker: str) -> dict:
-    """获取任意美股或港股的最新行情快照与核心估值指标（如 NVDA、0700.HK）。"""
+    """获取任意美股或港股的最新行情快照与核心估值指标（如 NVDA、0700.HK、06166.HK）。"""
     ticker_clean = _normalize_ticker(ticker)
     t = yf.Ticker(ticker_clean)
 
@@ -131,7 +131,6 @@ def get_technical_and_risk_profile(ticker: str, period: str = "1y") -> dict:
     low = df["Low"]
     last_price = float(close.iloc[-1])
 
-    # 1. 均线系统
     ma20 = float(close.rolling(20).mean().iloc[-1]) if len(close) >= 20 else None
     ma60 = float(close.rolling(60).mean().iloc[-1]) if len(close) >= 60 else None
     ma200 = float(close.rolling(200).mean().iloc[-1]) if len(close) >= 200 else None
@@ -148,11 +147,9 @@ def get_technical_and_risk_profile(ticker: str, period: str = "1y") -> dict:
     else:
         trend = "数据不足以判断完整长短期排列"
 
-    # 2. RSI(14)
     rsi_val = float(_calc_rsi(close, 14).iloc[-1])
     rsi_state = "超买 (>70)" if rsi_val > 70 else ("超卖 (<30)" if rsi_val < 30 else "中性区间")
 
-    # 3. MACD (12, 26, 9)
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
     dif = ema12 - ema26
@@ -160,14 +157,12 @@ def get_technical_and_risk_profile(ticker: str, period: str = "1y") -> dict:
     hist = (dif - dea) * 2
     macd_state = "多头 (DIF > DEA)" if float(dif.iloc[-1]) > float(dea.iloc[-1]) else "空头 (DIF < DEA)"
 
-    # 4. 布林带 (20, 2)
     bb_mid = close.rolling(20).mean()
     bb_std = close.rolling(20).std()
     bb_upper = float((bb_mid + 2 * bb_std).iloc[-1])
     bb_lower = float((bb_mid - 2 * bb_std).iloc[-1])
     bb_pos = (last_price - bb_lower) / (bb_upper - bb_lower) if (bb_upper - bb_lower) != 0 else 0.5
 
-    # 5. ATR(14) 与止损参考
     tr = pd.concat([
         high - low,
         (high - close.shift(1)).abs(),
@@ -176,7 +171,6 @@ def get_technical_and_risk_profile(ticker: str, period: str = "1y") -> dict:
     atr14 = float(tr.rolling(14).mean().iloc[-1])
     atr_pct = (atr14 / last_price) * 100
 
-    # 6. 风险与 Beta
     aligned = pd.DataFrame({"ret": close.pct_change(), "bench": bench_close.pct_change()}).dropna()
     ann_vol = float(aligned["ret"].std() * np.sqrt(252) * 100)
     cov = float(aligned["ret"].cov(aligned["bench"]))
