@@ -1,8 +1,10 @@
 import os
+import uvicorn
 import yfinance as yf
 import pandas as pd
 import numpy as np
 from fastmcp import FastMCP
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
 mcp = FastMCP("US-HK Quant Backtester")
@@ -11,6 +13,16 @@ mcp = FastMCP("US-HK Quant Backtester")
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(request):
     return JSONResponse({"status": "ok"})
+
+
+def _normalize_ticker(ticker: str) -> str:
+    """统一股票代码格式，自动补齐港股 4 位代码（如 700.HK -> 0700.HK）。"""
+    ticker_clean = ticker.strip().upper()
+    if ticker_clean.endswith(".HK"):
+        code = ticker_clean.split(".")[0]
+        if code.isdigit() and len(code) < 4:
+            ticker_clean = f"{code.zfill(4)}.HK"
+    return ticker_clean
 
 
 def _get_close_series(symbol: str, period: str) -> pd.Series:
@@ -44,17 +56,8 @@ def backtest_ma_strategy(
     fee_rate: float = 0.001,
     benchmark: str = "AUTO",
 ) -> dict:
-    """
-    对任意美股或港股运行双均线量化回测，并返回年化收益、夏普比率、最大回撤及基准对比。
-    参数:
-    - ticker: 股票代码，如 NVDA、AAPL、0700.HK、9988.HK
-    - period: 回测区间，支持 1y、2y、3y、5y、10y
-    - fast_ma: 短期均线天数（默认 20）
-    - slow_ma: 长期均线天数（默认 60）
-    - fee_rate: 单边手续费与滑点（默认 0.001 即 0.1%）
-    - benchmark: 基准指数，默认 AUTO（港股自动匹配 ^HSI，美股自动匹配 SPY）
-    """
-    ticker_clean = ticker.strip().upper()
+    """对任意美股或港股运行双均线量化回测，返回年化收益、夏普比率、最大回撤及基准对比。"""
+    ticker_clean = _normalize_ticker(ticker)
     bench_symbol = ("^HSI" if ticker_clean.endswith(".HK") else "SPY") if benchmark == "AUTO" else benchmark
 
     price = _get_close_series(ticker_clean, period)
@@ -92,22 +95,71 @@ def backtest_ma_strategy(
 @mcp.tool()
 def get_stock_snapshot(ticker: str) -> dict:
     """获取任意美股或港股的最新行情快照与核心估值指标（如 NVDA、0700.HK）。"""
-    ticker_clean = ticker.strip().upper()
-    info = yf.Ticker(ticker_clean).info
+    ticker_clean = _normalize_ticker(ticker)
+    t = yf.Ticker(ticker_clean)
+
+    # 1. 优先读 fast_info（Render 云端 IP 最稳）
+    fi = {}
+    try:
+        fast = t.fast_info
+        fi = {
+            "currency": fast.get("currency"),
+            "current_price": fast.get("lastPrice"),
+            "market_cap": fast.get("marketCap"),
+            "52w_high": fast.get("yearHigh"),
+            "52w_low": fast.get("yearLow"),
+        }
+    except Exception:
+        pass
+
+    # 2. 如果 fast_info 没拿到价格，用最近 5 天 K 线兜底
+    if not fi.get("current_price"):
+        try:
+            hist = t.history(period="5d")
+            if not hist.empty:
+                fi["current_price"] = round(float(hist["Close"].iloc[-1]), 2)
+        except Exception:
+            pass
+
+    # 3. 尝试补齐 PE、名称、股息率（被 Yahoo 限流时不报错，返回 None）
+    info = {}
+    try:
+        info = t.info or {}
+    except Exception:
+        pass
+
     return {
         "ticker": ticker_clean,
-        "name": info.get("shortName"),
-        "currency": info.get("currency"),
-        "current_price": info.get("currentPrice") or info.get("regularMarketPrice"),
-        "market_cap": info.get("marketCap"),
+        "name": info.get("shortName") or ticker_clean,
+        "currency": fi.get("currency") or info.get("currency"),
+        "current_price": fi.get("current_price") or info.get("currentPrice") or info.get("regularMarketPrice"),
+        "market_cap": fi.get("market_cap") or info.get("marketCap"),
         "trailing_pe": info.get("trailingPE"),
         "forward_pe": info.get("forwardPE"),
-        "52w_high": info.get("fiftyTwoWeekHigh"),
-        "52w_low": info.get("fiftyTwoWeekLow"),
+        "52w_high": fi.get("52w_high") or info.get("fiftyTwoWeekHigh"),
+        "52w_low": fi.get("52w_low") or info.get("fiftyTwoWeekLow"),
         "dividend_yield": info.get("dividendYield"),
     }
 
 
+class APIKeyMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        if request.url.path == "/health":
+            return await call_next(request)
+
+        expected_key = os.environ.get("MCP_API_KEY", "").strip()
+        if expected_key:
+            auth_header = request.headers.get("authorization", "")
+            api_key_header = request.headers.get("x-api-key", "")
+            token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+            if token != expected_key and api_key_header.strip() != expected_key:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+        return await call_next(request)
+
+
 if __name__ == "__main__":
+    app = mcp.http_app(path="/mcp")
+    app.add_middleware(APIKeyMiddleware)
     port = int(os.environ.get("PORT", 8000))
-    mcp.run(transport="http", host="0.0.0.0", port=port)
+    uvicorn.run(app, host="0.0.0.0", port=port)
