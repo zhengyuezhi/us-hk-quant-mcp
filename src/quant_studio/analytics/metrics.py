@@ -1,6 +1,10 @@
+from __future__ import annotations
+from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
-from quant_studio.engine.models import TradeRecord
+
+if TYPE_CHECKING:
+    from quant_studio.engine.models import TradeRecord
 
 
 def compute_performance_metrics(
