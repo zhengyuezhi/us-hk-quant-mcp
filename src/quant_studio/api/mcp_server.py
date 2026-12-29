@@ -8,11 +8,12 @@ from starlette.responses import JSONResponse
 from quant_studio.analyzer.profiler import StockAnalyzer
 from quant_studio.analytics.optimizer import StrategyOptimizer
 from quant_studio.analytics.risk import PortfolioRiskAnalyzer
-from quant_studio.config.markets import get_market_rule, normalize_ticker
+from quant_studio.config.markets import normalize_ticker
 from quant_studio.config.settings import get_settings
 from quant_studio.data.cache import MarketDataService
 from quant_studio.engine.backtester import BacktestEngine
 from quant_studio.engine.models import BacktestConfig
+from quant_studio.recommender.engine import RiskProfile, StockRecommender
 from quant_studio.screener.engine import PRESET_SCREENER_CONFIGS, ScreenerEngine
 from quant_studio.screener.universe import UniverseManager
 from quant_studio.strategies.base import StrategyRegistry
@@ -24,6 +25,7 @@ screener = ScreenerEngine(data_service=data_service)
 backtester = BacktestEngine()
 optimizer = StrategyOptimizer(backtester=backtester)
 risk_analyzer = PortfolioRiskAnalyzer(data_service=data_service)
+recommender = StockRecommender(data_service=data_service)
 
 
 @mcp.custom_route("/health", methods=["GET"])
@@ -155,6 +157,24 @@ def analyze_portfolio_risk(tickers: str, period: str = "2y") -> dict:
         "portfolio_inv_vol_ann_vol_pct": res["portfolio_inv_vol_ann_vol_pct"],
         "portfolio_eq_weight_ann_vol_pct": res["portfolio_eq_weight_ann_vol_pct"],
     }
+
+
+@mcp.tool()
+def recommend_stocks(
+    universe: str = "ALL_US",
+    risk_profile: str = "balanced",
+    custom_tickers: str = "",
+    top_n: int = 5,
+) -> dict:
+    """
+    量化智能荐股与交易计划工具：按风险偏好对股票池并发体检打分，输出 Top N 推荐理由、2xATR 止损位、2R 目标价与仓位上限。
+    universe 可选: US_TECH_CORE, US_SEMICONDUCTORS, HK_HSTECH_CORE, HK_HIGH_DIVIDEND, ALL_US, ALL_HK
+    risk_profile 可选: conservative (稳健低波), balanced (平衡趋势), aggressive (积极波段)
+    """
+    profile = RiskProfile(risk_profile.strip().lower())
+    custom_list = [x.strip() for x in custom_tickers.split(",") if x.strip()] if custom_tickers else None
+    tickers = UniverseManager.resolve(universe_name=universe if universe else None, custom_tickers=custom_list)
+    return recommender.recommend(tickers, risk_profile=profile, period="1y", top_n=top_n).model_dump()
 
 
 class APIKeyMiddleware(BaseHTTPMiddleware):
