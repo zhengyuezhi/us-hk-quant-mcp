@@ -12,6 +12,24 @@ from quant_studio.data.watchlist import add_hk_watchlist, load_hk_watchlist, rem
 st.set_page_config(page_title="个股多维体检", page_icon="🩺", layout="wide")
 st.title("🩺 个股多维度量化体检（量价 + 官方财报 + 港股筹码）")
 
+with st.sidebar:
+    st.subheader("🇭🇰 港股盘后同步自选池")
+    hk_wl = load_hk_watchlist()
+    st.caption(f"当前共 {len(hk_wl)} 只（每日 18:30 自动抓沽空与南向）")
+
+    new_hk = st.text_input("添加港股代码（如 09988 或 01211）", value="", key="add_hk_input")
+    if st.button("➕ 加入自选池", width="stretch") and new_hk.strip():
+        ok, msg = add_hk_watchlist(new_hk)
+        (st.success if ok else st.warning)(msg)
+        st.rerun()
+
+    if hk_wl:
+        del_hk = st.selectbox("已有自选股", hk_wl, key="del_hk_select")
+        if st.button("🗑️ 移出自选池", width="stretch"):
+            ok, msg = remove_hk_watchlist(del_hk)
+            (st.success if ok else st.warning)(msg)
+            st.rerun()
+
 
 def _fmt(val, suffix: str = "") -> str:
     return f"{val}{suffix}" if val is not None else "N/A"
