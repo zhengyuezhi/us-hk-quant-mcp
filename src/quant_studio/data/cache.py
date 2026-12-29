@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import logging
 import os
 import random
@@ -7,21 +8,28 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
+import requests
 import yfinance as yf
 
 from quant_studio.config.markets import normalize_ticker
+from quant_studio.ops.health_monitor import ProviderHealthMonitor
 
 logger = logging.getLogger(__name__)
 
-_COLD_TTL_SEC = 6 * 3600       # 历史底座缓存 6 小时
-_HOT_INTRADAY_TTL_SEC = 45     # 盘中短周期尾部缓存 45 秒
-_HOT_DAILY_TTL_SEC = 300       # 日线热缓存 5 分钟
+_COLD_TTL_SEC = 6 * 3600
+_HOT_INTRADAY_TTL_SEC = 45
+_HOT_DAILY_TTL_SEC = 300
+_YF_COOLDOWN_SEC = 180  # Yahoo 触发 401/429 后熔断冷却 3 分钟，自动切热备
 _INTRADAY_INTERVALS = {"1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h"}
 _DISK_CACHE_DIR = Path(os.getenv("QS_DISK_CACHE_DIR", "/tmp/qs_ohlcv_cache"))
 _DISK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+try:
+    import akshare as _ak  # type: ignore
+except Exception:
+    _ak = None
 
 
 @dataclass
@@ -39,11 +47,12 @@ class DataHealthReport:
 
 
 class MarketDataService:
-    """支持冷热增量拼接、429 退避、磁盘兜底与数据质量门禁的行情服务。"""
+    """支持冷热增量拼接、Yahoo 401/429 冷却熔断、Stooq/AkShare 热备与数据质量门禁。"""
 
     _mem_cache: dict[tuple[str, str, str], tuple[float, pd.DataFrame]] = {}
+    _yf_cooldown_until: float = 0.0
 
-    def __init__(self, max_retries: int = 3, base_backoff: float = 0.8) -> None:
+    def __init__(self, max_retries: int = 2, base_backoff: float = 0.8) -> None:
         self.max_retries = max_retries
         self.base_backoff = base_backoff
 
@@ -53,7 +62,7 @@ class MarketDataService:
         return _DISK_CACHE_DIR / f"{safe_sym}__{period}__{interval}.csv"
 
     @staticmethod
-    def _normalize_yf_df(df: pd.DataFrame) -> pd.DataFrame:
+    def _normalize_df(df: pd.DataFrame) -> pd.DataFrame:
         if df is None or df.empty:
             return pd.DataFrame()
         out = df.copy()
@@ -61,11 +70,33 @@ class MarketDataService:
             out.columns = [c[0] for c in out.columns]
         req = ["Open", "High", "Low", "Close", "Volume"]
         keep = [c for c in req if c in out.columns]
+        if "Close" not in keep:
+            return pd.DataFrame()
         out = out[keep].dropna(subset=["Close"])
         out = out[~out.index.duplicated(keep="last")].sort_index()
         return out
 
-    def _download_raw(self, ticker: str, period: str, interval: str) -> pd.DataFrame:
+    @staticmethod
+    def _to_stooq_symbol(ticker: str) -> str:
+        sym = ticker.strip().upper()
+        if sym.endswith(".HK"):
+            num = sym[:-3].lstrip("0") or "0"
+            return f"{num}.hk"
+        if sym.startswith("^"):
+            return sym.lower()
+        return f"{sym.lower()}.us"
+
+    @staticmethod
+    def _period_to_days(period: str) -> int:
+        p = (period or "1y").lower().strip()
+        mapping = {"5d": 10, "1mo": 35, "3mo": 100, "60d": 65, "6mo": 190, "1y": 370, "2y": 740, "5y": 1850}
+        return mapping.get(p, 370)
+
+    def _download_yfinance(self, ticker: str, period: str, interval: str) -> pd.DataFrame:
+        if time.time() < self._yf_cooldown_until:
+            raise RuntimeError("yfinance 处于 401/429 冷却期，已自动路由至热备源")
+
+        t0 = time.perf_counter()
         last_exc: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
@@ -77,45 +108,101 @@ class MarketDataService:
                     progress=False,
                     threads=False,
                 )
-                df = self._normalize_yf_df(raw)
+                df = self._normalize_df(raw)
                 if not df.empty:
+                    ProviderHealthMonitor.record("yfinance", ok=True, latency_ms=(time.perf_counter() - t0) * 1000)
                     return df
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc).lower()
-                is_rate_limit = "429" in msg or "too many requests" in msg or "timed out" in msg
-                wait_s = self.base_backoff * (2 ** (attempt - 1)) + random.uniform(0.1, 0.4)
-                logger.warning(
-                    "yfinance拉取异常 (%s %s/%s) 第%d次: %s; 退避 %.2fs",
-                    ticker,
-                    period,
-                    interval,
-                    attempt,
-                    exc,
-                    wait_s,
-                )
-                if attempt < self.max_retries and is_rate_limit:
-                    time.sleep(wait_s)
-                elif attempt < self.max_retries:
-                    time.sleep(0.4)
+                if any(k in msg for k in ("401", "invalid crumb", "429", "too many requests")):
+                    MarketDataService._yf_cooldown_until = time.time() + _YF_COOLDOWN_SEC
+                    ProviderHealthMonitor.record(
+                        "yfinance",
+                        ok=False,
+                        latency_ms=(time.perf_counter() - t0) * 1000,
+                        degraded=True,
+                        error=str(exc),
+                    )
+                    raise
+                if attempt < self.max_retries:
+                    time.sleep(self.base_backoff * attempt + random.uniform(0.1, 0.3))
+
+        ProviderHealthMonitor.record(
+            "yfinance",
+            ok=False,
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            error=str(last_exc or "empty dataframe"),
+        )
         if last_exc:
             raise last_exc
         return pd.DataFrame()
 
+    def _download_stooq_daily(self, ticker: str, period: str) -> pd.DataFrame:
+        t0 = time.perf_counter()
+        stooq_sym = self._to_stooq_symbol(ticker)
+        url = f"https://stooq.com/q/d/l/?s={stooq_sym}&i=d"
+        try:
+            resp = requests.get(url, timeout=6.0, headers={"User-Agent": "QuantStudioPro/2.0"})
+            resp.raise_for_status()
+            if "No data" in resp.text or len(resp.text) < 40:
+                raise ValueError(f"Stooq 无数据: {stooq_sym}")
+            raw = pd.read_csv(io.StringIO(resp.text), parse_dates=["Date"]).set_index("Date")
+            df = self._normalize_df(raw)
+            if not df.empty:
+                cutoff = pd.Timestamp.now() - pd.Timedelta(days=self._period_to_days(period))
+                df = df[df.index >= cutoff]
+                ProviderHealthMonitor.record("stooq", ok=True, latency_ms=(time.perf_counter() - t0) * 1000)
+                return df
+        except Exception as exc:
+            ProviderHealthMonitor.record("stooq", ok=False, latency_ms=(time.perf_counter() - t0) * 1000, error=str(exc))
+            logger.debug("Stooq 热备失败 %s: %s", ticker, exc)
+        return pd.DataFrame()
+
+    def _download_akshare_hk(self, ticker: str, period: str, interval: str) -> pd.DataFrame:
+        """可选港股热备源（需安装 akshare）；未安装时静默跳过。"""
+        if _ak is None or not ticker.upper().endswith(".HK"):
+            return pd.DataFrame()
+        t0 = time.perf_counter()
+        code5 = ticker.upper().replace(".HK", "").zfill(5)
+        try:
+            if interval in _INTRADAY_INTERVALS:
+                iv_map = {"1m": "1", "5m": "5", "15m": "15", "30m": "30", "1h": "60", "60m": "60"}
+                ak_iv = iv_map.get(interval, "60")
+                raw = _ak.stock_hk_hist_min_em(symbol=code5, period=ak_iv, adjust="qfq")
+                time_col = "时间"
+            else:
+                raw = _ak.stock_hk_hist(symbol=code5, period="daily", adjust="qfq")
+                time_col = "日期"
+            if raw is None or raw.empty:
+                raise ValueError("AkShare 返回空表")
+            rename_map = {"开盘": "Open", "最高": "High", "最低": "Low", "收盘": "Close", "成交量": "Volume"}
+            raw = raw.rename(columns=rename_map)
+            raw[time_col] = pd.to_datetime(raw[time_col])
+            raw = raw.set_index(time_col)
+            df = self._normalize_df(raw)
+            if not df.empty:
+                cutoff = pd.Timestamp.now() - pd.Timedelta(days=self._period_to_days(period))
+                df = df[df.index >= cutoff]
+                ProviderHealthMonitor.record("akshare", ok=True, latency_ms=(time.perf_counter() - t0) * 1000)
+                return df
+        except Exception as exc:
+            ProviderHealthMonitor.record("akshare", ok=False, latency_ms=(time.perf_counter() - t0) * 1000, error=str(exc))
+            logger.debug("AkShare 港股热备失败 %s: %s", ticker, exc)
+        return pd.DataFrame()
+
     def _save_disk(self, ticker: str, period: str, interval: str, df: pd.DataFrame) -> None:
         try:
-            path = self._disk_path(ticker, period, interval)
-            df.to_csv(path, index=True)
-        except Exception as exc:
-            logger.debug("写入磁盘快照失败 %s: %s", ticker, exc)
+            df.to_csv(self._disk_path(ticker, period, interval), index=True)
+        except Exception:
+            pass
 
     def _load_disk(self, ticker: str, period: str, interval: str) -> pd.DataFrame:
         path = self._disk_path(ticker, period, interval)
         if not path.exists():
             return pd.DataFrame()
         try:
-            df = pd.read_csv(path, index_col=0, parse_dates=True)
-            return self._normalize_yf_df(df)
+            return self._normalize_df(pd.read_csv(path, index_col=0, parse_dates=True))
         except Exception:
             return pd.DataFrame()
 
@@ -135,20 +222,35 @@ class MarketDataService:
             if (now - ts) <= ttl_sec and not cached_df.empty:
                 return cached_df.copy(), "mem_cache"
 
+        # 主源：Yahoo Finance
         try:
-            fresh_df = self._download_raw(ticker, period=period, interval=interval)
+            fresh_df = self._download_yfinance(ticker, period=period, interval=interval)
             if not fresh_df.empty:
                 self._mem_cache[key] = (now, fresh_df)
                 self._save_disk(ticker, period, interval, fresh_df)
-                return fresh_df.copy(), "live"
+                return fresh_df.copy(), "live_yf"
         except Exception as exc:
-            logger.warning("上游拉取失败，尝试降级快照 (%s %s/%s): %s", ticker, period, interval, exc)
+            logger.warning("主源 yfinance 失败 (%s %s/%s): %s", ticker, period, interval, exc)
 
-        # 降级 1：过期内存缓存
+        # 热备 1：港股 AkShare（支持盘中与日线）
+        if ticker.upper().endswith(".HK"):
+            ak_df = self._download_akshare_hk(ticker, period=period, interval=interval)
+            if not ak_df.empty:
+                self._mem_cache[key] = (now, ak_df)
+                self._save_disk(ticker, period, interval, ak_df)
+                return ak_df.copy(), "fallback_akshare"
+
+        # 热备 2：Stooq（免费无密钥，覆盖美港股日线）
+        if interval not in _INTRADAY_INTERVALS:
+            sq_df = self._download_stooq_daily(ticker, period=period)
+            if not sq_df.empty:
+                self._mem_cache[key] = (now, sq_df)
+                self._save_disk(ticker, period, interval, sq_df)
+                return sq_df.copy(), "fallback_stooq"
+
+        # 降级 3：过期内存缓存 / 磁盘快照
         if key in self._mem_cache and not self._mem_cache[key][1].empty:
             return self._mem_cache[key][1].copy(), "stale_mem"
-
-        # 降级 2：/tmp 磁盘快照
         disk_df = self._load_disk(ticker, period, interval)
         if not disk_df.empty:
             return disk_df, "stale_disk"
@@ -162,12 +264,7 @@ class MarketDataService:
         interval: str = "1d",
         force_refresh: bool = False,
     ) -> pd.DataFrame:
-        df, _ = self.get_ohlcv_with_health(
-            ticker=ticker,
-            period=period,
-            interval=interval,
-            force_refresh=force_refresh,
-        )
+        df, _ = self.get_ohlcv_with_health(ticker, period=period, interval=interval, force_refresh=force_refresh)
         return df
 
     def get_ohlcv_with_health(
@@ -181,14 +278,9 @@ class MarketDataService:
         iv = (interval or "1d").strip().lower()
 
         if iv in _INTRADAY_INTERVALS:
-            # 冷底座（较长窗口，6 小时缓存） + 热尾部（近 5 天，45 秒缓存）
             cold_period = period if period in {"5d", "1mo", "60d"} else "60d"
-            cold_df, cold_src = self._get_cached_or_fetch(
-                sym, period=cold_period, interval=iv, ttl_sec=_COLD_TTL_SEC, force_refresh=False
-            )
-            hot_df, hot_src = self._get_cached_or_fetch(
-                sym, period="5d", interval=iv, ttl_sec=_HOT_INTRADAY_TTL_SEC, force_refresh=force_refresh
-            )
+            cold_df, cold_src = self._get_cached_or_fetch(sym, cold_period, iv, _COLD_TTL_SEC, force_refresh=False)
+            hot_df, hot_src = self._get_cached_or_fetch(sym, "5d", iv, _HOT_INTRADAY_TTL_SEC, force_refresh=force_refresh)
             if not cold_df.empty and not hot_df.empty:
                 merged = pd.concat([cold_df, hot_df])
                 merged = merged[~merged.index.duplicated(keep="last")].sort_index()
@@ -198,20 +290,12 @@ class MarketDataService:
             else:
                 merged, src = cold_df, cold_src
         else:
-            merged, src = self._get_cached_or_fetch(
-                sym, period=period, interval=iv, ttl_sec=_HOT_DAILY_TTL_SEC, force_refresh=force_refresh
-            )
+            merged, src = self._get_cached_or_fetch(sym, period, iv, _HOT_DAILY_TTL_SEC, force_refresh=force_refresh)
 
-        health = self.inspect_health(merged, sym, iv, source=src)
-        return merged, health
+        return merged, self.inspect_health(merged, sym, iv, source=src)
 
     @staticmethod
-    def inspect_health(
-        df: pd.DataFrame,
-        ticker: str,
-        interval: str = "1d",
-        source: str = "live",
-    ) -> DataHealthReport:
+    def inspect_health(df: pd.DataFrame, ticker: str, interval: str = "1d", source: str = "live") -> DataHealthReport:
         rep = DataHealthReport(ticker=ticker, interval=interval, source=source)
         if df is None or df.empty:
             rep.ok = False
@@ -226,24 +310,22 @@ class MarketDataService:
         now_utc = pd.Timestamp(datetime.now(timezone.utc))
         last_utc = last_idx.tz_localize("UTC") if last_idx.tzinfo is None else last_idx.tz_convert("UTC")
         gap_days = (now_utc - last_utc).total_seconds() / 86400.0
-
         if gap_days > 5.0:
             rep.is_stale = True
-            rep.flags.append(f"data_stale: 最新K线滞后 {gap_days:.1f} 天（可能停牌或接口延迟）")
+            rep.flags.append(f"data_stale: 最新K线滞后 {gap_days:.1f} 天")
 
         if "Volume" in df.columns and float(df["Volume"].iloc[-1]) <= 0:
             rep.zero_volume_latest = True
-            rep.flags.append("zero_volume: 最新一根K线成交量为 0")
+            rep.flags.append("zero_volume: 最新K线成交量为 0")
 
         if len(df) >= 2 and "Close" in df.columns:
-            prev_c = float(df["Close"].iloc[-2])
-            curr_c = float(df["Close"].iloc[-1])
+            prev_c, curr_c = float(df["Close"].iloc[-2]), float(df["Close"].iloc[-1])
             if prev_c > 0 and abs(curr_c / prev_c - 1.0) > 0.35:
                 rep.has_price_anomaly = True
-                rep.flags.append("price_anomaly: 单根K线涨跌幅超过 35%（疑似未复权或拆合股跳空）")
+                rep.flags.append("price_anomaly: 单根K线涨跌幅超过 35%")
 
-        if "stale" in source:
-            rep.flags.append(f"fallback_cache: 当前使用降级快照 ({source})")
+        if "stale" in source or "fallback" in source:
+            rep.flags.append(f"source_notice: {source}")
 
         rep.ok = not (rep.is_stale or rep.has_price_anomaly)
         return rep
