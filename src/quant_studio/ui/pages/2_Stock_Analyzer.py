@@ -7,6 +7,7 @@ from quant_studio.config.markets import normalize_ticker
 from quant_studio.data.fundamentals import fetch_fundamental_profile
 from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
+from quant_studio.data.watchlist import add_hk_watchlist, load_hk_watchlist, remove_hk_watchlist
 
 st.set_page_config(page_title="个股多维体检", page_icon="🩺", layout="wide")
 st.title("🩺 个股多维度量化体检（量价 + 官方财报 + 港股筹码）")
