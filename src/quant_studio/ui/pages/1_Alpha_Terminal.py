@@ -7,6 +7,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from quant_studio.analytics.flip_confirm import evaluate_flip_confirmation
 from quant_studio.analytics.fusion_engine import FusedDecisionReport
 from quant_studio.analytics.signal_audit import evaluate_signal_ledger
 from quant_studio.config.markets import normalize_ticker
@@ -31,11 +32,12 @@ inject_terminal_theme()
 render_page_header(
     title="Alpha Terminal · 多源信号融合投研终端",
     subtitle="多周期共振 × 样本外校准 5日概率 × SEC/港股筹码 × 财报排雷 × 防误报舆情熔断",
-    badge_text="分层实时缓存 · 生产版",
+    badge_text="准实时分层缓存 · 生产版",
     badge_level="green",
 )
 
 MAX_SCAN_TARGETS = 25
+MAX_LIVE_RADAR_TARGETS = 10
 
 
 def _session_banner() -> str:
@@ -57,7 +59,15 @@ def _is_flip_event(status: str) -> bool:
     return any(k in text for k in ("转多", "转空", "flip", "reversal", "多转空", "空转多"))
 
 
-def _build_markdown_report(f_rep: FusedDecisionReport, dir_rep, fc_rep, fq_rep, nw_rep) -> str:
+def _build_markdown_report(
+    f_rep: FusedDecisionReport,
+    dir_rep,
+    fc_rep,
+    fq_rep,
+    nw_rep,
+    flip_conf=None,
+    health_rep=None,
+) -> str:
     lines = [
         f"# {f_rep.ticker} 量化融合诊断简报（{f_rep.as_of_time}）",
         "",
@@ -65,9 +75,18 @@ def _build_markdown_report(f_rep: FusedDecisionReport, dir_rep, fc_rep, fq_rep, 
         f"- **融合总分**：`{f_rep.fusion_score:+.1f}`（置信度 `{f_rep.conviction_pct}%` / 跨源分歧 `{f_rep.conflict_pct}%` / 数据覆盖 `{f_rep.data_coverage_pct}%`）",
         f"- **统一建议**：{f_rep.action}（单票仓位上限 `{f_rep.max_position_pct}%`）",
         f"- **翻转状态**：{f_rep.flip_status}｜临界翻转价 `{f_rep.flip_trigger_price}`｜2×ATR 止损 `{f_rep.stop_loss}`｜2R 目标 `{f_rep.take_profit_2r}`",
-        f"- **基本面质量**：{fq_rep.grade}（{fq_rep.quality_score} 分）",
-        f"- **新闻舆情**：{nw_rep.sentiment_label}（{nw_rep.sentiment_score} 分，高相关新闻 {nw_rep.matched_count} 条）",
     ]
+    if flip_conf is not None:
+        lines.append(f"- **翻转确认等级**：{flip_conf.label}")
+    if health_rep is not None:
+        health_note = "正常" if (health_rep.ok and not health_rep.flags) else "；".join(health_rep.flags)
+        lines.append(f"- **数据哨兵**：来源 `{health_rep.source}`｜尾K `{health_rep.last_bar_time}`｜状态：{health_note}")
+    lines.extend(
+        [
+            f"- **基本面质量**：{fq_rep.grade}（{fq_rep.quality_score} 分）",
+            f"- **新闻舆情**：{nw_rep.sentiment_label}（{nw_rep.sentiment_score} 分，高相关新闻 {nw_rep.matched_count} 条）",
+        ]
+    )
     if fc_rep:
         lines.append(
             f"- **未来 5 日概率锥**：上涨概率 `{fc_rep.prob_up_5d_pct}%`｜P10~P90 `[{fc_rep.p10_5d_price}, {fc_rep.p90_5d_price}]`｜样本外胜率 `{fc_rep.oos_directional_accuracy_pct}%`（Brier `{fc_rep.brier_score}`）"
@@ -110,6 +129,12 @@ with st.sidebar:
     )
     intra_iv = st.selectbox("盘中共振周期", ["15m", "30m", "1h", "1d"], index=2)
     force_realtime = st.checkbox("⚡ 强制实时拉取（跳过行情缓存）", value=False)
+    auto_refresh_sec = st.selectbox(
+        "⏱️ 雷达自动刷新频率",
+        options=[0, 60, 120, 300],
+        format_func=lambda x: "关闭（手动触发）" if x == 0 else f"每 {x} 秒局部刷新（前 {MAX_LIVE_RADAR_TARGETS} 只）",
+        index=0,
+    )
     base_cap = st.slider("单票基础仓位上限 (%)", 5.0, 25.0, 15.0, step=1.0)
     hide_veto = st.checkbox("排行表自动隐藏避雷熔断标的", value=False)
     only_flip_rows = st.checkbox("排行表仅看「多转空 / 空转多」信号", value=False)
@@ -174,7 +199,72 @@ if empty_cloud_hk_pool:
 
 scan_signature = (tuple(scan_targets), intra_iv, float(base_cap))
 
-# ==================== 上半区：批量融合雷达排行 ====================
+# ==================== 上半区：准实时局部轮询雷达（可选） + 批量融合排行 ====================
+if auto_refresh_sec > 0 and scan_targets and not empty_cloud_hk_pool:
+    @st.fragment(run_every=f"{auto_refresh_sec}s")
+    def _live_radar_fragment() -> None:
+        live_rows = []
+        confirmed_alerts = []
+        live_errors = []
+        bust = int(st.session_state.get("realtime_bust_token", 0))
+        mds = MarketDataService()
+        health_period = "60d" if intra_iv != "1d" else "1y"
+
+        for tk in scan_targets[:MAX_LIVE_RADAR_TARGETS]:
+            try:
+                rep = cached_fusion_evaluate(
+                    tk,
+                    intraday_interval=intra_iv,
+                    base_single_cap_pct=base_cap,
+                    force_refresh=False,
+                    bust_token=bust,
+                )
+                d_rep = cached_directional(
+                    tk,
+                    interval=intra_iv,
+                    force_refresh=False,
+                    bust_token=bust,
+                )
+                conf = evaluate_flip_confirmation(d_rep)
+                _, h_rep = mds.get_ohlcv_with_health(tk, period=health_period, interval=intra_iv, force_refresh=False)
+
+                if hide_veto and rep.hard_veto:
+                    continue
+                if only_flip_rows and not (_is_flip_event(rep.flip_status) or conf.stage != "continuation"):
+                    continue
+
+                if conf.allow_alert:
+                    confirmed_alerts.append(f"{rep.ticker}（{conf.label} @ {rep.flip_trigger_price}）")
+
+                live_rows.append(
+                    {
+                        "代码": rep.ticker,
+                        "现价": rep.last_price,
+                        "融合总分": rep.fusion_score,
+                        "翻转确认": conf.label,
+                        "临界翻转价": rep.flip_trigger_price,
+                        "建议上限%": rep.max_position_pct,
+                        "数据健康": "🟢 正常" if (h_rep.ok and not h_rep.flags) else f"⚠️ {h_rep.source}",
+                        "尾K时间": h_rep.last_bar_time,
+                    }
+                )
+            except Exception as exc:
+                live_errors.append(f"{tk}: {exc}")
+
+        st.markdown(f"#### 📡 准实时局部轮询雷达（每 {auto_refresh_sec}s 自动刷新 · 前 {min(len(scan_targets), MAX_LIVE_RADAR_TARGETS)} 只）")
+        st.caption(f"{_session_banner()} · 最近轮询：`{current_utc_stamp()}` · 周期：`{intra_iv}`")
+        if confirmed_alerts:
+            st.error(f"🚨 **收盘确认换挡信号**：{'、'.join(confirmed_alerts)}")
+        if live_rows:
+            st.dataframe(pd.DataFrame(live_rows).sort_values("融合总分", ascending=False), width="stretch", hide_index=True)
+        else:
+            st.info("当前局部轮询筛选条件下暂无匹配标的。")
+        if live_errors:
+            st.caption(f"轮询跳过：{'; '.join(live_errors[:3])}")
+
+    _live_radar_fragment()
+    st.markdown("---")
+
 c_btn1, c_btn2 = st.columns([1.7, 3.3])
 run_scan = c_btn1.button(
     f"⚡ 一键融合扫描 ({len(scan_targets)} 只标的)",
@@ -190,6 +280,7 @@ if run_scan:
     bust = _bump_realtime_bust(clear_cache=force_realtime)
 
     results: dict[str, FusedDecisionReport] = {}
+    confirm_map: dict[str, str] = {}
     errors: list[str] = []
     prog = st.progress(0.0, text="正在启动多源融合扫描...")
     sleep_sec = 0.25 if force_realtime else 0.05
@@ -205,6 +296,16 @@ if run_scan:
                 bust_token=bust,
             )
             results[rep.ticker] = rep
+            try:
+                d_rep = cached_directional(
+                    raw_t,
+                    interval=intra_iv,
+                    force_refresh=False,
+                    bust_token=bust,
+                )
+                confirm_map[rep.ticker] = evaluate_flip_confirmation(d_rep).label
+            except Exception:
+                confirm_map[rep.ticker] = rep.flip_status
             time.sleep(sleep_sec)
         except Exception as exc:
             errors.append(f"{raw_t}: {exc}")
@@ -212,11 +313,13 @@ if run_scan:
     prog.empty()
     st.session_state["alpha_scan_sig"] = scan_signature
     st.session_state["alpha_scan_results"] = results
+    st.session_state["alpha_scan_confirms"] = confirm_map
     st.session_state["alpha_scan_errors"] = errors
     st.session_state["alpha_scan_fetched_at"] = current_utc_stamp()
     st.session_state["alpha_scan_was_realtime"] = force_realtime
 
 scan_map: dict[str, FusedDecisionReport] = st.session_state.get("alpha_scan_results", {})
+scan_confirms: dict[str, str] = st.session_state.get("alpha_scan_confirms", {})
 cached_sig = st.session_state.get("alpha_scan_sig")
 if scan_map and cached_sig != scan_signature:
     st.caption("ℹ️ 当前侧边栏名单或参数已变更，上方结果仍为上次扫描快照；点击按钮可刷新。")
@@ -250,6 +353,7 @@ if scan_map:
                 "覆盖率%": rep.data_coverage_pct,
                 "建议上限%": rep.max_position_pct,
                 "翻转状态": rep.flip_status,
+                "翻转确认": scan_confirms.get(rep.ticker, rep.flip_status),
                 "临界翻转价": rep.flip_trigger_price,
                 "参考止损": rep.stop_loss,
                 "2R目标": rep.take_profit_2r,
@@ -295,6 +399,13 @@ if should_render_detail:
             force_refresh=force_realtime,
             bust_token=bust,
         )
+        flip_conf = evaluate_flip_confirmation(dir_rep)
+        _, health_rep = MarketDataService().get_ohlcv_with_health(
+            active_ticker,
+            period="60d" if intra_iv != "1d" else "1y",
+            interval=intra_iv,
+            force_refresh=False,
+        )
         fc_rep = None
         try:
             fc_rep = cached_five_day_forecast(
@@ -329,6 +440,20 @@ if should_render_detail:
         f" · 模式：`{'实时直连' if force_realtime else '分层缓存'}`{delta_hint}"
     )
 
+    # 双态翻转确认 + 数据质量哨兵横幅
+    if flip_conf.is_confirmed:
+        st.success(f"**翻转确认等级**：{flip_conf.label}")
+    elif flip_conf.stage == "intrabar_preview":
+        st.warning(f"**翻转确认等级**：{flip_conf.label}")
+    else:
+        st.caption(f"**翻转确认等级**：{flip_conf.label} · **数据哨兵**：来源 `{health_rep.source}` · 尾K `{health_rep.last_bar_time}`")
+
+    if not health_rep.ok or health_rep.flags:
+        st.warning(
+            f"⚠️ **数据质量哨兵提示**（来源 `{health_rep.source}` · 尾K `{health_rep.last_bar_time}`）："
+            f"{'；'.join(health_rep.flags)}"
+        )
+
     top_l, top_r = st.columns([4.2, 1])
     with top_l:
         if f_rep.hard_veto:
@@ -340,7 +465,15 @@ if should_render_detail:
         else:
             st.info(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
     with top_r:
-        md_report = _build_markdown_report(f_rep, dir_rep, fc_rep, fq_rep, nw_rep)
+        md_report = _build_markdown_report(
+            f_rep,
+            dir_rep,
+            fc_rep,
+            fq_rep,
+            nw_rep,
+            flip_conf=flip_conf,
+            health_rep=health_rep,
+        )
         st.download_button(
             "⬇️ 导出诊断简报",
             data=md_report.encode("utf-8"),
@@ -386,9 +519,11 @@ if should_render_detail:
             st.plotly_chart(style_terminal_chart(fig_dim, height=340), width="stretch")
         with col_b:
             st.markdown("#### 🛡️ 策略执行与风控提示")
+            st.write(f"- **翻转确认**：{flip_conf.label}")
             st.write(f"- **翻转状态**：{f_rep.flip_status}（临界价 `{f_rep.flip_trigger_price}`，距现价 `{dir_rep.dist_to_flip_pct:+.2f}%`）")
             st.write(f"- **动态调策**：{dir_rep.strategy_adjustment}")
             st.write(f"- **多周期共振**：{'🟢 日线与盘中方向一致' if f_rep.mtf_aligned else '🟡 大小周期存在分歧（已自动降权）'}")
+            st.write(f"- **数据健康**：{'🟢 正常' if (health_rep.ok and not health_rep.flags) else '⚠️ ' + '；'.join(health_rep.flags)}（尾K `{health_rep.last_bar_time}`）")
             if f_rep.flags:
                 st.markdown("**触发风控/校准标签：**")
                 for fl in f_rep.flags:
@@ -429,27 +564,30 @@ if should_render_detail:
             c_fc4.metric("Purged CV α", f"{fc_rep.selected_alpha}", f"融合权重 {fc_rep.reliability_weight}")
 
             hist_df = MarketDataService().get_ohlcv(fc_rep.ticker, period="3mo").tail(35)
-            ft = fc_rep.forecast_table
-            x_hist = [d.strftime("%Y-%m-%d") for d in hist_df.index]
-            y_hist = hist_df["Close"].tolist()
-            x_fut = [x_hist[-1]] + ft["预测交易日"].tolist()
+            if not hist_df.empty:
+                ft = fc_rep.forecast_table
+                x_hist = [d.strftime("%Y-%m-%d") for d in hist_df.index]
+                y_hist = hist_df["Close"].tolist()
+                x_fut = [x_hist[-1]] + ft["预测交易日"].tolist()
 
-            fig_fc = go.Figure()
-            fig_fc.add_trace(go.Scatter(x=x_hist, y=y_hist, name="历史收盘", line=dict(color="#2962FF", width=2)))
-            fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P90乐观上沿"].tolist(), name="P90 上沿", line=dict(color="#00E676", dash="dot")))
-            fig_fc.add_trace(
-                go.Scatter(
-                    x=x_fut,
-                    y=[y_hist[-1]] + ft["P10悲观下沿"].tolist(),
-                    name="P10 下沿",
-                    fill="tonexty",
-                    fillcolor="rgba(41, 98, 255, 0.14)",
-                    line=dict(color="#FF5252", dash="dot"),
+                fig_fc = go.Figure()
+                fig_fc.add_trace(go.Scatter(x=x_hist, y=y_hist, name="历史收盘", line=dict(color="#2962FF", width=2)))
+                fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P90乐观上沿"].tolist(), name="P90 上沿", line=dict(color="#00E676", dash="dot")))
+                fig_fc.add_trace(
+                    go.Scatter(
+                        x=x_fut,
+                        y=[y_hist[-1]] + ft["P10悲观下沿"].tolist(),
+                        name="P10 下沿",
+                        fill="tonexty",
+                        fillcolor="rgba(41, 98, 255, 0.14)",
+                        line=dict(color="#FF5252", dash="dot"),
+                    )
                 )
-            )
-            fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P50中性中枢"].tolist(), name="P50 中枢", line=dict(color="#FFD740", width=2.5, dash="dash")))
-            fig_fc.update_layout(title=f"{fc_rep.ticker} 未来 5 日残差 Bootstrap 厚尾概率锥")
-            st.plotly_chart(style_terminal_chart(fig_fc, height=390), width="stretch")
+                fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P50中性中枢"].tolist(), name="P50 中枢", line=dict(color="#FFD740", width=2.5, dash="dash")))
+                fig_fc.update_layout(title=f"{fc_rep.ticker} 未来 5 日残差 Bootstrap 厚尾概率锥")
+                st.plotly_chart(style_terminal_chart(fig_fc, height=390), width="stretch")
+            else:
+                st.warning("历史行情拉取为空，暂无法绘制概率锥曲线。")
 
     with t4:
         m_left, m_right = st.columns(2)
