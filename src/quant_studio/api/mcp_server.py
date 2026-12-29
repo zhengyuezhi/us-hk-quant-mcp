@@ -1,1 +1,182 @@
+from dataclasses import asdict
+import os
+import uvicorn
+from fastmcp import FastMCP
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
 
+from quant_studio.analyzer.profiler import StockAnalyzer
+from quant_studio.analytics.optimizer import StrategyOptimizer
+from quant_studio.analytics.risk import PortfolioRiskAnalyzer
+from quant_studio.config.markets import get_market_rule, normalize_ticker
+from quant_studio.config.settings import get_settings
+from quant_studio.data.cache import MarketDataService
+from quant_studio.engine.backtester import BacktestEngine
+from quant_studio.engine.models import BacktestConfig
+from quant_studio.screener.engine import PRESET_SCREENER_CONFIGS, ScreenerEngine
+from quant_studio.screener.universe import UniverseManager
+from quant_studio.strategies.base import StrategyRegistry
+
+mcp = FastMCP("US-HK Quant Studio Pro")
+data_service = MarketDataService()
+analyzer = StockAnalyzer(data_service=data_service)
+screener = ScreenerEngine(data_service=data_service)
+backtester = BacktestEngine()
+optimizer = StrategyOptimizer(backtester=backtester)
+risk_analyzer = PortfolioRiskAnalyzer(data_service=data_service)
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health_check(request):
+    return JSONResponse({"status": "ok", "version": "0.1.0"})
+
+
+@mcp.tool()
+def get_stock_snapshot(ticker: str) -> dict:
+    """获取美股/港股实时行情与基础估值快照（自动规范 5 位港股代码如 06166.HK -> 6166.HK）。"""
+    return data_service.get_snapshot(ticker).model_dump()
+
+
+@mcp.tool()
+def get_technical_and_risk_profile(ticker: str, period: str = "1y") -> dict:
+    """个股多维度机构级体检：趋势、动量(RSI/MACD/KDJ/CCI)、波动率、Beta、关键支撑阻力、ATR 仓位风控与综合评分。"""
+    return analyzer.analyze(ticker, period=period).model_dump()
+
+
+@mcp.tool()
+def screen_stocks(
+    universe: str = "HK_HSTECH_CORE",
+    preset: str = "trend_momentum",
+    custom_tickers: str = "",
+    top_n: int = 10,
+) -> dict:
+    """
+    量化多因子选股工具。
+    universe 可选: US_TECH_CORE, US_SEMICONDUCTORS, HK_HSTECH_CORE, HK_HIGH_DIVIDEND, ALL_US, ALL_HK
+    preset 可选: trend_momentum (趋势动量), oversold_rebound (超卖回归), low_vol_steady (低波稳健)
+    """
+    if preset not in PRESET_SCREENER_CONFIGS:
+        raise ValueError(f"未知选股预设 '{preset}'，可选: {list(PRESET_SCREENER_CONFIGS.keys())}")
+    custom_list = [x.strip() for x in custom_tickers.split(",") if x.strip()] if custom_tickers else None
+    tickers = UniverseManager.resolve(universe_name=universe if universe else None, custom_tickers=custom_list)
+    cfg = PRESET_SCREENER_CONFIGS[preset].model_copy(update={"top_n": top_n})
+    return screener.run(tickers, cfg).model_dump()
+
+
+@mcp.tool()
+def run_strategy_backtest(
+    ticker: str,
+    strategy_name: str = "ma_cross",
+    period: str = "3y",
+    fast_ma: int = 20,
+    slow_ma: int = 60,
+    rsi_buy_max: float = 70.0,
+    stop_loss_pct: float = 0.0,
+    bb_window: int = 20,
+    bb_std: float = 2.0,
+    use_trend_filter: bool = False,
+) -> dict:
+    """
+    高精度事件驱动回测（T+1 开盘撮合、盘中 Low 止损、含滑点与港股印花税）。
+    strategy_name 可选: ma_cross, ma_rsi_stop, bollinger_reversion, supertrend
+    """
+    symbol = normalize_ticker(ticker)
+    df = data_service.get_ohlcv(symbol, period=period)
+    params = {
+        "fast_ma": fast_ma,
+        "slow_ma": slow_ma,
+        "rsi_buy_max": rsi_buy_max,
+        "window": bb_window,
+        "num_std": bb_std,
+        "use_trend_filter": use_trend_filter,
+    }
+    strat = StrategyRegistry.create(strategy_name, params=params)
+    cfg = BacktestConfig(stop_loss_pct=stop_loss_pct)
+    res = backtester.run(df, symbol, strat, config=cfg)
+
+    return {
+        "ticker": res.ticker,
+        "strategy_name": res.strategy_name,
+        "date_range": f"{df.index[0].strftime('%Y-%m-%d')} to {df.index[-1].strftime('%Y-%m-%d')}",
+        "params": res.params,
+        "fee_summary": res.fee_summary,
+        "latest_signal": res.latest_signal,
+        "strategy_metrics": res.metrics,
+        "buy_and_hold_metrics": res.bh_metrics,
+        "recent_5_trades": [asdict(t) for t in res.trades[-5:]],
+    }
+
+
+@mcp.tool()
+def optimize_and_validate_wfa(
+    ticker: str,
+    strategy_name: str = "ma_cross",
+    period: str = "3y",
+    fast_list: str = "5,10,15,20,30",
+    slow_list: str = "30,50,60,90,120",
+    n_splits: int = 3,
+) -> dict:
+    """运行高精度网格寻优 + Walk-Forward 滚动样本外防过拟合验证。"""
+    symbol = normalize_ticker(ticker)
+    df = data_service.get_ohlcv(symbol, period=period)
+    fast_vals = [int(x.strip()) for x in fast_list.split(",") if x.strip().isdigit()]
+    slow_vals = [int(x.strip()) for x in slow_list.split(",") if x.strip().isdigit()]
+
+    grid_df = optimizer.grid_search(df, symbol, strategy_name, {"fast_ma": fast_vals, "slow_ma": slow_vals})
+    wfa = optimizer.walk_forward_analysis(
+        df, symbol, strategy_name, {"fast_ma": fast_vals, "slow_ma": slow_vals}, n_splits=n_splits
+    )
+    return {
+        "ticker": symbol,
+        "tested_combinations": len(grid_df),
+        "grid_median_sharpe": round(float(grid_df["sharpe"].median()), 2) if not grid_df.empty else 0.0,
+        "top_5_combinations": grid_df.head(5).to_dict(orient="records"),
+        "walk_forward": {
+            "avg_is_sharpe": wfa.avg_is_sharpe,
+            "avg_oos_sharpe": wfa.avg_oos_sharpe,
+            "oos_degradation_ratio": wfa.oos_degradation_ratio,
+            "overfit_verdict": wfa.overfit_verdict,
+            "folds": [asdict(f) for f in wfa.folds],
+        },
+    }
+
+
+@mcp.tool()
+def analyze_portfolio_risk(tickers: str, period: str = "2y") -> dict:
+    """多标的组合相关性矩阵与波动率倒数配权分析（tickers 用逗号分隔，如 NVDA,AAPL,0700.HK）。"""
+    ticker_list = [normalize_ticker(x) for x in tickers.split(",") if x.strip()]
+    res = risk_analyzer.analyze_portfolio(ticker_list, period=period)
+    return {
+        "tickers": res["tickers"],
+        "date_range": res["date_range"],
+        "correlation_matrix": res["correlation_matrix"].to_dict(),
+        "inverse_vol_weights_pct": res["inverse_vol_weights_pct"],
+        "ann_volatility_pct": res["ann_volatility_pct"],
+        "portfolio_inv_vol_ann_vol_pct": res["portfolio_inv_vol_ann_vol_pct"],
+        "portfolio_eq_weight_ann_vol_pct": res["portfolio_eq_weight_ann_vol_pct"],
+    }
+
+
+class APIKeyMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        if request.url.path == "/health":
+            return await call_next(request)
+        expected_key = get_settings().mcp_api_key.strip() or os.environ.get("MCP_API_KEY", "").strip()
+        if expected_key:
+            auth = request.headers.get("authorization", "")
+            x_key = request.headers.get("x-api-key", "")
+            token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if token != expected_key and x_key.strip() != expected_key:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        return await call_next(request)
+
+
+def main():
+    app = mcp.http_app(path="/mcp")
+    app.add_middleware(APIKeyMiddleware)
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
+
+
+if __name__ == "__main__":
+    main()
