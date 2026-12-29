@@ -90,18 +90,29 @@ class ProviderHealthMonitor:
                     pass
 
 
+def _read_macro_snapshot_summary(macro_snapshot_path: str) -> str:
+    """兼容 updated_at/values（scripts/fetch_macro_snapshot.py）与 as_of_utc/series 两种快照格式。"""
+    candidates = [Path(macro_snapshot_path), Path("/tmp/quant_studio_macro_snapshot.json")]
+    for p in candidates:
+        if not p.exists():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            ts = data.get("updated_at") or data.get("as_of_utc") or "未知"
+            items = data.get("values") or data.get("series") or {}
+            valid_cnt = sum(1 for v in items.values() if isinstance(v, dict) and v.get("value") is not None)
+            return f"{ts} ({valid_cnt}项)" if items else str(ts)
+        except Exception:
+            continue
+    return "未生成"
+
+
 def render_system_health_bar(macro_snapshot_path: str = "data/macro_snapshot.json") -> None:
     """在 Home.py 顶部调用，一行展示全站数据源与宏观快照健康度。"""
     import streamlit as st
 
     snap = ProviderHealthMonitor.snapshot()
-    macro_ts = "未生成"
-    p = Path(macro_snapshot_path)
-    if p.exists():
-        try:
-            macro_ts = json.loads(p.read_text(encoding="utf-8")).get("as_of_utc") or "未知"
-        except Exception:
-            macro_ts = "读取异常"
+    macro_summary = _read_macro_snapshot_summary(macro_snapshot_path)
 
     providers = ["yfinance", "stooq", "akshare", "fred_snapshot", "sec", "hkex"]
     chips: list[str] = []
@@ -114,4 +125,4 @@ def render_system_health_bar(macro_snapshot_path: str = "data/macro_snapshot.jso
         icon = "🟢" if rate >= 90 and not item.get("last_error") else ("🟡" if rate >= 50 else "🔴")
         chips.append(f"{icon} `{name}` {rate:.0f}% ({item['avg_latency_ms']:.0f}ms)")
 
-    st.caption(f"🩺 **系统数据健康**：{' ｜ '.join(chips)} ｜ 宏观快照 `{macro_ts}`")
+    st.caption(f"🩺 **系统数据健康**：{' ｜ '.join(chips)} ｜ 宏观快照 `{macro_summary}`")
