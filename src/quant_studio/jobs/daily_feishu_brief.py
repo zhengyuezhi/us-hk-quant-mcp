@@ -7,6 +7,7 @@ from quant_studio.data.geo_politics import fetch_geopolitical_report
 from quant_studio.data.watchlist import load_hk_watchlist
 from quant_studio.notify.feishu import send_feishu_card
 from quant_studio.portfolio.tracker import PaperPortfolioLedger
+from quant_studio.analytics.signal_audit import append_signal_records
 
 
 def main():
@@ -80,6 +81,7 @@ def main():
 
     template = "red" if (veto_count > 0 or snap.alerts or final_mult <= 0.5) else ("orange" if final_mult < 0.80 else "green")
     title = f"Quant Studio 融合风控日报（建议总仓位 {int(final_mult * 100)}%）"
+    append_signal_records(reports)
     resp = send_feishu_card(title=title, markdown_body="\n".join(lines), template=template)
     print("Feishu push response:", resp)
 
