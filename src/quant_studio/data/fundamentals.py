@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from functools import lru_cache
 import logging
 from pydantic import BaseModel
 import yfinance as yf
@@ -34,16 +35,17 @@ def _clean_num(val, scale: float = 1.0, digits: int = 2) -> float | None:
         return None
 
 
-def fetch_fundamental_profile(ticker: str) -> FundamentalProfile:
-    """免费拉取个股基本面估值与下一次财报日历，自带异常兜底。"""
-    symbol = normalize_ticker(ticker)
+@lru_cache(maxsize=256)
+def _fetch_cached(symbol: str, day_key: str) -> FundamentalProfile:
     try:
         info = yf.Ticker(symbol).info or {}
     except Exception as exc:
-        logger.warning("Failed to fetch fundamentals for %s: %s", symbol, exc)
+        logger.warning("Fundamentals unavailable for %s (rate-limited or 401): %s", symbol, exc)
         return FundamentalProfile(ticker=symbol)
 
-    # yfinance 不同版本中 dividendYield 可能为小数(0.035)或百分数(3.5)，做兼容判断
+    if not info:
+        return FundamentalProfile(ticker=symbol)
+
     raw_div = info.get("trailingAnnualDividendYield")
     if raw_div is not None:
         div_pct = _clean_num(raw_div, scale=100.0)
@@ -54,7 +56,6 @@ def fetch_fundamental_profile(ticker: str) -> FundamentalProfile:
         else:
             div_pct = _clean_num(raw_div_alt, scale=100.0)
 
-    # 解析下一次财报日期（Unix 时间戳）
     next_date_str = None
     days_to = None
     warning = None
@@ -85,3 +86,10 @@ def fetch_fundamental_profile(ticker: str) -> FundamentalProfile:
         days_to_earnings=days_to,
         earnings_warning=warning,
     )
+
+
+def fetch_fundamental_profile(ticker: str) -> FundamentalProfile:
+    """按交易日缓存个股基本面估值与财报日历，避免重复触发 Yahoo 限流。"""
+    symbol = normalize_ticker(ticker)
+    day_key = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    return _fetch_cached(symbol, day_key)
