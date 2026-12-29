@@ -1,0 +1,95 @@
+from pydantic import BaseModel
+from quant_studio.data.cache import MarketDataService
+from quant_studio.indicators.technical import sma
+
+
+class IndexStatus(BaseModel):
+    symbol: str
+    name: str
+    last_price: float | None = None
+    ma200: float | None = None
+    above_ma200: bool | None = None
+    change_20d_pct: float | None = None
+
+
+class MarketRegimeReport(BaseModel):
+    regime: str                  # RISK_ON / NEUTRAL / RISK_OFF
+    regime_cn: str
+    position_multiplier: float   # 建议仓位折算系数 (1.0 / 0.7 / 0.5)
+    vix_level: float | None = None
+    summary: str
+    indices: list[IndexStatus] = []
+
+
+class MarketRegimeAnalyzer:
+    """基于 SPY、QQQ、恒生指数(^HSI) 与恐慌指数(^VIX) 判断宏观风险环境。"""
+
+    def __init__(self, data_service: MarketDataService | None = None):
+        self.data_service = data_service or MarketDataService()
+
+    def evaluate(self) -> MarketRegimeReport:
+        targets = [
+            ("SPY", "标普500 (SPY)"),
+            ("QQQ", "纳指100 (QQQ)"),
+            ("^HSI", "恒生指数 (HSI)"),
+        ]
+        indices: list[IndexStatus] = []
+        bull_count = 0
+        valid_count = 0
+
+        for sym, name in targets:
+            try:
+                df = self.data_service.get_ohlcv(sym, period="1y")
+                if df.empty or len(df) < 20:
+                    indices.append(IndexStatus(symbol=sym, name=name))
+                    continue
+                close = df["Close"]
+                last_px = round(float(close.iloc[-1]), 2)
+                ma200_val = float(sma(close, 200).iloc[-1]) if len(close) >= 200 else float(sma(close, 60).iloc[-1])
+                above = last_px > ma200_val
+                chg_20d = round((last_px / float(close.iloc[-20]) - 1) * 100, 2)
+                valid_count += 1
+                if above:
+                    bull_count += 1
+                indices.append(
+                    IndexStatus(
+                        symbol=sym,
+                        name=name,
+                        last_price=last_px,
+                        ma200=round(ma200_val, 2),
+                        above_ma200=above,
+                        change_20d_pct=chg_20d,
+                    )
+                )
+            except Exception:
+                indices.append(IndexStatus(symbol=sym, name=name))
+
+        vix_val = None
+        try:
+            vix_df = self.data_service.get_ohlcv("^VIX", period="3mo")
+            if not vix_df.empty:
+                vix_val = round(float(vix_df["Close"].iloc[-1]), 2)
+        except Exception:
+            pass
+
+        if vix_val is not None and vix_val >= 28:
+            regime, regime_cn, mult = "RISK_OFF", "高波动防御模式", 0.5
+            summary = f"VIX 恐慌指数升至 {vix_val}（≥28），市场剧烈波动，建议将单票与总仓位折半。"
+        elif valid_count > 0 and bull_count == 0:
+            regime, regime_cn, mult = "RISK_OFF", "空头防御模式", 0.5
+            summary = "美港股核心指数均位于年线（MA200）下方，建议严控仓位，以防守和超卖短线为主。"
+        elif valid_count > 0 and bull_count >= 2 and (vix_val is None or vix_val < 22):
+            regime, regime_cn, mult = "RISK_ON", "多头进攻模式", 1.0
+            summary = "核心宽基指数多数站稳年线且 VIX 处于安全区，可按正常风控预算执行趋势策略。"
+        else:
+            regime, regime_cn, mult = "NEUTRAL", "分化震荡模式", 0.7
+            summary = "市场结构分化或波动率抬升，建议将单票仓位上限打 7 折，精选高夏普标的。"
+
+        return MarketRegimeReport(
+            regime=regime,
+            regime_cn=regime_cn,
+            position_multiplier=mult,
+            vix_level=vix_val,
+            summary=summary,
+            indices=indices,
+        )
