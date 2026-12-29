@@ -1,6 +1,7 @@
-import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from enum import Enum
+import logging
+import time
 from pydantic import BaseModel, Field
 
 from quant_studio.analyzer.models import StockAnalysisReport
@@ -67,15 +68,23 @@ class RecommendationReport(BaseModel):
 
 
 class StockRecommender:
-    """基于多维体检评分与风险偏好匹配的量化智能荐股引擎。"""
+    """基于多维体检评分与风险偏好匹配的量化智能荐股引擎（低并发防限流版）。"""
 
-    def __init__(self, data_service: MarketDataService | None = None, max_workers: int = 5):
+    def __init__(
+        self,
+        data_service: MarketDataService | None = None,
+        max_workers: int = 2,
+        request_delay: float = 0.25,
+    ):
         self.data_service = data_service or MarketDataService()
         self.analyzer = StockAnalyzer(data_service=self.data_service)
         self.max_workers = max_workers
+        self.request_delay = request_delay
 
     def _analyze_one(self, ticker: str, period: str) -> StockAnalysisReport | None:
         try:
+            if self.request_delay > 0:
+                time.sleep(self.request_delay)
             return self.analyzer.analyze(ticker, period=period)
         except Exception as exc:
             logger.warning("Recommender skipped %s: %s", ticker, exc)
@@ -92,7 +101,6 @@ class StockRecommender:
 
         score = wt * s.trend_score + wm * s.momentum_score + wr * s.risk_score + ws * s.structure_score
 
-        # 波动率超标扣分，防止稳健型推荐出高波妖股
         max_vol = rule["max_ann_vol"]
         if report.risk.annualized_volatility_pct > max_vol:
             overflow = report.risk.annualized_volatility_pct - max_vol
@@ -109,7 +117,6 @@ class StockRecommender:
         else:
             rating = "暂以观望为主 (Neutral)"
 
-        # 自动合成推荐理由
         reasons: list[str] = [
             f"趋势结构：{report.trend.regime}（{report.trend.supertrend_signal}，ADX={report.trend.adx}）",
             f"风险收益：夏普 {report.risk.sharpe_ratio}，年化波动 {report.risk.annualized_volatility_pct}%",
@@ -119,7 +126,6 @@ class StockRecommender:
         if report.diagnostic_tags:
             reasons.append(f"量化标签：{' / '.join(report.diagnostic_tags)}")
 
-        # 自动合成风险提示
         warnings: list[str] = []
         if report.risk.annualized_volatility_pct > 55:
             warnings.append(f"年化波动率偏高（{report.risk.annualized_volatility_pct}%），需严格控制单票仓位")
@@ -130,7 +136,6 @@ class StockRecommender:
         if not warnings:
             warnings.append(f"严格执行 {report.sizing.stop_loss_2_0_atr}（2×ATR）风控止损纪律")
 
-        # 以 2×ATR 止损距离计算 2:1 盈亏比参考目标价
         risk_per_share = max(report.last_price - report.sizing.stop_loss_2_0_atr, report.last_price * 0.02)
         target_2r = round(report.last_price + 2.0 * risk_per_share, 2)
 
