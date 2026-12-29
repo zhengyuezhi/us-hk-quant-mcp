@@ -4,19 +4,20 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from quant_studio.analytics.directional_signal import DirectionalSignalEngine
-from quant_studio.analytics.forecaster import FiveDayForecaster
-from quant_studio.analytics.fundamental_quality import evaluate_fundamental_quality
-from quant_studio.analytics.fusion_engine import FusedDecisionReport, FusionSignalEngine
-from quant_studio.analyzer.regime import MarketRegimeAnalyzer
+from quant_studio.analytics.fusion_engine import FusedDecisionReport
+from quant_studio.analytics.signal_audit import evaluate_signal_ledger
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.data.cache import MarketDataService
-from quant_studio.data.geo_politics import fetch_geopolitical_report
-from quant_studio.data.hk_sentiment import load_hk_sentiment
-from quant_studio.data.news_events import fetch_news_event_report
-from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 from quant_studio.data.watchlist import add_hk_watchlist, load_hk_watchlist, remove_hk_watchlist
 from quant_studio.screener.universe import UniverseManager
+from quant_studio.ui.shared_cache import (
+    cached_directional,
+    cached_five_day_forecast,
+    cached_fusion_evaluate,
+    cached_stock_context,
+    render_admin_gate,
+    render_glossary_and_disclaimer,
+)
 from quant_studio.ui.theme import inject_terminal_theme, render_page_header, style_terminal_chart
 
 st.set_page_config(page_title="Alpha Terminal · 统一融合终端", page_icon="⚡", layout="wide")
@@ -25,38 +26,76 @@ inject_terminal_theme()
 render_page_header(
     title="Alpha Terminal · 多源信号融合投研终端",
     subtitle="多周期共振 × 样本外校准 5日概率 × SEC/港股筹码 × 财报排雷 × 防误报舆情熔断",
-    badge_text="正交融合引擎 v2",
+    badge_text="多人共享缓存 · 生产版",
     badge_level="green",
 )
 
-# ==================== 侧边栏：参数 + 港股盘后自选池云端管理 ====================
+
+def _build_markdown_report(f_rep: FusedDecisionReport, dir_rep, fc_rep, fq_rep, nw_rep) -> str:
+    lines = [
+        f"# {f_rep.ticker} 量化融合诊断简报（{f_rep.as_of_time}）",
+        "",
+        f"- **当前价格**：`{f_rep.last_price}`",
+        f"- **融合总分**：`{f_rep.fusion_score:+.1f}`（置信度 `{f_rep.conviction_pct}%` / 跨源分歧 `{f_rep.conflict_pct}%` / 数据覆盖 `{f_rep.data_coverage_pct}%`）",
+        f"- **统一建议**：{f_rep.action}（单票仓位上限 `{f_rep.max_position_pct}%`）",
+        f"- **翻转状态**：{f_rep.flip_status}｜临界翻转价 `{f_rep.flip_trigger_price}`｜2×ATR 止损 `{f_rep.stop_loss}`｜2R 目标 `{f_rep.take_profit_2r}`",
+        f"- **基本面质量**：{fq_rep.grade}（{fq_rep.quality_score} 分）",
+        f"- **新闻舆情**：{nw_rep.sentiment_label}（{nw_rep.sentiment_score} 分，高相关新闻 {nw_rep.matched_count} 条）",
+    ]
+    if fc_rep:
+        lines.append(
+            f"- **未来 5 日概率锥**：上涨概率 `{fc_rep.prob_up_5d_pct}%`｜P10~P90 `[{fc_rep.p10_5d_price}, {fc_rep.p90_5d_price}]`｜样本外胜率 `{fc_rep.oos_directional_accuracy_pct}%`（Brier `{fc_rep.brier_score}`）"
+        )
+    lines.extend(["", "## 动态调策与风控标签", f"- {dir_rep.strategy_adjustment}"])
+    for fl in f_rep.flags:
+        lines.append(f"- {fl}")
+    lines.extend(["", "> 免责声明：本报告由量化模型自动生成，仅作投研参考，不构成投资建议。"])
+    return "\n".join(lines)
+
+
+# ==================== 侧边栏：参数 + 管理员权限锁 + 港股自选池 ====================
 with st.sidebar:
     st.subheader("⚙️ 融合扫描配置")
+    is_admin = render_admin_gate(sidebar_key="alpha_admin_pwd")
+
     presets = ["自定义自选", "港股自选池 (云端)"] + list(UniverseManager.list_presets())
     pool_choice = st.selectbox("选择扫描股票池", presets, index=0)
     custom_raw = st.text_input(
-        "自定义代码（逗号分隔，建议 ≤10 只）",
+        "自定义代码（逗号分隔，最多 10 只）",
         value="NVDA, AAPL, MSFT, TSLA, 0700.HK, 9988.HK, 06166.HK",
         disabled=(pool_choice != "自定义自选"),
     )
     intra_iv = st.selectbox("盘中共振周期", ["15m", "30m", "1h", "1d"], index=2)
     base_cap = st.slider("单票基础仓位上限 (%)", 5.0, 25.0, 15.0, step=1.0)
-    hide_veto = st.checkbox("排行表自动过滤避雷熔断标的", value=False)
+    hide_veto = st.checkbox("排行表自动隐藏避雷熔断标的", value=False)
 
     st.markdown("---")
     st.subheader("🇭🇰 港股盘后同步自选池")
-    hk_wl = load_hk_watchlist()
-    st.caption(f"当前共 {len(hk_wl)} 只（每日 18:30 自动抓沽空与南向）")
+    if "visitor_hk_wl" not in st.session_state:
+        st.session_state["visitor_hk_wl"] = load_hk_watchlist()
+    hk_wl = load_hk_watchlist() if is_admin else st.session_state["visitor_hk_wl"]
+    st.caption(f"当前共 {len(hk_wl)} 只（{'管理员同步模式' if is_admin else '访客本地试用模式'}）")
+
     new_hk = st.text_input("添加港股（如 01211 / 09988）", value="", key="alpha_add_hk")
     if st.button("➕ 加入自选池", width="stretch") and new_hk.strip():
-        ok, msg = add_hk_watchlist(new_hk)
-        (st.success if ok else st.warning)(msg)
+        if is_admin:
+            ok, msg = add_hk_watchlist(new_hk)
+            (st.success if ok else st.warning)(msg)
+        else:
+            sym = normalize_ticker(new_hk)
+            if sym.endswith(".HK") and sym not in st.session_state["visitor_hk_wl"]:
+                st.session_state["visitor_hk_wl"].append(sym)
+                st.info(f"已加入当前浏览器试用列表：{sym}")
         st.rerun()
+
     if hk_wl:
         del_hk = st.selectbox("已有自选股", hk_wl, key="alpha_del_hk")
         if st.button("🗑️ 移出自选池", width="stretch"):
-            ok, msg = remove_hk_watchlist(del_hk)
-            (st.success if ok else st.warning)(msg)
+            if is_admin:
+                ok, msg = remove_hk_watchlist(del_hk)
+                (st.success if ok else st.warning)(msg)
+            else:
+                st.session_state["visitor_hk_wl"] = [x for x in st.session_state["visitor_hk_wl"] if x != del_hk]
             st.rerun()
 
 # 解析目标池
@@ -70,13 +109,9 @@ else:
 # ==================== 上半区：批量融合雷达排行 ====================
 c_btn1, c_btn2 = st.columns([1.4, 3.6])
 run_scan = c_btn1.button(f"⚡ 一键融合扫描 ({len(scan_targets)} 只标的)", type="primary", width="stretch")
-c_btn2.caption("自动复用单次宏观/政治面结果；按融合分降序排列，分歧过大或样本外校准失效的信号会自动降权。")
+c_btn2.caption("已开启全站 10 分钟跨用户共享缓存，多人同时扫描秒级响应且避免上游限流。")
 
 if run_scan:
-    fusion_engine = FusionSignalEngine()
-    regime = MarketRegimeAnalyzer().evaluate()
-    geo = fetch_geopolitical_report()
-
     results: dict[str, FusedDecisionReport] = {}
     errors: list[str] = []
     prog = st.progress(0.0, text="正在启动多源融合扫描...")
@@ -84,15 +119,9 @@ if run_scan:
     for i, raw_t in enumerate(scan_targets):
         prog.progress((i + 1) / max(len(scan_targets), 1), text=f"正在融合分析 {raw_t} ({i + 1}/{len(scan_targets)})...")
         try:
-            rep = fusion_engine.evaluate(
-                raw_t,
-                intraday_interval=intra_iv,
-                base_single_cap_pct=base_cap,
-                regime_report=regime,
-                geo_report=geo,
-            )
+            rep = cached_fusion_evaluate(raw_t, intraday_interval=intra_iv, base_single_cap_pct=base_cap)
             results[rep.ticker] = rep
-            time.sleep(0.15)
+            time.sleep(0.05)
         except Exception as exc:
             errors.append(f"{raw_t}: {exc}")
 
@@ -131,7 +160,7 @@ if scan_map:
 
 st.markdown("---")
 
-# ==================== 下半区：单票全维度深度诊断 ====================
+# ==================== 下半区：单票全维度融合诊断 ====================
 st.subheader("🔬 单票全维度融合诊断")
 d_c1, d_c2, d_c3 = st.columns([2, 2, 1])
 default_tk = next(iter(scan_map.keys()), "NVDA")
@@ -144,30 +173,34 @@ should_render_detail = diagnose_btn or (active_ticker in scan_map)
 
 if should_render_detail:
     with st.spinner(f"正在加载 {active_ticker} 全维度融合诊断视图..."):
-        if active_ticker in scan_map and not diagnose_btn:
-            f_rep = scan_map[active_ticker]
-        else:
-            f_rep = FusionSignalEngine().evaluate(active_ticker, intraday_interval=intra_iv, base_single_cap_pct=base_cap)
-
-        dir_rep = DirectionalSignalEngine().analyze(active_ticker, interval=intra_iv)
+        f_rep = cached_fusion_evaluate(active_ticker, intraday_interval=intra_iv, base_single_cap_pct=base_cap)
+        dir_rep = cached_directional(active_ticker, interval=intra_iv)
         fc_rep = None
         try:
-            fc_rep = FiveDayForecaster().forecast(active_ticker, period="2y")
+            fc_rep = cached_five_day_forecast(active_ticker, period="2y")
         except Exception:
             pass
-        sec_rep = fetch_sec_edgar_profile(active_ticker) if not active_ticker.endswith(".HK") else None
-        hk_rep = load_hk_sentiment(active_ticker) if active_ticker.endswith(".HK") else None
-        fq_rep = evaluate_fundamental_quality(active_ticker)
-        nw_rep = fetch_news_event_report(active_ticker, company_name=(sec_rep.company_name if sec_rep else None))
+        sec_rep, hk_rep, fq_rep, nw_rep = cached_stock_context(active_ticker)
 
-    if f_rep.hard_veto:
-        st.error(f"🚨 **{f_rep.ticker} 触发重大事件避雷熔断，建议仓位已强制归零**：{f_rep.summary}")
-    elif f_rep.fusion_score >= 35:
-        st.success(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
-    elif f_rep.fusion_score <= -35:
-        st.warning(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
-    else:
-        st.info(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+    top_l, top_r = st.columns([4.2, 1])
+    with top_l:
+        if f_rep.hard_veto:
+            st.error(f"🚨 **{f_rep.ticker} 触发重大事件避雷熔断，建议仓位已归零**：{f_rep.summary}")
+        elif f_rep.fusion_score >= 35:
+            st.success(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+        elif f_rep.fusion_score <= -35:
+            st.warning(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+        else:
+            st.info(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+    with top_r:
+        md_report = _build_markdown_report(f_rep, dir_rep, fc_rep, fq_rep, nw_rep)
+        st.download_button(
+            "⬇️ 导出诊断简报",
+            data=md_report.encode("utf-8"),
+            file_name=f"{f_rep.ticker}_quant_report.md",
+            mime="text/markdown",
+            width="stretch",
+        )
 
     k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric("融合总分", f"{f_rep.fusion_score:+.1f}", f"置信 {f_rep.conviction_pct}%")
@@ -177,7 +210,9 @@ if should_render_detail:
     k5.metric("2×ATR 参考止损", f"{f_rep.stop_loss}", f"2R 目标 {f_rep.take_profit_2r}")
     k6.metric("5日上涨概率", f"{fc_rep.prob_up_5d_pct}%" if fc_rep else "N/A", f"可靠性 {fc_rep.reliability_weight}" if fc_rep else "")
 
-    t1, t2, t3, t4 = st.tabs(["📊 融合归因与风控", "⚡ 多空翻转 K 线", "🔮 5日厚尾概率锥", "🏛️ 财报 · 筹码 · 舆情"])
+    t1, t2, t3, t4, t5 = st.tabs(
+        ["📊 融合归因与风控", "⚡ 多空翻转 K 线", "🔮 5日厚尾概率锥", "🏛️ 财报 · 筹码 · 舆情", "📜 历史信号实盘追踪"]
+    )
 
     with t1:
         col_a, col_b = st.columns([1.2, 1])
@@ -294,3 +329,19 @@ if should_render_detail:
                     st.write(f"- {h}")
             else:
                 st.caption("近期未检索到高相关公司新闻。")
+
+    with t5:
+        st.caption("由每日盘后定时任务自动落盘至 `data/signal_ledger.jsonl`，满 5 个交易日后自动回验真实涨跌幅。")
+        stats, audit_df = evaluate_signal_ledger()
+        if stats["total"] == 0:
+            st.info("暂无历史信号台账记录；等每日飞书日报任务跑过 1 次后，这里会自动累计真实胜率与回验明细。")
+        else:
+            a1, a2, a3, a4 = st.columns(4)
+            a1.metric("累计记录信号", f"{stats['total']} 条")
+            a2.metric("已满 5 日可验样本", f"{stats['matured']} 条")
+            a3.metric("实盘方向胜率", f"{stats['win_rate_pct']}%")
+            a4.metric("看多信号 5 日均收益", f"{stats['avg_long_ret_pct']:+.2f}%")
+            st.dataframe(audit_df, width="stretch", hide_index=True)
+
+st.markdown("---")
+render_glossary_and_disclaimer()
