@@ -1,1 +1,59 @@
+from quant_studio.config.markets import normalize_ticker
 
+PRESET_UNIVERSES: dict[str, list[str]] = {
+    "US_TECH_CORE": [
+        "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA",
+        "AVGO", "ORCL", "CRM", "ADBE", "NFLX", "PLTR", "NOW", "UBER",
+    ],
+    "US_SEMICONDUCTORS": [
+        "NVDA", "AVGO", "TSM", "AMD", "QCOM", "TXN", "INTC",
+        "AMAT", "LRCX", "KLAC", "MU", "MRVL", "ARM", "ASML", "SMCI",
+    ],
+    "HK_HSTECH_CORE": [
+        "0700.HK", "9988.HK", "3690.HK", "1810.HK", "9618.HK",
+        "9888.HK", "9999.HK", "1024.HK", "0981.HK", "2015.HK",
+        "9868.HK", "9866.HK", "0268.HK", "0285.HK", "2382.HK",
+    ],
+    "HK_HIGH_DIVIDEND": [
+        "0005.HK", "0939.HK", "1398.HK", "3988.HK", "0941.HK",
+        "0883.HK", "0857.HK", "1088.HK", "0002.HK", "0006.HK",
+        "2388.HK", "0011.HK", "0388.HK", "1299.HK", "0728.HK",
+    ],
+}
+
+
+class UniverseManager:
+    """股票池管理器：支持内置核心池、组合池及自定义代码列表的去重与规范化。"""
+
+    @staticmethod
+    def list_presets() -> dict[str, int]:
+        return {name: len(tickers) for name, tickers in PRESET_UNIVERSES.items()}
+
+    @staticmethod
+    def resolve(universe_name: str | None = None, custom_tickers: list[str] | None = None) -> list[str]:
+        raw: list[str] = []
+        if universe_name:
+            key = universe_name.strip().upper()
+            if key == "ALL_US":
+                raw.extend(PRESET_UNIVERSES["US_TECH_CORE"])
+                raw.extend(PRESET_UNIVERSES["US_SEMICONDUCTORS"])
+            elif key == "ALL_HK":
+                raw.extend(PRESET_UNIVERSES["HK_HSTECH_CORE"])
+                raw.extend(PRESET_UNIVERSES["HK_HIGH_DIVIDEND"])
+            elif key in PRESET_UNIVERSES:
+                raw.extend(PRESET_UNIVERSES[key])
+            else:
+                raise ValueError(f"未知股票池 '{universe_name}'，可选值: {list(PRESET_UNIVERSES.keys()) + ['ALL_US', 'ALL_HK']}")
+
+        if custom_tickers:
+            raw.extend(custom_tickers)
+
+        # 规范化并保持原始顺序去重
+        seen: set[str] = set()
+        normalized: list[str] = []
+        for t in raw:
+            nt = normalize_ticker(t)
+            if nt and nt not in seen:
+                seen.add(nt)
+                normalized.append(nt)
+        return normalized
