@@ -2,22 +2,27 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from quant_studio.analytics.hmm_regime import GaussianHMMRegime
-from quant_studio.analyzer.regime import MarketRegimeAnalyzer
-from quant_studio.data.geo_politics import fetch_geopolitical_report
+from quant_studio.ui.shared_cache import (
+    cached_geo_report,
+    cached_hmm_regime,
+    cached_market_regime,
+    render_glossary_and_disclaimer,
+)
 from quant_studio.ui.theme import inject_terminal_theme, render_page_header, style_terminal_chart
 
 st.set_page_config(page_title="Quant Studio Pro · 宏观指挥舱", page_icon="🏛️", layout="wide")
 inject_terminal_theme()
 
-with st.spinner("正在融合美港股年线、VIX、无前视 HMM、FRED 美债利率与政策 EPU..."):
-    regime = MarketRegimeAnalyzer().evaluate()
-    geo = fetch_geopolitical_report()
+with st.spinner("正在加载全站共享宏观、无前视 HMM 与政策面缓存..."):
+    regime = cached_market_regime()
+    geo = cached_geo_report()
     hmm_spy, hmm_hsi = None, None
     try:
-        hmm_engine = GaussianHMMRegime()
-        hmm_spy = hmm_engine.fit_predict("SPY", period="3y", causal_mode="expanding")
-        hmm_hsi = hmm_engine.fit_predict("^HSI", period="3y", causal_mode="expanding")
+        hmm_spy = cached_hmm_regime("SPY", period="3y")
+    except Exception:
+        pass
+    try:
+        hmm_hsi = cached_hmm_regime("^HSI", period="3y")
     except Exception:
         pass
 
@@ -40,7 +45,7 @@ r1, r2, r3, r4, r5 = st.columns(5)
 r1.metric(
     "融合总仓位上限",
     f"{int(final_mult * 100)}%",
-    f"规则 {int(regime.position_multiplier*100)}% / HMM {int(hmm_avg_mult*100)}% / 政策 {int(geo.position_haircut*100)}%",
+    f"规则 {int(regime.position_multiplier * 100)}% / HMM {int(hmm_avg_mult * 100)}% / 政策 {int(geo.position_haircut * 100)}%",
 )
 r2.metric(
     "HMM 主导状态 (SPY / HSI)",
@@ -56,6 +61,8 @@ if regime.macro:
         f"HY利差 {m.hy_credit_spread_pct}%" if m.hy_credit_spread_pct is not None else None,
         delta_color="inverse",
     )
+else:
+    r4.metric("10Y 美债 / 信用利差", "N/A", "数据暂不可用")
 r5.metric(
     "政策不确定性 (US EPU)",
     f"{geo.us_epu_30d_avg}" if geo.us_epu_30d_avg is not None else "N/A",
@@ -80,52 +87,4 @@ with left:
         }
         for x in regime.indices
     ]
-    st.dataframe(pd.DataFrame(idx_rows), width="stretch", hide_index=True)
-
-    if hmm_spy and hmm_hsi:
-        st.markdown("#### 🌊 无前视 HMM 后验概率快照")
-        hmm_tbl = pd.DataFrame(
-            [
-                {
-                    "指数": "标普500 (SPY)",
-                    "当前状态": hmm_spy.current_state,
-                    "低波多头%": hmm_spy.probs["低波多头"],
-                    "震荡分化%": hmm_spy.probs["震荡分化"],
-                    "高波防御%": hmm_spy.probs["高波防御"],
-                    "建议仓位": f"{int(hmm_spy.position_multiplier * 100)}%",
-                },
-                {
-                    "指数": "恒生指数 (^HSI)",
-                    "当前状态": hmm_hsi.current_state,
-                    "低波多头%": hmm_hsi.probs["低波多头"],
-                    "震荡分化%": hmm_hsi.probs["震荡分化"],
-                    "高波防御%": hmm_hsi.probs["高波防御"],
-                    "建议仓位": f"{int(hmm_hsi.position_multiplier * 100)}%",
-                },
-            ]
-        )
-        st.dataframe(hmm_tbl, width="stretch", hide_index=True)
-
-with right:
-    st.markdown("#### 🌊 SPY 扩展窗口无前视 HMM 状态概率演化（近 1 年）")
-    if hmm_spy is not None:
-        hdf = hmm_spy.history_df.tail(252)
-        fig = go.Figure()
-        fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_bull"], stackgroup="one", name="低波多头%", line=dict(color="#00E676", width=1)))
-        fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_neutral"], stackgroup="one", name="震荡分化%", line=dict(color="#FFD740", width=1)))
-        fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_bear"], stackgroup="one", name="高波防御%", line=dict(color="#FF5252", width=1)))
-        fig.update_layout(yaxis_title="后验概率 (%)", yaxis=dict(range=[0, 100]))
-        st.plotly_chart(style_terminal_chart(fig, height=340), width="stretch")
-    else:
-        st.warning("HMM 模型数据拉取暂不可用，当前仅依据规则温度计与 FRED 评估。")
-
-st.markdown("---")
-st.markdown("### 🧭 精简投研工作台导航（左侧边栏切换）")
-workbenches = [
-    ("1 · Alpha Terminal（统一投研终端）", "融合总分排行 + 避雷熔断 + 多空翻转 K 线 + 5日厚尾概率锥 + SEC/港股筹码 + 舆情/财报一页全览。"),
-    ("2 · Strategy & Model Lab（策略与模型室）", "单票事件回测、Walk-Forward 防过拟合寻优、HRP 分层风险平价轮动与因子 RankIC 检验。"),
-    ("3 · Portfolio & Alerts（持仓与风控）", "模拟/实盘持仓追踪、2×ATR 动态止损告警、港股自选池云端同步与飞书风控日报。"),
-]
-cols = st.columns(3)
-for col, (t, desc) in zip(cols, workbenches):
-    col.markdown(f'<div class="qs-nav-card"><h4>{t}</h4><p>{desc}</p></div>', unsafe_allow_html=True)
+    st.dataframe(pd.DataFrame(idx_rows), width="stretch", hide
