@@ -19,6 +19,9 @@ from quant_studio.screener.universe import UniverseManager
 from quant_studio.strategies.base import StrategyRegistry
 from quant_studio.analytics.factor_research import FactorResearchEngine
 from quant_studio.engine.portfolio_backtester import PortfolioRotationBacktester, RotationConfig
+from quant_studio.analytics.forecaster import FiveDayForecaster
+from quant_studio.analytics.hmm_regime import GaussianHMMRegime
+from quant_studio.analytics.hrp import HRPOptimizer
 
 mcp = FastMCP("US-HK Quant Studio Pro")
 data_service = MarketDataService()
@@ -233,6 +236,36 @@ def evaluate_factor_ic(
         "t_stat": rep.t_stat,
         "verdict": rep.verdict,
         "quantile_ann_returns_pct": rep.quantile_ann_returns_pct,
+    }
+
+@mcp.tool()
+def forecast_next_5_days(ticker: str, period: str = "2y") -> dict:
+    """基于 Ridge 岭回归与 EWMA 波动率蒙特卡洛锥，预测个股未来 5 个交易日上涨概率、P10/P50/P90 价格区间及样本外胜率。"""
+    rep = FiveDayForecaster(data_service=data_service).forecast(ticker, period=period)
+    return {
+        "ticker": rep.ticker,
+        "as_of_date": rep.as_of_date,
+        "last_price": rep.last_price,
+        "prob_up_5d_pct": rep.prob_up_5d_pct,
+        "expected_5d_return_pct": rep.expected_5d_return_pct,
+        "p10_p50_p90_5d": [rep.p10_5d_price, rep.p50_5d_price, rep.p90_5d_price],
+        "oos_directional_accuracy_pct": rep.oos_directional_accuracy_pct,
+        "signal_summary": rep.signal_summary,
+        "daily_forecast": rep.forecast_table.to_dict(orient="records"),
+    }
+
+
+@mcp.tool()
+def optimize_portfolio_hrp(tickers: str, period: str = "2y") -> dict:
+    """HRP 分层风险平价组合配权（防同板块扎堆暴跌，tickers 逗号分隔，至少 3 只）。"""
+    t_list = [x.strip() for x in tickers.split(",") if x.strip()]
+    res = HRPOptimizer(data_service=data_service).optimize(t_list, period=period)
+    return {
+        "tickers": res["tickers"],
+        "date_range": res["date_range"],
+        "hrp_weights_pct": res["hrp_weights_pct"],
+        "inv_vol_weights_pct": res["inv_vol_weights_pct"],
+        "comparison": res["comparison"],
     }
     
 
