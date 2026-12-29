@@ -22,6 +22,7 @@ from quant_studio.engine.portfolio_backtester import PortfolioRotationBacktester
 from quant_studio.analytics.forecaster import FiveDayForecaster
 from quant_studio.analytics.hmm_regime import GaussianHMMRegime
 from quant_studio.analytics.hrp import HRPOptimizer
+from quant_studio.analytics.directional_signal import DirectionalSignalEngine
 
 mcp = FastMCP("US-HK Quant Studio Pro")
 data_service = MarketDataService()
@@ -266,6 +267,26 @@ def optimize_portfolio_hrp(tickers: str, period: str = "2y") -> dict:
         "hrp_weights_pct": res["hrp_weights_pct"],
         "inv_vol_weights_pct": res["inv_vol_weights_pct"],
         "comparison": res["comparison"],
+    }
+
+@mcp.tool()
+def check_long_short_flip(ticker: str, interval: str = "15m") -> dict:
+    """准实时判定个股建议做多还是做空、是否触发空转多/多转空、精确翻转临界价及动态调策建议。"""
+    rep = DirectionalSignalEngine().analyze(ticker, interval=interval)
+    return {
+        "ticker": rep.ticker,
+        "interval": rep.interval,
+        "as_of_time": rep.as_of_time,
+        "last_price": rep.last_price,
+        "direction_score": rep.direction_score,
+        "action": rep.action,
+        "flip_status": rep.flip_status,
+        "flip_trigger_price": rep.flip_trigger_price,
+        "dist_to_flip_pct": rep.dist_to_flip_pct,
+        "stop_loss": rep.stop_loss,
+        "take_profit_2r": rep.take_profit_2r,
+        "strategy_adjustment": rep.strategy_adjustment,
+        "reasons": rep.reasons,
     }
     
 
