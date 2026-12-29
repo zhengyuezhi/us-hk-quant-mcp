@@ -4,7 +4,7 @@ from datetime import date, timedelta
 import pandas as pd
 import yfinance as yf
 
-from quant_studio.config.markets import normalize_ticker
+from quant_studio.config.markets import get_market_rule, normalize_ticker
 from quant_studio.config.settings import get_settings
 from .base import DataProvider, StockSnapshot
 
@@ -12,12 +12,36 @@ logger = logging.getLogger(__name__)
 
 
 class YFinanceProvider(DataProvider):
-    """带指数退避重试与 fast_info 抗拦截兜底的 Yahoo Finance 数据源。"""
+    """带指数退避重试与 401/429 熔断兜底的 Yahoo Finance 数据源。"""
+
+    # 类级别熔断计时器：info 接口触发 401/429 时暂停请求 10 分钟，避免批量扫描刷屏卡顿
+    _info_blocked_until: float = 0.0
 
     def __init__(self, max_retries: int | None = None, backoff_sec: float | None = None):
         settings = get_settings()
         self.max_retries = max_retries or settings.quant_max_retries
         self.backoff_sec = backoff_sec or settings.quant_retry_backoff_sec
+
+    def _safe_get_info(self, t: yf.Ticker, symbol: str) -> dict:
+        now = time.monotonic()
+        if now < self.__class__._info_blocked_until:
+            return {}
+        try:
+            info = t.info or {}
+            # Yahoo 401 降级时常返回空字典或仅含 1~2 个空字段
+            if len(info) <= 2:
+                self.__class__._info_blocked_until = now + 600
+                logger.warning("Yahoo info 返回空数据（疑似 401/429 限流），已熔断 10 分钟并使用行情兜底。")
+                return {}
+            return info
+        except Exception as exc:
+            err_msg = str(exc)
+            if any(k in err_msg for k in ("401", "429", "Crumb", "Unauthorized")):
+                self.__class__._info_blocked_until = now + 600
+                logger.warning("Yahoo info 触发限流/401，已熔断 10 分钟并使用行情兜底。")
+            else:
+                logger.debug("info endpoint failed for %s: %s", symbol, exc)
+            return {}
 
     def fetch_ohlcv(
         self,
@@ -66,47 +90,33 @@ class YFinanceProvider(DataProvider):
 
     def fetch_snapshot(self, ticker: str) -> StockSnapshot:
         symbol = normalize_ticker(ticker)
+        rule = get_market_rule(symbol)
         t = yf.Ticker(symbol)
 
-        fi: dict = {}
-        try:
-            fast = t.fast_info
-            fi = {
-                "currency": fast.get("currency"),
-                "current_price": fast.get("lastPrice"),
-                "market_cap": fast.get("marketCap"),
-                "week52_high": fast.get("yearHigh"),
-                "week52_low": fast.get("yearLow"),
-            }
-        except Exception as exc:
-            logger.debug("fast_info failed for %s: %s", symbol, exc)
+        info = self._safe_get_info(t, symbol)
+        current_price = info.get("currentPrice") or info.get("regularMarketPrice")
 
-        if not fi.get("current_price"):
+        # 若 info 被熔断或未返回价格，直接用不依赖 Crumb 的 5 日 K 线收盘价兜底
+        if current_price is None:
             try:
                 hist = t.history(period="5d", auto_adjust=True)
-                if not hist.empty:
-                    fi["current_price"] = round(float(hist["Close"].iloc[-1]), 4)
+                if hist is not None and not hist.empty:
+                    current_price = round(float(hist["Close"].iloc[-1]), 4)
             except Exception as exc:
                 logger.debug("history fallback failed for %s: %s", symbol, exc)
-
-        info: dict = {}
-        try:
-            info = t.info or {}
-        except Exception as exc:
-            logger.debug("info endpoint rate-limited for %s: %s", symbol, exc)
 
         return StockSnapshot(
             ticker=symbol,
             name=info.get("shortName") or info.get("longName") or symbol,
-            currency=fi.get("currency") or info.get("currency"),
-            current_price=fi.get("current_price") or info.get("currentPrice") or info.get("regularMarketPrice"),
-            market_cap=fi.get("market_cap") or info.get("marketCap"),
+            currency=info.get("currency") or rule.currency,
+            current_price=current_price,
+            market_cap=info.get("marketCap"),
             trailing_pe=info.get("trailingPE"),
             forward_pe=info.get("forwardPE"),
             pb_ratio=info.get("priceToBook"),
             dividend_yield=info.get("dividendYield"),
-            week52_high=fi.get("week52_high") or info.get("fiftyTwoWeekHigh"),
-            week52_low=fi.get("week52_low") or info.get("fiftyTwoWeekLow"),
+            week52_high=info.get("fiftyTwoWeekHigh"),
+            week52_low=info.get("fiftyTwoWeekLow"),
             sector=info.get("sector"),
             industry=info.get("industry"),
         )
