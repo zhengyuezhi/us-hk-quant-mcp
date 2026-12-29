@@ -458,15 +458,12 @@ with st.expander("🧮 新开仓等风险定仓计算器（1R 止损 / 波动率
 # ==================== 一键推送飞书风控快报 ====================
 st.markdown("---")
 st.subheader("📨 飞书持仓风控快报测试")
-fc1, fc2 = st.columns([3, 1])
-custom_wh = fc1.text_input(
-    "可选：临时指定飞书 Webhook（留空则自动读取管理员 Secrets）",
-    value="",
-    type="password",
-)
-if fc2.button("📨 一键推送持仓快报", type="primary", width="stretch"):
+fc1, fc2, fc3 = st.columns([2.2, 1.5, 1])
+custom_wh = fc1.text_input("可选：临时 Webhook（留空读管理员 Secrets）", value="", type="password")
+custom_sec = fc2.text_input("可选：临时签名密钥（机器人开启签名时填）", value="", type="password")
+if fc3.button("📨 一键推送持仓快报", type="primary", width="stretch"):
     wh_url = custom_wh.strip() or (get_secret("FEISHU_WEBHOOK_URL") if is_admin else "")
-    wh_sec = "" if custom_wh.strip() else (get_secret("FEISHU_WEBHOOK_SECRET") if is_admin else "")
+    wh_sec = custom_sec.strip() if custom_wh.strip() else (get_secret("FEISHU_WEBHOOK_SECRET") if is_admin else "")
     if not wh_url:
         st.warning("请填入临时飞书 Webhook，或在管理员模式下配置 FEISHU_WEBHOOK_URL。")
     else:
@@ -494,7 +491,11 @@ if fc2.button("📨 一键推送持仓快报", type="primary", width="stretch"):
                 webhook_url=wh_url,
                 secret=wh_sec or None,
             )
-            st.success(f"飞书推送成功：{res}")
+            code = res.get("code", res.get("StatusCode", -1)) if isinstance(res, dict) else -1
+            if code == 0:
+                st.success("✅ 飞书推送成功，请前往飞书群查收风控卡片！")
+            else:
+                st.error(f"❌ 飞书拒收 (code={code})：{res.get('msg', res) if isinstance(res, dict) else res}")
         except Exception as exc:
             st.error(f"飞书推送失败：{exc}")
 
