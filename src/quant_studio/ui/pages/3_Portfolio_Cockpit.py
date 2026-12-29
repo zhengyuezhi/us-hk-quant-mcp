@@ -164,6 +164,7 @@ def _render_pms_upgrade_section(
     fx_map: dict[str, float],
     snapshot_mv_usd_map: dict[str, float],
 ) -> None:
+    fig_st = None
     st.markdown("---")
     st.subheader("🏛️ 买方组合管理系统（PMS 进阶：交易账本 · 事前风控 · 危机压测）")
 
@@ -238,7 +239,7 @@ def _render_pms_upgrade_section(
 
     # 计算供事前风控与压力测试使用的基准敞口（若交易账本为空，自动回退使用上方快照持仓）
     ledger_tickers = tuple(positions.keys())
-    ret_df_ledger, last_px_ledger = _load_pms_returns_and_prices(ledger_tickers, period="6mo")
+    _, last_px_ledger = _load_pms_returns_and_prices(ledger_tickers, period="6mo")
     ledger_notionals_usd: dict[str, float] = {}
     for tk, pos in positions.items():
         px = last_px_ledger.get(tk, pos.avg_cost)
@@ -308,31 +309,37 @@ def _render_pms_upgrade_section(
                     betas[tk] = 1.0
 
             stress_res = run_historical_stress_tests(active_notionals_usd, betas)
-            stress_df = pd.DataFrame(
-                [
-                    {
-                        "危机情景": s.scenario,
-                        "市场假设冲击": s.shock_desc,
-                        "预计损益 (USD)": s.estimated_pnl_usd,
-                        "预计组合回撤%": s.estimated_drawdown_pct,
-                    }
-                    for s in stress_res
-                ]
-            )
-            st.dataframe(stress_df, width="stretch", hide_index=True)
+            stress_rows = [
+                {
+                    "危机情景": s.scenario,
+                    "市场假设冲击": s.shock_desc,
+                    "预计损益 (USD)": s.estimated_pnl_usd,
+                    "预计组合回撤%": s.estimated_drawdown_pct,
+                }
+                for s in stress_res
+            ]
 
-            fig_st = px.bar(
-                stress_df,
-                x="预计组合回撤%",
-                y="危机情景",
-                orientation="h",
-                text="预计组合回撤%",
-                color="预计组合回撤%",
-                color_continuous_scale=["#FF5252", "#FFB74D"],
-                title="极端危机情景下当前组合预期回撤幅度 (%)",
-            )
-            fig_st.update_traces(texttemplate="%{text:.2f}%", textposition="outside")
-            st.plotly_chart(style_terminal_chart(fig_st, height=300), width="stretch")
+            if not stress_rows:
+                st.caption("暂无可绘制的极端危机压力测试数据。")
+            else:
+                stress_df = pd.DataFrame(stress_rows)
+                st.dataframe(stress_df, width="stretch", hide_index=True)
+
+                fig_st = px.bar(
+                    stress_df,
+                    x="预计组合回撤%",
+                    y="危机情景",
+                    orientation="h",
+                    text="预计组合回撤%",
+                    color="预计组合回撤%",
+                    color_continuous_scale=["#FF5252", "#FFB74D"],
+                    title="极端危机情景下当前组合预期回撤幅度 (%)",
+                )
+                fig_st.update_traces(texttemplate="%{text:.2f}%", textposition="outside")
+                st.plotly_chart(style_terminal_chart(fig_st, height=300), width="stretch")
+
+    if fig_st is None:
+        st.caption("提示：当前未生成危机压力测试图表（无有效敞口或压测结果）。")
 
 
 # 初始化会话账本（外部访客互不干扰）
