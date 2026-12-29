@@ -2,12 +2,12 @@ import time
 
 from quant_studio.analytics.fusion_engine import FusionSignalEngine
 from quant_studio.analytics.hmm_regime import GaussianHMMRegime
+from quant_studio.analytics.signal_audit import append_signal_records, calibrate_dimension_weights
 from quant_studio.analyzer.regime import MarketRegimeAnalyzer
 from quant_studio.data.geo_politics import fetch_geopolitical_report
 from quant_studio.data.watchlist import load_hk_watchlist
 from quant_studio.notify.feishu import send_feishu_card
 from quant_studio.portfolio.tracker import PaperPortfolioLedger
-from quant_studio.analytics.signal_audit import append_signal_records
 
 
 def main():
@@ -21,12 +21,15 @@ def main():
         for idx_sym, label in [("SPY", "美股SPY"), ("^HSI", "港股HSI")]:
             h_res = hmm_engine.fit_predict(idx_sym, period="3y", causal_mode="expanding")
             hmm_mults.append(h_res.position_multiplier)
-            hmm_notes.append(f"{label}:{h_res.current_state}({int(h_res.position_multiplier*100)}%)")
+            hmm_notes.append(f"{label}:{h_res.current_state}({int(h_res.position_multiplier * 100)}%)")
     except Exception:
         pass
 
     hmm_avg = (sum(hmm_mults) / len(hmm_mults)) if hmm_mults else regime.position_multiplier
-    final_mult = round(max(0.25, min(1.0, (0.55 * regime.position_multiplier + 0.45 * hmm_avg) * geo.position_haircut)), 2)
+    final_mult = round(
+        max(0.25, min(1.0, (0.55 * regime.position_multiplier + 0.45 * hmm_avg) * geo.position_haircut)),
+        2,
+    )
 
     lines: list[str] = [
         "**🌡️ 一、宏观、无前视 HMM 与政治面风控**",
@@ -79,9 +82,22 @@ def main():
         if r.hard_veto and r.flags:
             lines.append(f"  ↳ {r.flags[0]}")
 
+    # 四、自动落盘信号台账并执行 T+5 RankIC 权重自适应校准
+    try:
+        added_cnt = append_signal_records(reports)
+        cal_payload = calibrate_dimension_weights(save=True)
+        matured_total = int(cal_payload.get("matured_total", 0))
+        lines.extend(
+            [
+                "",
+                f"**📜 四、实盘审计与权重校准**：今日新入库 `{added_cnt}` 条信号，累计已满 5 日可验样本 `{matured_total}` 条。",
+            ]
+        )
+    except Exception as exc:
+        print("Signal audit/calibration warning:", exc)
+
     template = "red" if (veto_count > 0 or snap.alerts or final_mult <= 0.5) else ("orange" if final_mult < 0.80 else "green")
     title = f"Quant Studio 融合风控日报（建议总仓位 {int(final_mult * 100)}%）"
-    append_signal_records(reports)
     resp = send_feishu_card(title=title, markdown_body="\n".join(lines), template=template)
     print("Feishu push response:", resp)
 
