@@ -243,4 +243,9 @@ class ScreenerEngine:
 
         return ScreenerReport(
             strategy_name=config.name,
-            universe_
+            universe_size=len(tickers),
+            scanned_count=scanned_count,
+            passed_count=len(passed_rows),
+            failed_tickers=failed,
+            results=results,
+        )
