@@ -1,4 +1,5 @@
 from dataclasses import asdict
+import json
 import os
 import uvicorn
 from fastmcp import FastMCP
@@ -6,23 +7,32 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
 from quant_studio.analyzer.profiler import StockAnalyzer
+from quant_studio.analyzer.regime import MarketRegimeAnalyzer
+from quant_studio.analytics.directional_signal import DirectionalSignalEngine
+from quant_studio.analytics.factor_research import FactorResearchEngine
+from quant_studio.analytics.forecaster import FiveDayForecaster
+from quant_studio.analytics.fusion_engine import FusionSignalEngine
+from quant_studio.analytics.hmm_regime import GaussianHMMRegime
+from quant_studio.analytics.hrp import HRPOptimizer
+from quant_studio.analytics.institutional_sizing import (
+    compute_institutional_position_size,
+    fetch_upcoming_earnings_days,
+)
 from quant_studio.analytics.optimizer import StrategyOptimizer
 from quant_studio.analytics.risk import PortfolioRiskAnalyzer
+from quant_studio.api.mcp_v2_tools import register_institutional_v2_tools
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.config.settings import get_settings
 from quant_studio.data.cache import MarketDataService
+from quant_studio.data.geo_politics import fetch_geopolitical_report
+from quant_studio.data.watchlist import load_hk_watchlist
 from quant_studio.engine.backtester import BacktestEngine
 from quant_studio.engine.models import BacktestConfig
+from quant_studio.engine.portfolio_backtester import PortfolioRotationBacktester, RotationConfig
 from quant_studio.recommender.engine import RiskProfile, StockRecommender
 from quant_studio.screener.engine import PRESET_SCREENER_CONFIGS, ScreenerEngine
 from quant_studio.screener.universe import UniverseManager
 from quant_studio.strategies.base import StrategyRegistry
-from quant_studio.analytics.factor_research import FactorResearchEngine
-from quant_studio.engine.portfolio_backtester import PortfolioRotationBacktester, RotationConfig
-from quant_studio.analytics.forecaster import FiveDayForecaster
-from quant_studio.analytics.hmm_regime import GaussianHMMRegime
-from quant_studio.analytics.hrp import HRPOptimizer
-from quant_studio.analytics.directional_signal import DirectionalSignalEngine
 
 mcp = FastMCP("US-HK Quant Studio Pro")
 data_service = MarketDataService()
@@ -33,11 +43,17 @@ optimizer = StrategyOptimizer(backtester=backtester)
 risk_analyzer = PortfolioRiskAnalyzer(data_service=data_service)
 recommender = StockRecommender(data_service=data_service)
 
+# 无损挂载 4 个机构级 v2 工具：
+# run_fusion_diagnose / run_macro_hmm_regime / run_portfolio_institutional_audit / run_signal_ledger_audit
+register_institutional_v2_tools(mcp)
+
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(request):
-    return JSONResponse({"status": "ok", "version": "0.1.0"})
+    return JSONResponse({"status": "ok", "version": "2.0.0"})
 
+
+# ==================== 原有 12 个核心工具（完整保留，兼容旧版 Muse 指令） ====================
 
 @mcp.tool()
 def get_stock_snapshot(ticker: str) -> dict:
@@ -182,6 +198,7 @@ def recommend_stocks(
     tickers = UniverseManager.resolve(universe_name=universe if universe else None, custom_tickers=custom_list)
     return recommender.recommend(tickers, risk_profile=profile, period="1y", top_n=top_n).model_dump()
 
+
 @mcp.tool()
 def run_portfolio_rotation_backtest(
     universe: str = "US_TECH_CORE",
@@ -239,9 +256,10 @@ def evaluate_factor_ic(
         "quantile_ann_returns_pct": rep.quantile_ann_returns_pct,
     }
 
+
 @mcp.tool()
 def forecast_next_5_days(ticker: str, period: str = "2y") -> dict:
-    """基于 Ridge 岭回归与 EWMA 波动率蒙特卡洛锥，预测个股未来 5 个交易日上涨概率、P10/P50/P90 价格区间及样本外胜率。"""
+    """基于 Purged CV 岭回归与残差 Bootstrap 厚尾概率锥，预测个股未来 5 个交易日上涨概率、P10/P50/P90 价格区间及样本外校准胜率。"""
     rep = FiveDayForecaster(data_service=data_service).forecast(ticker, period=period)
     return {
         "ticker": rep.ticker,
@@ -251,6 +269,8 @@ def forecast_next_5_days(ticker: str, period: str = "2y") -> dict:
         "expected_5d_return_pct": rep.expected_5d_return_pct,
         "p10_p50_p90_5d": [rep.p10_5d_price, rep.p50_5d_price, rep.p90_5d_price],
         "oos_directional_accuracy_pct": rep.oos_directional_accuracy_pct,
+        "brier_score": getattr(rep, "brier_score", None),
+        "reliability_weight": getattr(rep, "reliability_weight", None),
         "signal_summary": rep.signal_summary,
         "daily_forecast": rep.forecast_table.to_dict(orient="records"),
     }
@@ -269,9 +289,10 @@ def optimize_portfolio_hrp(tickers: str, period: str = "2y") -> dict:
         "comparison": res["comparison"],
     }
 
+
 @mcp.tool()
 def check_long_short_flip(ticker: str, interval: str = "15m") -> dict:
-    """准实时判定个股建议做多还是做空、是否触发空转多/多转空、精确翻转临界价及动态调策建议。"""
+    """准实时判定个股建议做多还是做空、是否触发空转多/多转空（含 0.25xATR 缓冲防打脸）、精确翻转临界价及动态调策建议。"""
     rep = DirectionalSignalEngine().analyze(ticker, interval=interval)
     return {
         "ticker": rep.ticker,
@@ -288,7 +309,105 @@ def check_long_short_flip(ticker: str, interval: str = "15m") -> dict:
         "strategy_adjustment": rep.strategy_adjustment,
         "reasons": rep.reasons,
     }
-    
+
+
+# ==================== 新增 v2 批量融合扫描 + 买方等风险定仓计算器 ====================
+
+@mcp.tool()
+def batch_fusion_scan(
+    tickers_csv: str = "",
+    intraday_interval: str = "1d",
+    base_cap_pct: float = 15.0,
+) -> dict:
+    """批量运行多源正交融合扫描并按融合总分降序排行（最多 10 只；留空则扫描默认核心自选 + 港股自选池）。"""
+    if tickers_csv.strip():
+        targets = [x.strip() for x in tickers_csv.split(",") if x.strip()][:10]
+    else:
+        targets = list(dict.fromkeys(["NVDA", "AAPL", "MSFT", "TSLA", "0700.HK"] + load_hk_watchlist()[:5]))[:10]
+
+    regime = MarketRegimeAnalyzer().evaluate()
+    geo = fetch_geopolitical_report()
+    engine = FusionSignalEngine()
+
+    ranked = []
+    errors = []
+    for raw_t in targets:
+        try:
+            rep = engine.evaluate(
+                raw_t,
+                intraday_interval=intraday_interval,
+                base_single_cap_pct=base_cap_pct,
+                regime_report=regime,
+                geo_report=geo,
+            )
+            ranked.append(
+                {
+                    "ticker": rep.ticker,
+                    "last_price": rep.last_price,
+                    "fusion_score": rep.fusion_score,
+                    "conviction_pct": rep.conviction_pct,
+                    "conflict_pct": rep.conflict_pct,
+                    "action": rep.action,
+                    "hard_veto": rep.hard_veto,
+                    "max_position_pct": rep.max_position_pct,
+                    "flip_status": rep.flip_status,
+                    "flip_trigger_price": rep.flip_trigger_price,
+                    "stop_loss": rep.stop_loss,
+                }
+            )
+        except Exception as exc:
+            errors.append({"ticker": raw_t, "error": str(exc)})
+
+    ranked.sort(key=lambda x: x["fusion_score"], reverse=True)
+    return {
+        "macro_regime": regime.regime_cn,
+        "macro_position_cap_pct": int(round(max(0.25, min(1.0, regime.position_multiplier * geo.position_haircut)) * 100)),
+        "ranked_signals": ranked,
+        "errors": errors,
+    }
+
+
+@mcp.tool()
+def calculate_position_size(
+    ticker: str,
+    entry_price: float,
+    stop_loss_price: float,
+    account_equity_usd: float,
+    stock_ann_vol: float = 0.38,
+    risk_per_trade_pct: float = 0.01,
+    drawdown_from_hwm_pct: float = 0.0,
+    hk_lot_size: int = 100,
+    hkd_per_usd: float = 7.78,
+) -> dict:
+    """买方等风险定仓计算器：综合 1R 止损预算、波动率目标、回撤降杠杆、7日财报门禁与港股整手取整。"""
+    sym = normalize_ticker(ticker)
+    earn_days, earn_date = fetch_upcoming_earnings_days(sym)
+    ticket = compute_institutional_position_size(
+        ticker=sym,
+        entry_price=entry_price,
+        stop_loss_price=stop_loss_price,
+        account_equity_usd=account_equity_usd,
+        stock_ann_vol=stock_ann_vol,
+        hkd_per_usd=hkd_per_usd,
+        risk_per_trade_pct=risk_per_trade_pct,
+        drawdown_from_hwm_pct=drawdown_from_hwm_pct,
+        earnings_days=earn_days,
+        hk_lot_size=hk_lot_size,
+    )
+    return {
+        "ticker": ticket.ticker,
+        "recommended_shares": ticket.recommended_shares,
+        "actual_notional_usd": ticket.actual_notional_usd,
+        "actual_weight_pct": ticket.actual_weight_pct,
+        "max_stop_loss_usd": ticket.max_stop_loss_usd,
+        "stop_loss_pct_of_equity": ticket.stop_loss_pct_of_equity,
+        "binding_constraint": ticket.binding_constraint,
+        "drawdown_throttle": ticket.drawdown_throttle,
+        "earnings_haircut": ticket.earnings_haircut,
+        "upcoming_earnings": {"days_left": earn_days, "date": earn_date},
+        "notes": ticket.notes,
+    }
+
 
 class APIKeyMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
