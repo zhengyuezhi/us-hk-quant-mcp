@@ -87,4 +87,58 @@ with left:
         }
         for x in regime.indices
     ]
-    st.dataframe(pd.DataFrame(idx_rows), width="stretch", hide
+    st.dataframe(pd.DataFrame(idx_rows), width="stretch", hide_index=True)
+
+    hmm_rows = []
+    if hmm_spy is not None:
+        hmm_rows.append(
+            {
+                "指数": "标普500 (SPY)",
+                "当前状态": hmm_spy.current_state,
+                "低波多头%": hmm_spy.probs["低波多头"],
+                "震荡分化%": hmm_spy.probs["震荡分化"],
+                "高波防御%": hmm_spy.probs["高波防御"],
+                "建议仓位": f"{int(hmm_spy.position_multiplier * 100)}%",
+            }
+        )
+    if hmm_hsi is not None:
+        hmm_rows.append(
+            {
+                "指数": "恒生指数 (^HSI)",
+                "当前状态": hmm_hsi.current_state,
+                "低波多头%": hmm_hsi.probs["低波多头"],
+                "震荡分化%": hmm_hsi.probs["震荡分化"],
+                "高波防御%": hmm_hsi.probs["高波防御"],
+                "建议仓位": f"{int(hmm_hsi.position_multiplier * 100)}%",
+            }
+        )
+    if hmm_rows:
+        st.markdown("#### 🌊 无前视 HMM 后验概率快照")
+        st.dataframe(pd.DataFrame(hmm_rows), width="stretch", hide_index=True)
+
+with right:
+    st.markdown("#### 🌊 SPY 扩展窗口无前视 HMM 状态概率演化（近 1 年）")
+    if hmm_spy is not None:
+        hdf = hmm_spy.history_df.tail(252)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_bull"], stackgroup="one", name="低波多头%", line=dict(color="#00E676", width=1)))
+        fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_neutral"], stackgroup="one", name="震荡分化%", line=dict(color="#FFD740", width=1)))
+        fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_bear"], stackgroup="one", name="高波防御%", line=dict(color="#FF5252", width=1)))
+        fig.update_layout(yaxis_title="后验概率 (%)", yaxis=dict(range=[0, 100]))
+        st.plotly_chart(style_terminal_chart(fig, height=340), width="stretch")
+    else:
+        st.warning("HMM 模型数据拉取暂不可用，当前仅依据规则温度计与 FRED 评估。")
+
+st.markdown("---")
+st.markdown("### 🧭 精简投研工作台导航（左侧边栏切换）")
+workbenches = [
+    ("1 · Alpha Terminal（统一投研终端）", "融合总分排行 + 避雷熔断 + 多空翻转 K 线 + 5日厚尾概率锥 + SEC/港股筹码 + 舆情/财报一页全览。"),
+    ("2 · Strategy & Model Lab（策略与模型室）", "单票事件回测、Walk-Forward 防过拟合寻优、HRP 分层风险平价轮动与因子 RankIC 检验。"),
+    ("3 · Portfolio & Alerts（持仓与风控）", "模拟/实盘持仓追踪、2×ATR 动态止损告警、港股自选池云端同步与飞书风控日报。"),
+]
+cols = st.columns(3)
+for col, (t, desc) in zip(cols, workbenches):
+    col.markdown(f'<div class="qs-nav-card"><h4>{t}</h4><p>{desc}</p></div>', unsafe_allow_html=True)
+
+st.markdown("---")
+render_glossary_and_disclaimer()
