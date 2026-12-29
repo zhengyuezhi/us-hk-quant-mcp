@@ -78,13 +78,11 @@ class FusionSignalEngine:
         has_signal = False
         sb_5d = getattr(hk_rep, "southbound_5d_chg_pct", None)
         if isinstance(sb_5d, (int, float)) and np.isfinite(sb_5d):
-            # 南向 5 日持股比例变动：+0.5% 以上显著偏多，-0.5% 以下显著偏空
             score += float(np.clip(sb_5d * 80.0, -70.0, 70.0))
             has_signal = True
 
         short_m = getattr(hk_rep, "short_sell_turnover_hkd_m", None)
         if isinstance(short_m, (int, float)) and np.isfinite(short_m) and short_m > 0:
-            # 高额沽空施压扣分（温和权重，避免大盘股天然成交额大导致误伤）
             if short_m >= 800.0:
                 score -= 25.0
             elif short_m >= 300.0:
@@ -113,8 +111,24 @@ class FusionSignalEngine:
         regime = regime_report if regime_report is not None else MarketRegimeAnalyzer().evaluate()
         geo = geo_report if geo_report is not None else fetch_geopolitical_report()
 
-        # 1. 维度一：多周期趋势共振（日线 + 盘中）
-        daily_rep: DirectionalReport = self.dir_engine.analyze(sym, interval="1d")
+        # 1. 维度一：多周期趋势共振（日线 + 盘中，带降级容错）
+        daily_rep: DirectionalReport | None = None
+        daily_fallback_used = False
+        try:
+            daily_rep = self.dir_engine.analyze(sym, interval="1d")
+        except Exception as exc:
+            logger.warning("Daily 1d unavailable for %s, trying intraday fallback: %s", sym, exc)
+            for fb_iv in ([intraday_interval, "1h", "30m"] if intraday_interval != "1d" else ["1h", "30m"]):
+                try:
+                    daily_rep = self.dir_engine.analyze(sym, interval=fb_iv)
+                    daily_fallback_used = True
+                    flags.append(f"日线 1d 数据不足，已降级使用 {fb_iv} 作为基准趋势腿")
+                    break
+                except Exception:
+                    continue
+            if daily_rep is None:
+                raise ValueError(f"{sym} 在 1d 及备选周期下均无足够有效 K 线，无法完成融合评估。") from exc
+
         exec_rep = daily_rep
         mtf_aligned = True
 
@@ -122,14 +136,18 @@ class FusionSignalEngine:
             try:
                 intra_rep = self.dir_engine.analyze(sym, interval=intraday_interval)
                 exec_rep = intra_rep
-                same_sign = (daily_rep.direction_score * intra_rep.direction_score) >= 0
-                mtf_aligned = bool(same_sign)
-                trend_score = 0.60 * daily_rep.direction_score + 0.40 * intra_rep.direction_score
-                if not mtf_aligned:
-                    trend_score *= 0.72
-                    flags.append(
-                        f"大小周期分歧：日线({daily_rep.direction_score:+.0f}) vs {intraday_interval}({intra_rep.direction_score:+.0f})，趋势分已折减"
-                    )
+                if daily_fallback_used:
+                    mtf_aligned = True
+                    trend_score = intra_rep.direction_score
+                else:
+                    same_sign = (daily_rep.direction_score * intra_rep.direction_score) >= 0
+                    mtf_aligned = bool(same_sign)
+                    trend_score = 0.60 * daily_rep.direction_score + 0.40 * intra_rep.direction_score
+                    if not mtf_aligned:
+                        trend_score *= 0.72
+                        flags.append(
+                            f"大小周期分歧：日线({daily_rep.direction_score:+.0f}) vs {intraday_interval}({intra_rep.direction_score:+.0f})，趋势分已折减"
+                        )
             except Exception as exc:
                 logger.warning("Intraday %s unavailable for %s, fallback to 1d: %s", intraday_interval, sym, exc)
                 trend_score = daily_rep.direction_score
@@ -220,19 +238,16 @@ class FusionSignalEngine:
         active_weights_pct = {k: round(norm_w.get(k, 0.0) * 100.0, 1) for k in dim_scores.keys()}
         raw_fusion = sum(dim_scores[k] * norm_w.get(k, 0.0) for k in dim_scores.keys())
 
-        # 计算加权跨源分歧度（各维度打架越严重，分歧度越高）
         weighted_var = sum(norm_w.get(k, 0.0) * ((dim_scores[k] - raw_fusion) ** 2) for k in dim_scores.keys())
         weighted_std = math.sqrt(max(0.0, weighted_var))
         conflict_pct = round(min(100.0, (weighted_std / 80.0) * 100.0), 1)
 
-        # 分歧度惩罚：最高压减 42% 方向强度
         conflict_damping = max(0.58, 1.0 - 0.42 * (conflict_pct / 100.0))
         fusion_score = round(float(np.clip(raw_fusion * conflict_damping, -100.0, 100.0)), 1)
 
         if conflict_pct >= 45.0:
             flags.append(f"跨源分歧偏大 ({conflict_pct}%)，已触发方向强度衰减与仓位折减")
 
-        # 综合置信度（由数据覆盖率、跨源一致性与方向显著性共同决定）
         conviction = (
             0.40 * data_coverage_pct
             + 0.35 * (100.0 - conflict_pct)
@@ -242,7 +257,6 @@ class FusionSignalEngine:
             conviction *= 0.85
         conviction_pct = round(float(np.clip(conviction, 10.0, 98.0)), 1)
 
-        # 宏观 × 政治面仓位乘数
         macro_mult = max(0.25, min(1.0, float(regime.position_multiplier) * float(geo.position_haircut)))
 
         # ==================== 避雷熔断与最终行动指令 ====================
