@@ -1,0 +1,20 @@
+{
+  "updated_at": "2026-12-29 10:45:45 UTC",
+  "values": {
+    "BAMLH0A0HYM2": {
+      "value": 3.53,
+      "obs_date": "2026-12-24",
+      "source": "fred_csv"
+    },
+    "T10Y2Y": {
+      "value": 0.19,
+      "obs_date": "2026-12-28",
+      "source": "fred_csv"
+    },
+    "DGS10": {
+      "value": 5.04,
+      "obs_date": "2026-12-24",
+      "source": "fred_csv"
+    }
+  }
+}
