@@ -30,6 +30,13 @@ render_page_header(
     badge_level="green",
 )
 
+MAX_SCAN_TARGETS = 25
+
+
+def _is_flip_event(status: str) -> bool:
+    text = (status or "").lower()
+    return any(k in text for k in ("转多", "转空", "flip", "reversal", "多转空", "空转多"))
+
 
 def _build_markdown_report(f_rep: FusedDecisionReport, dir_rep, fc_rep, fq_rep, nw_rep) -> str:
     lines = [
@@ -61,13 +68,19 @@ with st.sidebar:
     presets = ["自定义自选", "港股自选池 (云端)"] + list(UniverseManager.list_presets())
     pool_choice = st.selectbox("选择扫描股票池", presets, index=0)
     custom_raw = st.text_input(
-        "自定义代码（逗号分隔，最多 10 只）",
+        f"自定义代码（逗号分隔，最多 {MAX_SCAN_TARGETS} 只）",
         value="NVDA, AAPL, MSFT, TSLA, 0700.HK, 9988.HK, 06166.HK",
+        disabled=(pool_choice != "自定义自选"),
+    )
+    merge_watchlist_in_custom = st.checkbox(
+        "自定义模式下自动合并港股自选池",
+        value=False,
         disabled=(pool_choice != "自定义自选"),
     )
     intra_iv = st.selectbox("盘中共振周期", ["15m", "30m", "1h", "1d"], index=2)
     base_cap = st.slider("单票基础仓位上限 (%)", 5.0, 25.0, 15.0, step=1.0)
     hide_veto = st.checkbox("排行表自动隐藏避雷熔断标的", value=False)
+    only_flip_rows = st.checkbox("排行表仅看「多转空 / 空转多」信号", value=False)
 
     st.markdown("---")
     st.subheader("🇭🇰 港股盘后同步自选池")
@@ -98,18 +111,37 @@ with st.sidebar:
                 st.session_state["visitor_hk_wl"] = [x for x in st.session_state["visitor_hk_wl"] if x != del_hk]
             st.rerun()
 
-# 解析目标池
+# 解析目标池（保序去重 + 支持合并自选池）
 if pool_choice == "自定义自选":
-    scan_targets = [x.strip() for x in custom_raw.split(",") if x.strip()][:10]
+    raw_list = [x.strip() for x in custom_raw.split(",") if x.strip()]
+    if merge_watchlist_in_custom:
+        raw_list.extend(hk_wl)
 elif pool_choice == "港股自选池 (云端)":
-    scan_targets = hk_wl[:10]
+    raw_list = list(hk_wl)
 else:
-    scan_targets = UniverseManager.resolve(universe_name=pool_choice)[:10]
+    raw_list = list(UniverseManager.resolve(universe_name=pool_choice))
+
+scan_targets: list[str] = []
+seen_tickers: set[str] = set()
+for raw_t in raw_list:
+    norm_t = normalize_ticker(raw_t)
+    if norm_t and norm_t not in seen_tickers:
+        seen_tickers.add(norm_t)
+        scan_targets.append(norm_t)
+    if len(scan_targets) >= MAX_SCAN_TARGETS:
+        break
+
+scan_signature = (tuple(scan_targets), intra_iv, float(base_cap))
 
 # ==================== 上半区：批量融合雷达排行 ====================
-c_btn1, c_btn2 = st.columns([1.4, 3.6])
-run_scan = c_btn1.button(f"⚡ 一键融合扫描 ({len(scan_targets)} 只标的)", type="primary", width="stretch")
-c_btn2.caption("已开启全站 10 分钟跨用户共享缓存，多人同时扫描秒级响应且避免上游限流。")
+c_btn1, c_btn2 = st.columns([1.6, 3.4])
+run_scan = c_btn1.button(
+    f"⚡ 一键融合扫描 ({len(scan_targets)} 只标的)",
+    type="primary",
+    width="stretch",
+    disabled=len(scan_targets) == 0,
+)
+c_btn2.caption("已开启全站 10 分钟跨用户共享缓存，并按当前名单/周期/仓位上限做签名隔离。")
 
 if run_scan:
     results: dict[str, FusedDecisionReport] = {}
@@ -126,14 +158,28 @@ if run_scan:
             errors.append(f"{raw_t}: {exc}")
 
     prog.empty()
+    st.session_state["alpha_scan_sig"] = scan_signature
     st.session_state["alpha_scan_results"] = results
     st.session_state["alpha_scan_errors"] = errors
 
 scan_map: dict[str, FusedDecisionReport] = st.session_state.get("alpha_scan_results", {})
+cached_sig = st.session_state.get("alpha_scan_sig")
+if scan_map and cached_sig != scan_signature:
+    st.caption("ℹ️ 当前侧边栏名单或参数已变更，上方结果仍为上次扫描快照；点击按钮可刷新。")
+
 if scan_map:
+    flip_reps = [rep for rep in scan_map.values() if _is_flip_event(rep.flip_status)]
+    if flip_reps:
+        flip_labels = "、".join(f"{r.ticker}（{r.flip_status} @ {r.flip_trigger_price}）" for r in flip_reps)
+        st.warning(f"🔄 **本轮探测到多空翻转信号**：{flip_labels}")
+    else:
+        st.caption("🔄 本轮扫描暂无刚触发的「多转空 / 空转多」信号，当前均处于趋势延续或震荡观察区间。")
+
     rows = []
     for rep in scan_map.values():
         if hide_veto and rep.hard_veto:
+            continue
+        if only_flip_rows and not _is_flip_event(rep.flip_status):
             continue
         rows.append(
             {
@@ -154,6 +200,8 @@ if scan_map:
     if rows:
         rank_df = pd.DataFrame(rows).sort_values("融合总分", ascending=False)
         st.dataframe(rank_df, width="stretch", hide_index=True)
+    else:
+        st.info("当前筛选条件下没有匹配的标的（可取消「仅看多转空/空转多」或「隐藏避雷熔断」）。")
 
     for err in st.session_state.get("alpha_scan_errors", []):
         st.warning(f"跳过 {err}")
@@ -206,7 +254,7 @@ if should_render_detail:
     k1.metric("融合总分", f"{f_rep.fusion_score:+.1f}", f"置信 {f_rep.conviction_pct}%")
     k2.metric("最终建议", f_rep.action.split(" ")[-1], f"单票上限 {f_rep.max_position_pct}%")
     k3.metric("跨源分歧 / 覆盖", f"{f_rep.conflict_pct}%", f"覆盖率 {f_rep.data_coverage_pct}%", delta_color="inverse")
-    k4.metric("临界翻转价", f"{f_rep.flip_trigger_price}", f"距现价 {dir_rep.dist_to_flip_pct:+.2f}%")
+    k4.metric("翻转 / 临界价", f"{f_rep.flip_trigger_price}", f"{f_rep.flip_status} ({dir_rep.dist_to_flip_pct:+.2f}%)")
     k5.metric("2×ATR 参考止损", f"{f_rep.stop_loss}", f"2R 目标 {f_rep.take_profit_2r}")
     k6.metric("5日上涨概率", f"{fc_rep.prob_up_5d_pct}%" if fc_rep else "N/A", f"可靠性 {fc_rep.reliability_weight}" if fc_rep else "")
 
@@ -239,6 +287,7 @@ if should_render_detail:
             st.plotly_chart(style_terminal_chart(fig_dim, height=340), width="stretch")
         with col_b:
             st.markdown("#### 🛡️ 策略执行与风控提示")
+            st.write(f"- **翻转状态**：{f_rep.flip_status}（临界价 `{f_rep.flip_trigger_price}`，距现价 `{dir_rep.dist_to_flip_pct:+.2f}%`）")
             st.write(f"- **动态调策**：{dir_rep.strategy_adjustment}")
             st.write(f"- **多周期共振**：{'🟢 日线与盘中方向一致' if f_rep.mtf_aligned else '🟡 大小周期存在分歧（已自动降权）'}")
             if f_rep.flags:
