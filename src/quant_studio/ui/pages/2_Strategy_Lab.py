@@ -6,8 +6,10 @@ import streamlit as st
 
 from quant_studio.analytics.directional_signal import _compute_supertrend
 from quant_studio.analytics.hrp import compute_hrp_weights
+from quant_studio.analytics.institutional_sizing import compute_psr_dsr
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.data.cache import MarketDataService
+from quant_studio.ui.shared_cache import render_glossary_and_disclaimer
 from quant_studio.ui.theme import inject_terminal_theme, render_page_header, style_terminal_chart
 
 st.set_page_config(page_title="Strategy & Model Lab · 策略与模型室", page_icon="🧪", layout="wide")
@@ -15,8 +17,8 @@ inject_terminal_theme()
 
 render_page_header(
     title="Strategy & Model Lab · 策略回测与模型验证室",
-    subtitle="美港股真实摩擦税费回测 · Walk-Forward 防过拟合 · HRP 分层风险平价轮动 · 截面因子 RankIC",
-    badge_text="含港股 0.1% 印花税模型",
+    subtitle="美港股真实摩擦税费回测 · PSR/DSR 防过拟合审计 · HRP 分层风险平价轮动 · 截面因子 RankIC",
+    badge_text="含港股 0.1% 印花税 + DSR 验真",
     badge_level="green",
 )
 
@@ -86,7 +88,7 @@ tab1, tab2, tab3, tab4 = st.tabs(
     ["📈 单票事件回测（含真实税费）", "🛡️ Walk-Forward 寻优与蒙特卡洛", "🧩 多标的 HRP 轮动回测", "🔬 截面因子 RankIC 检验"]
 )
 
-# ==================== Tab 1: 单票真实摩擦回测 ====================
+# ==================== Tab 1: 单票真实摩擦回测 + PSR 统计验真 ====================
 with tab1:
     c1, c2, c3, c4 = st.columns([2, 2, 1, 1])
     bt_ticker = c1.text_input("回测标的（美股/港股）", value="0700.HK")
@@ -140,8 +142,16 @@ with tab1:
             k1.metric("扣费后年化收益", f"{m_net['年化收益%']}%", f"基准 {m_bh['年化收益%']}%")
             k2.metric("扣费后夏普比率", f"{m_net['夏普比率']}", f"基准 {m_bh['夏普比率']}")
             k3.metric("最大回撤", f"{m_net['最大回撤%']}%", f"基准 {m_bh['最大回撤%']}%", delta_color="inverse")
-            k4.metric("调仓次数", f"{trade_count} 次", f"单边摩擦 {fee_rate*100:.2f}%")
+            k4.metric("调仓次数", f"{trade_count} 次", f"单边摩擦 {fee_rate * 100:.2f}%")
             k5.metric("税费+滑点拖累", f"-{fee_drag_pct}%", "港股含 0.1% 印花税" if sym.endswith(".HK") else "美股低佣口径")
+
+            # 统计显著性验真（PSR / MinTRL）
+            audit = compute_psr_dsr(strat_ret_net, n_trials=1)
+            min_trl_str = f"{audit.min_trl_years} 年" if audit.min_trl_years is not None else "不可证实"
+            st.info(
+                f"📊 **统计验真（PSR）**：{audit.verdict}  "
+                f"｜ 偏度 `{audit.skewness}` ｜ 峰度 `{audit.kurtosis_raw}` ｜ PSR `{audit.psr_pct}%` ｜ 最小显著年限 `{min_trl_str}`"
+            )
 
             fig = go.Figure()
             fig.add_trace(go.Scatter(x=eq_net.index, y=eq_net, name="策略净值（扣真实税费）", line=dict(color="#00E676", width=2.2)))
@@ -150,9 +160,9 @@ with tab1:
             fig.update_layout(title=f"{sym} · {bt_strat} 净值对比（T+1 严格无前视）")
             st.plotly_chart(style_terminal_chart(fig, height=400), width="stretch")
 
-# ==================== Tab 2: Walk-Forward 防过拟合与蒙特卡洛 ====================
+# ==================== Tab 2: Walk-Forward 防过拟合 + DSR 多重检验审计 + 蒙特卡洛 ====================
 with tab2:
-    st.caption("通过滚动训练/样本外测试检验参数是否过拟合，并用 1,000 次 Bootstrap 蒙特卡洛模拟 95%/99% 极端回撤风险")
+    st.caption("通过滚动训练/样本外测试 + DSR 多重检验惩罚揭穿参数过拟合，并用 1,000 次 Bootstrap 模拟 95%/99% 极端回撤风险")
     w1, w2 = st.columns([2, 1])
     wf_ticker = w1.text_input("检验标的", value="NVDA", key="wf_tk")
     wf_period = w2.selectbox("历史窗口", ["2y", "3y", "5y"], index=1, key="wf_p")
@@ -167,25 +177,25 @@ with tab2:
             ret = df["Close"].pct_change().fillna(0.0)
             fast_grid = [5, 10, 15, 20]
             slow_grid = [30, 50, 80, 100]
+            valid_pairs = [(f_p, s_p) for f_p in fast_grid for s_p in slow_grid if f_p < s_p]
 
             train_len, test_len = 180, 60
             oos_rets = []
             fold_rows = []
+            all_trial_sharpes: list[float] = []
 
             for start in range(0, len(df) - train_len - 20, test_len):
                 tr_end = start + train_len
                 te_end = min(tr_end + test_len, len(df))
                 best_sh, best_pair = -99.0, (10, 50)
 
-                for f_p in fast_grid:
-                    for s_p in slow_grid:
-                        if f_p >= s_p:
-                            continue
-                        sig = _generate_single_signal(df.iloc[start:tr_end], "双均线趋势 (MA Cross)", f_p, s_p).shift(1).fillna(0.0)
-                        r_tr = sig * ret.iloc[start:tr_end] - sig.diff().abs().fillna(0.0) * fee_rate
-                        sh = (r_tr.mean() / r_tr.std() * np.sqrt(252.0)) if r_tr.std() > 0 else -10.0
-                        if sh > best_sh:
-                            best_sh, best_pair = float(sh), (f_p, s_p)
+                for f_p, s_p in valid_pairs:
+                    sig = _generate_single_signal(df.iloc[start:tr_end], "双均线趋势 (MA Cross)", f_p, s_p).shift(1).fillna(0.0)
+                    r_tr = sig * ret.iloc[start:tr_end] - sig.diff().abs().fillna(0.0) * fee_rate
+                    sh = (float(r_tr.mean()) / float(r_tr.std()) * np.sqrt(252.0)) if r_tr.std() > 0 else -10.0
+                    all_trial_sharpes.append(sh)
+                    if sh > best_sh:
+                        best_sh, best_pair = sh, (f_p, s_p)
 
                 # 用训练集最优参数在紧邻的未来测试集跑样本外表现
                 sig_full = _generate_single_signal(df.iloc[start:te_end], "双均线趋势 (MA Cross)", best_pair[0], best_pair[1]).shift(1).fillna(0.0)
@@ -195,7 +205,7 @@ with tab2:
                 te_sh = (float(r_te.mean()) / float(r_te.std()) * np.sqrt(252.0)) if r_te.std() > 0 else 0.0
                 fold_rows.append(
                     {
-                        "测试区间": f"{df.index[tr_end].strftime('%Y-%m-%d')} ~ {df.index[te_end-1].strftime('%Y-%m-%d')}",
+                        "测试区间": f"{df.index[tr_end].strftime('%Y-%m-%d')} ~ {df.index[te_end - 1].strftime('%Y-%m-%d')}",
                         "入选参数": f"MA({best_pair[0]}, {best_pair[1]})",
                         "样本内夏普": round(best_sh, 2),
                         "样本外夏普": round(te_sh, 2),
@@ -205,6 +215,13 @@ with tab2:
             oos_series = pd.concat(oos_rets)
             oos_eq = (1.0 + oos_series).cumprod()
             m_oos = _calc_perf_metrics(oos_series, oos_eq)
+
+            # 多重检验 DSR 审计（扣除 16 组均线网格寻优的选择偏差）
+            audit_wf = compute_psr_dsr(
+                oos_series,
+                n_trials=len(valid_pairs),
+                trial_sharpes_ann=all_trial_sharpes,
+            )
 
             # 1000 次 Bootstrap 蒙特卡洛极端回撤分布
             rng = np.random.default_rng(42)
@@ -218,11 +235,20 @@ with tab2:
             dd_p95 = round(float(np.percentile(sim_dds, 5)), 2)
             dd_p99 = round(float(np.percentile(sim_dds, 1)), 2)
 
-            k1, k2, k3, k4 = st.columns(4)
+            k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric("样本外拼接年化", f"{m_oos['年化收益%']}%")
             k2.metric("样本外夏普比率", f"{m_oos['夏普比率']}")
-            k3.metric("蒙特卡洛 95% 极端回撤", f"{dd_p95}%", delta_color="inverse")
-            k4.metric("蒙特卡洛 99% 极端回撤", f"{dd_p99}%", delta_color="inverse")
+            k3.metric("去膨化夏普 DSR", f"{audit_wf.dsr_pct}%", f"原始 PSR {audit_wf.psr_pct}%")
+            k4.metric("蒙特卡洛 95% 极端回撤", f"{dd_p95}%", delta_color="inverse")
+            k5.metric("蒙特卡洛 99% 极端回撤", f"{dd_p99}%", delta_color="inverse")
+
+            wf_trl = f"{audit_wf.min_trl_years} 年" if audit_wf.min_trl_years is not None else "∞"
+            if audit_wf.dsr_pct >= 90.0:
+                st.success(f"📊 **多重检验审计（DSR）**：{audit_wf.verdict}（偏度 `{audit_wf.skewness}`，峰度 `{audit_wf.kurtosis_raw}`，MinTRL `{wf_trl}`）")
+            elif audit_wf.dsr_pct >= 65.0:
+                st.warning(f"📊 **多重检验审计（DSR）**：{audit_wf.verdict}（偏度 `{audit_wf.skewness}`，峰度 `{audit_wf.kurtosis_raw}`，MinTRL `{wf_trl}`）")
+            else:
+                st.error(f"📊 **多重检验审计（DSR）**：{audit_wf.verdict}（偏度 `{audit_wf.skewness}`，峰度 `{audit_wf.kurtosis_raw}`，MinTRL `{wf_trl}`）")
 
             c_l, c_r = st.columns([1.2, 1])
             with c_l:
@@ -233,7 +259,7 @@ with tab2:
                 fig_mc.update_traces(marker_color="#FF5252")
                 st.plotly_chart(style_terminal_chart(fig_mc, height=320), width="stretch")
 
-# ==================== Tab 3: 多标的 HRP 轮动回测 ====================
+# ==================== Tab 3: 多标的 HRP 轮动回测 + DSR 验真 ====================
 with tab3:
     st.caption("多标的共享资金池定期动量选股 + HRP 分层风险平价 / 波动率倒数 / 等权配权对比（扣除真实换手与港股印花税）")
     r1, r2, r3, r4 = st.columns([3, 1, 1, 1])
@@ -299,12 +325,17 @@ with tab3:
 
             m_port = _calc_perf_metrics(port_ret, port_eq)
             m_ew = _calc_perf_metrics(ew_ret, ew_eq)
+            audit_rot = compute_psr_dsr(port_ret, n_trials=3)
 
-            k1, k2, k3, k4 = st.columns(4)
+            k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric(f"{weight_mode} 年化", f"{m_port['年化收益%']}%", f"等权基准 {m_ew['年化收益%']}%")
             k2.metric("组合夏普比率", f"{m_port['夏普比率']}", f"等权基准 {m_ew['夏普比率']}")
             k3.metric("最大回撤", f"{m_port['最大回撤%']}%", f"等权基准 {m_ew['最大回撤%']}%", delta_color="inverse")
             k4.metric("累计换手税费", f"-{round(float(fee_series.sum()) * 100.0, 2)}%", f"每 {rebal_days} 日再平衡")
+            k5.metric("去膨化夏普 DSR", f"{audit_rot.dsr_pct}%", f"PSR {audit_rot.psr_pct}%")
+
+            rot_trl = f"{audit_rot.min_trl_years} 年" if audit_rot.min_trl_years is not None else "不可证实"
+            st.info(f"📊 **轮动策略统计验真**：{audit_rot.verdict}（偏度 `{audit_rot.skewness}`，峰度 `{audit_rot.kurtosis_raw}`，MinTRL `{rot_trl}`）")
 
             fig_r = go.Figure()
             fig_r.add_trace(go.Scatter(x=port_eq.index, y=port_eq, name=f"动量轮动 ({weight_mode})", line=dict(color="#00E676", width=2.2)))
@@ -391,3 +422,6 @@ with tab4:
                 fig_ic.add_trace(go.Scatter(x=cum_ic_df.index, y=cum_ic_df[col], name=col))
             fig_ic.update_layout(title=f"各因子累计 RankIC 走势（前瞻 {fwd_days} 交易日）")
             st.plotly_chart(style_terminal_chart(fig_ic, height=380), width="stretch")
+
+st.markdown("---")
+render_glossary_and_disclaimer()
