@@ -17,6 +17,8 @@ from quant_studio.recommender.engine import RiskProfile, StockRecommender
 from quant_studio.screener.engine import PRESET_SCREENER_CONFIGS, ScreenerEngine
 from quant_studio.screener.universe import UniverseManager
 from quant_studio.strategies.base import StrategyRegistry
+from quant_studio.analytics.factor_research import FactorResearchEngine
+from quant_studio.engine.portfolio_backtester import PortfolioRotationBacktester, RotationConfig
 
 mcp = FastMCP("US-HK Quant Studio Pro")
 data_service = MarketDataService()
