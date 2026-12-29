@@ -1,156 +1,248 @@
-from datetime import datetime, timedelta, timezone
-import io
+from __future__ import annotations
+
+import json
 import logging
+import os
 import time
-import urllib.request
-import pandas as pd
-from pydantic import BaseModel
-import yfinance as yf
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import requests
+
+from quant_studio.ops.health_monitor import ProviderHealthMonitor
 
 logger = logging.getLogger(__name__)
 
-FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={start_date}"
+SERIES_IDS = ("DGS10", "T10Y2Y", "BAMLH0A0HYM2")
+SNAPSHOT_PATHS = (
+    Path("data/macro_snapshot.json"),
+    Path("/tmp/quant_studio_macro_snapshot.json"),
+)
+_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; QuantStudioPro/2.0)",
+    "Accept": "text/csv,text/plain,*/*",
+}
 
-_MACRO_CACHE: dict[str, object] = {"ts": 0.0, "ttl": 0.0, "data": None}
+# 一旦 FRED 在线兜底触发超时/异常，10 分钟内不再发起在线请求，防止页面阻塞
+_FRED_COOLDOWN_SEC = 600
+_FRED_COOLDOWN_UNTIL = 0.0
 
 
-class MacroSnapshot(BaseModel):
-    as_of_date: str | None = None
+@dataclass
+class MacroReport:
     us10y_yield_pct: float | None = None
-    us10y_chg_20d_bps: float | None = None
     yield_curve_10y2y_pct: float | None = None
     hy_credit_spread_pct: float | None = None
-    stress_level: str = "NORMAL"  # NORMAL / ELEVATED / HIGH
-    summary: str = "宏观利率数据暂不可用"
+    us10y_date: str | None = None
+    yield_curve_date: str | None = None
+    hy_spread_date: str | None = None
+    updated_at: str = "N/A"
+    source: str = "snapshot"
+    is_inverted: bool = False
+    stress_level: str = "正常"
+    position_multiplier: float = 1.0
+    summary: str = ""
+    warnings: list[str] = field(default_factory=list)
+
+    # 兼容不同调用方可能使用的常用字段别名
+    @property
+    def dgs10_pct(self) -> float | None:
+        return self.us10y_yield_pct
+
+    @property
+    def t10y2y_pct(self) -> float | None:
+        return self.yield_curve_10y2y_pct
+
+    @property
+    def curve_10y2y_pct(self) -> float | None:
+        return self.yield_curve_10y2y_pct
+
+    @property
+    def hy_spread_pct(self) -> float | None:
+        return self.hy_credit_spread_pct
+
+    @property
+    def as_of_date(self) -> str:
+        return self.updated_at
 
 
-def _fetch_fred_series(series_id: str, timeout: int = 15, lookback_days: int = 450, retries: int = 2) -> pd.Series:
-    start_date = (datetime.now(tz=timezone.utc) - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
-    url = FRED_CSV_URL.format(series_id=series_id, start_date=start_date)
-    last_exc: Exception | None = None
-
-    for attempt in range(retries):
+def _load_snapshot_file() -> tuple[dict[str, dict[str, Any]], str, str]:
+    """优先读取本地离线宏观快照，返回 (values_dict, updated_at, source_tag)。"""
+    t0 = time.perf_counter()
+    for path in SNAPSHOT_PATHS:
+        if not path.exists():
+            continue
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "QuantStudioPro/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                text = resp.read().decode("utf-8", errors="ignore")
-            df = pd.read_csv(io.StringIO(text))
-            if df.shape[1] < 2:
-                return pd.Series(dtype=float)
-            df.columns = ["date", "value"]
-            df["value"] = pd.to_numeric(df["value"], errors="coerce")
-            df = df.dropna(subset=["value"])
-            if df.empty:
-                return pd.Series(dtype=float)
-            df["date"] = pd.to_datetime(df["date"])
-            return df.set_index("date")["value"].sort_index()
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            values = raw.get("values") or raw.get("series") or {}
+            updated_at = str(raw.get("updated_at") or raw.get("as_of_utc") or "未知")
+            if isinstance(values, dict) and values:
+                ProviderHealthMonitor.record(
+                    "fred_snapshot",
+                    ok=True,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return values, updated_at, f"snapshot:{path.name}"
         except Exception as exc:
-            last_exc = exc
-            if attempt < retries - 1:
-                time.sleep(0.8)
+            logger.warning("读取宏观快照失败 (%s): %s", path, exc)
 
-    if last_exc:
-        raise last_exc
-    return pd.Series(dtype=float)
-
-
-def _fetch_us10y_yf_fallback() -> pd.Series:
-    """FRED 超时时用 Yahoo Finance ^TNX 兜底获取 10Y 美债收益率。"""
-    raw = yf.download("^TNX", period="3mo", auto_adjust=False, progress=False, threads=False)
-    if raw is None or raw.empty:
-        return pd.Series(dtype=float)
-    if isinstance(raw.columns, pd.MultiIndex):
-        raw = raw.copy()
-        raw.columns = raw.columns.get_level_values(0)
-    s = pd.to_numeric(raw["Close"], errors="coerce").dropna()
-    if s.empty:
-        return pd.Series(dtype=float)
-    # 兼容 ^TNX 报价为 4.52 或 45.2 两种口径
-    if float(s.iloc[-1]) > 20.0:
-        s = s / 10.0
-    return s.sort_index()
+    ProviderHealthMonitor.record(
+        "fred_snapshot",
+        ok=False,
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+        degraded=True,
+        error="macro_snapshot.json 缺失或为空",
+    )
+    return {}, "未生成", "missing_snapshot"
 
 
-def fetch_fred_macro() -> MacroSnapshot:
-    now = time.time()
-    cached = _MACRO_CACHE.get("data")
-    if isinstance(cached, MacroSnapshot) and (now - float(_MACRO_CACHE["ts"])) < float(_MACRO_CACHE["ttl"]):
-        return cached
+def _fetch_fred_live_fast(series_id: str, timeout: float = 2.5) -> tuple[float, str] | None:
+    """极短超时在线兜底；单次失败即进入冷却期，绝不拖慢 UI 渲染。"""
+    global _FRED_COOLDOWN_UNTIL
+    if time.time() < _FRED_COOLDOWN_UNTIL:
+        return None
 
-    us10y, chg_bps, curve_10y2y, hy_oas, latest_dt = None, None, None, None, None
-
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
     try:
-        s10 = _fetch_fred_series("DGS10")
-        if not s10.empty:
-            us10y = round(float(s10.iloc[-1]), 2)
-            latest_dt = s10.index[-1].strftime("%Y-%m-%d")
-            if len(s10) >= 21:
-                chg_bps = round((float(s10.iloc[-1]) - float(s10.iloc[-21])) * 100.0, 1)
+        resp = requests.get(url, headers=_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        lines = [ln.strip() for ln in resp.text.splitlines() if ln.strip()]
+        for ln in reversed(lines[1:]):
+            parts = ln.split(",")
+            if len(parts) == 2 and parts[1] not in {".", "", "NaN"}:
+                return float(parts[1]), parts[0]
     except Exception as exc:
-        logger.warning("FRED DGS10 unavailable (%s), falling back to ^TNX", exc)
-        try:
-            s10_fb = _fetch_us10y_yf_fallback()
-            if not s10_fb.empty:
-                us10y = round(float(s10_fb.iloc[-1]), 2)
-                latest_dt = s10_fb.index[-1].strftime("%Y-%m-%d")
-                if len(s10_fb) >= 21:
-                    chg_bps = round((float(s10_fb.iloc[-1]) - float(s10_fb.iloc[-21])) * 100.0, 1)
-        except Exception as fb_exc:
-            logger.warning("Yahoo ^TNX fallback unavailable: %s", fb_exc)
+        _FRED_COOLDOWN_UNTIL = time.time() + _FRED_COOLDOWN_SEC
+        logger.warning("FRED %s 在线兜底失败，已进入 %ds 冷却: %s", series_id, _FRED_COOLDOWN_SEC, exc)
+    return None
 
+
+def _extract_value(values: dict[str, dict[str, Any]], series_id: str) -> tuple[float | None, str | None]:
+    item = values.get(series_id)
+    if not isinstance(item, dict):
+        return None, None
+    val = item.get("value")
+    obs_date = item.get("obs_date") or item.get("date")
     try:
-        s_curve = _fetch_fred_series("T10Y2Y")
-        if not s_curve.empty:
-            curve_10y2y = round(float(s_curve.iloc[-1]), 2)
-    except Exception as exc:
-        logger.warning("FRED T10Y2Y unavailable: %s", exc)
+        return (round(float(val), 2) if val is not None else None), (str(obs_date) if obs_date else None)
+    except Exception:
+        return None, None
 
-    try:
-        s_hy = _fetch_fred_series("BAMLH0A0HYM2")
-        if not s_hy.empty:
-            hy_oas = round(float(s_hy.iloc[-1]), 2)
-    except Exception as exc:
-        logger.warning("FRED BAMLH0A0HYM2 unavailable: %s", exc)
 
-    notes: list[str] = []
-    stress = "NORMAL"
+def fetch_fred_macro(allow_live_fallback: bool | None = None) -> MacroReport:
+    """
+    获取 FRED 核心美元流动性指标（DGS10 / T10Y2Y / BAMLH0A0HYM2）。
+    默认严格只读离线快照（零阻塞）；如需在快照缺项时尝试 2.5s 快速直连，可传 allow_live_fallback=True
+    或设置环境变量 QS_FRED_LIVE_FALLBACK=1。
+    """
+    if allow_live_fallback is None:
+        allow_live_fallback = os.getenv("QS_FRED_LIVE_FALLBACK", "0").strip() == "1"
 
-    if hy_oas is not None and hy_oas >= 5.0:
-        stress = "HIGH"
-        notes.append(f"高收益债信用利差扩大至 {hy_oas}%（≥5%），信用风险升温")
-    elif hy_oas is not None and hy_oas >= 4.0:
-        stress = "ELEVATED"
-        notes.append(f"信用利差 {hy_oas}% 偏高")
+    values, updated_at, source_tag = _load_snapshot_file()
+    warnings: list[str] = []
 
-    if us10y is not None and us10y >= 4.8:
-        stress = "HIGH" if stress == "HIGH" else "ELEVATED"
-        notes.append(f"10Y 美债利率 {us10y}% 压制科技与港股估值")
-    elif chg_bps is not None and chg_bps >= 35:
-        stress = "ELEVATED" if stress == "NORMAL" else stress
-        notes.append(f"10Y 美债近 20 日急升 +{chg_bps}bps")
+    us10y, d_10y = _extract_value(values, "DGS10")
+    t10y2y, d_curve = _extract_value(values, "T10Y2Y")
+    hy_spread, d_hy = _extract_value(values, "BAMLH0A0HYM2")
 
-    if curve_10y2y is not None and curve_10y2y < 0:
-        notes.append(f"10Y-2Y 收益率曲线倒挂（{curve_10y2y}%）")
+    # 仅在显式开启在线兜底且快照缺项时，执行单次短超时拉取
+    if allow_live_fallback:
+        if us10y is None:
+            res = _fetch_fred_live_fast("DGS10")
+            if res is not None:
+                us10y, d_10y = round(res[0], 2), res[1]
+                source_tag = "hybrid_live"
+        if t10y2y is None:
+            res = _fetch_fred_live_fast("T10Y2Y")
+            if res is not None:
+                t10y2y, d_curve = round(res[0], 2), res[1]
+                source_tag = "hybrid_live"
+        if hy_spread is None:
+            res = _fetch_fred_live_fast("BAMLH0A0HYM2")
+            if res is not None:
+                hy_spread, d_hy = round(res[0], 2), res[1]
+                source_tag = "hybrid_live"
 
-    if not notes and (us10y is not None or hy_oas is not None):
-        summary = f"美债 10Y={us10y}%，信用利差={hy_oas}%，美元流动性环境相对平稳。"
-    elif notes:
-        summary = "；".join(notes) + "。"
+    if us10y is None:
+        warnings.append("DGS10 (10Y美债) 缺失")
+    if t10y2y is None:
+        warnings.append("T10Y2Y (10Y-2Y利差) 缺失")
+    if hy_spread is None:
+        warnings.append("BAMLH0A0HYM2 (高收益债利差) 缺失")
+
+    # 宏观流动性压力评估与仓位折算
+    mult = 1.0
+    if us10y is not None:
+        if us10y >= 4.75:
+            mult -= 0.10
+        elif us10y >= 4.50:
+            mult -= 0.05
+
+    is_inverted = bool(t10y2y is not None and t10y2y < 0.0)
+    if t10y2y is not None:
+        if t10y2y < -0.20:
+            mult -= 0.10
+        elif t10y2y < 0.0:
+            mult -= 0.05
+
+    if hy_spread is not None:
+        if hy_spread >= 5.0:
+            mult -= 0.20
+        elif hy_spread >= 4.0:
+            mult -= 0.10
+
+    mult = round(max(0.55, min(1.0, mult)), 2)
+    if mult <= 0.70:
+        stress_level = "高压力"
+    elif mult <= 0.85:
+        stress_level = "偏紧"
     else:
-        summary = "宏观利率数据暂不可用，当前仅依赖股指与 VIX 评估。"
+        stress_level = "宽松/正常"
 
-    snap = MacroSnapshot(
-        as_of_date=latest_dt,
+    parts = [
+        f"10Y美债 {us10y}%" if us10y is not None else "10Y美债 N/A",
+        f"10Y-2Y {t10y2y:+.2f}%" if t10y2y is not None else "10Y-2Y N/A",
+        f"HY利差 {hy_spread}%" if hy_spread is not None else "HY利差 N/A",
+    ]
+    summary = f"美元流动性{stress_level}（{' / '.join(parts)}，来源 {source_tag}）"
+
+    return MacroReport(
         us10y_yield_pct=us10y,
-        us10y_chg_20d_bps=chg_bps,
-        yield_curve_10y2y_pct=curve_10y2y,
-        hy_credit_spread_pct=hy_oas,
-        stress_level=stress,
+        yield_curve_10y2y_pct=t10y2y,
+        hy_credit_spread_pct=hy_spread,
+        us10y_date=d_10y,
+        yield_curve_date=d_curve,
+        hy_spread_date=d_hy,
+        updated_at=updated_at,
+        source=source_tag,
+        is_inverted=is_inverted,
+        stress_level=stress_level,
+        position_multiplier=mult,
         summary=summary,
+        warnings=warnings,
     )
 
-    # 成功拿到数据缓存 6 小时；全失败仅缓存 3 分钟便于自动恢复
-    _MACRO_CACHE["ts"] = now
-    _MACRO_CACHE["ttl"] = 21600.0 if (us10y is not None or hy_oas is not None) else 180.0
-    _MACRO_CACHE["data"] = snap
-    return snap
+
+class FredMacroClient:
+    """类风格调用兼容封装。"""
+
+    def __init__(self, allow_live_fallback: bool | None = None) -> None:
+        self.allow_live_fallback = allow_live_fallback
+
+    def fetch(self) -> MacroReport:
+        return fetch_fred_macro(allow_live_fallback=self.allow_live_fallback)
+
+    def evaluate(self) -> MacroReport:
+        return self.fetch()
+
+
+# 常见函数与类名别名兼容（防止外部模块以不同名称导入）
+MacroLiquidityReport = MacroReport
+FredMacroReport = MacroReport
+MacroSnapshot = MacroReport
+FredMacroService = FredMacroClient
+fetch_macro_liquidity = fetch_fred_macro
+fetch_macro_report = fetch_fred_macro
+fetch_macro_snapshot = fetch_fred_macro
+get_macro_snapshot = fetch_fred_macro
