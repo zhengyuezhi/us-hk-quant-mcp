@@ -1,4 +1,7 @@
 import time
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -15,6 +18,8 @@ from quant_studio.ui.shared_cache import (
     cached_five_day_forecast,
     cached_fusion_evaluate,
     cached_stock_context,
+    clear_realtime_market_caches,
+    current_utc_stamp,
     render_admin_gate,
     render_glossary_and_disclaimer,
 )
@@ -26,11 +31,25 @@ inject_terminal_theme()
 render_page_header(
     title="Alpha Terminal · 多源信号融合投研终端",
     subtitle="多周期共振 × 样本外校准 5日概率 × SEC/港股筹码 × 财报排雷 × 防误报舆情熔断",
-    badge_text="多人共享缓存 · 生产版",
+    badge_text="分层实时缓存 · 生产版",
     badge_level="green",
 )
 
 MAX_SCAN_TARGETS = 25
+
+
+def _session_banner() -> str:
+    now_utc = datetime.now(timezone.utc)
+    hk_now = now_utc.astimezone(ZoneInfo("Asia/Hong_Kong"))
+    ny_now = now_utc.astimezone(ZoneInfo("America/New_York"))
+    hk_mins = hk_now.hour * 60 + hk_now.minute
+    us_mins = ny_now.hour * 60 + ny_now.minute
+    hk_open = hk_now.weekday() < 5 and ((570 <= hk_mins <= 720) or (780 <= hk_mins <= 970))
+    us_open = ny_now.weekday() < 5 and (570 <= us_mins <= 960)
+    return (
+        f"港股 {'🟢 交易中' if hk_open else '⚪ 休市/盘外'} ({hk_now.strftime('%H:%M')} HKT) · "
+        f"美股 {'🟢 交易中' if us_open else '⚪ 休市/盘外'} ({ny_now.strftime('%H:%M')} ET)"
+    )
 
 
 def _is_flip_event(status: str) -> bool:
@@ -60,6 +79,9 @@ def _build_markdown_report(f_rep: FusedDecisionReport, dir_rep, fc_rep, fq_rep, 
     return "\n".join(lines)
 
 
+if "realtime_bust_token" not in st.session_state:
+    st.session_state["realtime_bust_token"] = 0
+
 # ==================== 侧边栏：参数 + 管理员权限锁 + 港股自选池 ====================
 with st.sidebar:
     st.subheader("⚙️ 融合扫描配置")
@@ -78,6 +100,7 @@ with st.sidebar:
         disabled=(pool_choice != "自定义自选"),
     )
     intra_iv = st.selectbox("盘中共振周期", ["15m", "30m", "1h", "1d"], index=2)
+    force_realtime = st.checkbox("⚡ 强制实时拉取（跳过行情缓存）", value=False)
     base_cap = st.slider("单票基础仓位上限 (%)", 5.0, 25.0, 15.0, step=1.0)
     hide_veto = st.checkbox("排行表自动隐藏避雷熔断标的", value=False)
     only_flip_rows = st.checkbox("排行表仅看「多转空 / 空转多」信号", value=False)
@@ -87,7 +110,11 @@ with st.sidebar:
     if "visitor_hk_wl" not in st.session_state:
         st.session_state["visitor_hk_wl"] = load_hk_watchlist()
     hk_wl = load_hk_watchlist() if is_admin else st.session_state["visitor_hk_wl"]
-    st.caption(f"当前共 {len(hk_wl)} 只（{'管理员同步模式' if is_admin else '访客本地试用模式'}）")
+
+    if hk_wl:
+        st.caption(f"当前共 {len(hk_wl)} 只（{'管理员同步模式' if is_admin else '访客本地试用模式'}）")
+    else:
+        st.caption("当前自选池为空，请先在下方添加港股。")
 
     new_hk = st.text_input("添加港股（如 01211 / 09988）", value="", key="alpha_add_hk")
     if st.button("➕ 加入自选池", width="stretch") and new_hk.strip():
@@ -101,7 +128,8 @@ with st.sidebar:
                 st.info(f"已加入当前浏览器试用列表：{sym}")
         st.rerun()
 
-    if hk_wl:
+    # 自选为 0 时隐藏“已有自选股”下拉框与“移出自选池”按钮
+    if len(hk_wl) > 0:
         del_hk = st.selectbox("已有自选股", hk_wl, key="alpha_del_hk")
         if st.button("🗑️ 移出自选池", width="stretch"):
             if is_admin:
@@ -112,6 +140,8 @@ with st.sidebar:
             st.rerun()
 
 # 解析目标池（保序去重 + 支持合并自选池）
+empty_cloud_hk_pool = (pool_choice == "港股自选池 (云端)") and (len(hk_wl) == 0)
+
 if pool_choice == "自定义自选":
     raw_list = [x.strip() for x in custom_raw.split(",") if x.strip()]
     if merge_watchlist_in_custom:
@@ -131,29 +161,46 @@ for raw_t in raw_list:
     if len(scan_targets) >= MAX_SCAN_TARGETS:
         break
 
+if empty_cloud_hk_pool:
+    st.info("港股自选池当前为 0 只，已禁用空扫。请先在左侧边栏添加港股，或切换至「自定义自选」/预设股票池。")
+
 scan_signature = (tuple(scan_targets), intra_iv, float(base_cap))
 
 # ==================== 上半区：批量融合雷达排行 ====================
-c_btn1, c_btn2 = st.columns([1.6, 3.4])
+c_btn1, c_btn2 = st.columns([1.7, 3.3])
 run_scan = c_btn1.button(
     f"⚡ 一键融合扫描 ({len(scan_targets)} 只标的)",
     type="primary",
     width="stretch",
-    disabled=len(scan_targets) == 0,
+    disabled=(len(scan_targets) == 0 or empty_cloud_hk_pool),
 )
-c_btn2.caption("已开启全站 10 分钟跨用户共享缓存，并按当前名单/周期/仓位上限做签名隔离。")
+ttl_label = "45s 盘中档" if intra_iv in {"15m", "30m", "1h"} else "300s 日线档"
+mode_label = "强制直连实时" if force_realtime else f"共享缓存 ({ttl_label})"
+c_btn2.caption(f"{_session_banner()} · 当前模式：{mode_label}（SEC/筹码保持长缓存）。")
 
 if run_scan:
+    if force_realtime:
+        clear_realtime_market_caches()
+        st.session_state["realtime_bust_token"] += 1
+    bust = st.session_state["realtime_bust_token"]
+
     results: dict[str, FusedDecisionReport] = {}
     errors: list[str] = []
     prog = st.progress(0.0, text="正在启动多源融合扫描...")
+    sleep_sec = 0.25 if force_realtime else 0.05
 
     for i, raw_t in enumerate(scan_targets):
         prog.progress((i + 1) / max(len(scan_targets), 1), text=f"正在融合分析 {raw_t} ({i + 1}/{len(scan_targets)})...")
         try:
-            rep = cached_fusion_evaluate(raw_t, intraday_interval=intra_iv, base_single_cap_pct=base_cap)
+            rep = cached_fusion_evaluate(
+                raw_t,
+                intraday_interval=intra_iv,
+                base_single_cap_pct=base_cap,
+                force_refresh=False,
+                bust_token=bust,
+            )
             results[rep.ticker] = rep
-            time.sleep(0.05)
+            time.sleep(sleep_sec)
         except Exception as exc:
             errors.append(f"{raw_t}: {exc}")
 
@@ -161,6 +208,8 @@ if run_scan:
     st.session_state["alpha_scan_sig"] = scan_signature
     st.session_state["alpha_scan_results"] = results
     st.session_state["alpha_scan_errors"] = errors
+    st.session_state["alpha_scan_fetched_at"] = current_utc_stamp()
+    st.session_state["alpha_scan_was_realtime"] = force_realtime
 
 scan_map: dict[str, FusedDecisionReport] = st.session_state.get("alpha_scan_results", {})
 cached_sig = st.session_state.get("alpha_scan_sig")
@@ -168,6 +217,10 @@ if scan_map and cached_sig != scan_signature:
     st.caption("ℹ️ 当前侧边栏名单或参数已变更，上方结果仍为上次扫描快照；点击按钮可刷新。")
 
 if scan_map:
+    fetched_at = st.session_state.get("alpha_scan_fetched_at", "未知")
+    was_rt = "实时直连" if st.session_state.get("alpha_scan_was_realtime") else "共享缓存"
+    st.caption(f"🕒 最近扫描时间：`{fetched_at}` · 来源：`{was_rt}` · 提示：`15m/30m` 翻转偏预警，建议结合 `1h/1d` 确认。")
+
     flip_reps = [rep for rep in scan_map.values() if _is_flip_event(rep.flip_status)]
     if flip_reps:
         flip_labels = "、".join(f"{r.ticker}（{r.flip_status} @ {r.flip_trigger_price}）" for r in flip_reps)
@@ -195,6 +248,7 @@ if scan_map:
                 "临界翻转价": rep.flip_trigger_price,
                 "参考止损": rep.stop_loss,
                 "2R目标": rep.take_profit_2r,
+                "截面时间": rep.as_of_time,
             }
         )
     if rows:
@@ -220,15 +274,33 @@ active_ticker = normalize_ticker(manual_tk or picked)
 should_render_detail = diagnose_btn or (active_ticker in scan_map)
 
 if should_render_detail:
+    if diagnose_btn and force_realtime:
+        clear_realtime_market_caches()
+        st.session_state["realtime_bust_token"] += 1
+    bust = st.session_state["realtime_bust_token"]
+
     with st.spinner(f"正在加载 {active_ticker} 全维度融合诊断视图..."):
-        f_rep = cached_fusion_evaluate(active_ticker, intraday_interval=intra_iv, base_single_cap_pct=base_cap)
-        dir_rep = cached_directional(active_ticker, interval=intra_iv)
+        f_rep = cached_fusion_evaluate(
+            active_ticker,
+            intraday_interval=intra_iv,
+            base_single_cap_pct=base_cap,
+            force_refresh=False,
+            bust_token=bust,
+        )
+        dir_rep = cached_directional(
+            active_ticker,
+            interval=intra_iv,
+            force_refresh=False,
+            bust_token=bust,
+        )
         fc_rep = None
         try:
             fc_rep = cached_five_day_forecast(active_ticker, period="2y")
         except Exception:
             pass
         sec_rep, hk_rep, fq_rep, nw_rep = cached_stock_context(active_ticker)
+
+    st.caption(f"🕒 诊断截面：`{f_rep.as_of_time}` · 拉取时间戳：`{current_utc_stamp()}`")
 
     top_l, top_r = st.columns([4.2, 1])
     with top_l:
