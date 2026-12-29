@@ -1,12 +1,14 @@
 import pandas as pd
 import streamlit as st
 
+from quant_studio.analyzer.regime import MarketRegimeAnalyzer
+from quant_studio.data.fundamentals import fetch_fundamental_profile
 from quant_studio.recommender.engine import PROFILE_RULES, RiskProfile, StockRecommender
 from quant_studio.screener.universe import UniverseManager
 
 st.set_page_config(page_title="量化智能荐股", page_icon="🎯", layout="wide")
 st.title("🎯 量化智能荐股与交易计划生成器")
-st.caption("结合 4 维量化体检评分与个人风险偏好，自动筛选 Top 标的并生成止损位、2R 目标价与仓位上限")
+st.caption("结合 4 维体检评分、大盘环境系数与财报日历预警，自动生成止损位、2R 目标价与实战仓位上限")
 
 c1, c2, c3 = st.columns([2, 2, 1])
 with c1:
@@ -30,18 +32,26 @@ if st.button("🎯 生成今日量化推荐清单", type="primary"):
     custom_list = [x.strip() for x in custom_input.split(",") if x.strip()] if custom_input else None
     tickers = UniverseManager.resolve(universe_name=universe_choice, custom_tickers=custom_list)
 
-    with st.spinner(f"正在并发深度体检 {len(tickers)} 只候选标的并匹配【{profile_choice.value}】风控模型..."):
+    with st.spinner(f"正在评估大盘环境并并发深度体检 {len(tickers)} 只候选标的..."):
+        regime = MarketRegimeAnalyzer().evaluate()
         report = StockRecommender().recommend(tickers, risk_profile=profile_choice, period="1y", top_n=int(top_n))
 
-    st.info(f"**当前模型**：{report.profile_description} | 候选池 {report.universe_size} 只，成功体检 {report.analyzed_count} 只")
+    st.info(
+        f"🌡️ **宏观环境：{regime.regime_cn}**（仓位系数 {int(regime.position_multiplier * 100)}%）| {regime.summary}"
+    )
 
     if not report.recommendations:
         st.warning("未能获取到有效标的的数据，请稍后重试。")
         st.stop()
 
-    # 1. 汇总对比表
-    summary_df = pd.DataFrame(
-        [
+    # 仅为最终入围 Top N 拉取财报与基本面，兼顾速度与准确度
+    fund_map = {r.ticker: fetch_fundamental_profile(r.ticker) for r in report.recommendations}
+
+    summary_rows = []
+    for r in report.recommendations:
+        adj_weight = round(r.suggested_max_weight_pct * regime.position_multiplier, 1)
+        f = fund_map[r.ticker]
+        summary_rows.append(
             {
                 "排名": r.rank,
                 "代码": r.ticker,
@@ -51,14 +61,14 @@ if st.button("🎯 生成今日量化推荐清单", type="primary"):
                 "现价": r.last_price,
                 "2×ATR止损": r.stop_loss_price,
                 "2R目标参考": r.target_price_2r,
-                "1%风险上限仓位%": r.suggested_max_weight_pct,
-                "趋势结构": r.trend_regime,
-                "夏普": r.sharpe_ratio,
-                "年化波动%": r.ann_volatility_pct,
+                "宏观折算仓位上限%": adj_weight,
+                "PE(TTM)": f.pe_ttm,
+                "股息率%": f.dividend_yield_pct,
+                "财报提醒": "⚠️ 临近财报" if f.earnings_warning else (f.next_earnings_date or "正常"),
             }
-            for r in report.recommendations
-        ]
-    )
+        )
+
+    summary_df = pd.DataFrame(summary_rows)
     st.dataframe(summary_df, use_container_width=True, hide_index=True)
 
     st.download_button(
@@ -71,17 +81,20 @@ if st.button("🎯 生成今日量化推荐清单", type="primary"):
     st.markdown("---")
     st.subheader("逐股详细推荐逻辑与风控计划")
 
-    # 2. 逐股卡片
     for r in report.recommendations:
+        adj_weight = round(r.suggested_max_weight_pct * regime.position_multiplier, 1)
+        f = fund_map[r.ticker]
         with st.expander(
             f"#{r.rank} {r.name} ({r.ticker}) — {r.rating} | 匹配分 {r.match_score} | 现价 {r.last_price} {r.currency}",
             expanded=(r.rank <= 3),
         ):
+            if f.earnings_warning:
+                st.error(f"🚨 {f.earnings_warning}")
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("当前参考价", f"{r.last_price} {r.currency}")
             m2.metric("2×ATR 止损位", f"{r.stop_loss_price}")
             m3.metric("2:1 盈亏比目标价", f"{r.target_price_2r}")
-            m4.metric("单票建议仓位上限", f"{r.suggested_max_weight_pct}%", "按 1% 风险预算")
+            m4.metric("折算后仓位上限", f"{adj_weight}%", f"原始 {r.suggested_max_weight_pct}% × {regime.position_multiplier}")
 
             st.markdown("**核心推荐依据**")
             for reason in r.reasons:
