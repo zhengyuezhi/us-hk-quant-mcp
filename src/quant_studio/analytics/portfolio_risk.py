@@ -20,6 +20,16 @@ class PortfolioRiskReport:
     corr_matrix: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
+def _norm_date_index(s: pd.Series) -> pd.Series:
+    """剥离美股/港股不同时区并按交易日零点对齐，避免跨市场合并错位或 TypeError。"""
+    idx = pd.to_datetime(s.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    out = s.copy()
+    out.index = idx.normalize()
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
 def evaluate_portfolio_risk(
     ohlcv_map: dict[str, pd.DataFrame],
     weights_map: dict[str, float],
@@ -32,7 +42,9 @@ def evaluate_portfolio_risk(
     if not valid_syms:
         return None
 
-    close_df = pd.DataFrame({s: ohlcv_map[s]["Close"].astype(float) for s in valid_syms}).ffill().dropna()
+    close_df = pd.DataFrame(
+        {s: _norm_date_index(ohlcv_map[s]["Close"].astype(float)) for s in valid_syms}
+    ).ffill().dropna()
     if len(close_df) < 30:
         return None
 
@@ -40,8 +52,10 @@ def evaluate_portfolio_risk(
     if len(rets) < 20:
         return None
 
-    w_raw = np.array([weights_map[s] for s in close_df.columns], dtype=float)
+    cols = list(close_df.columns)
+    w_raw = np.array([weights_map[s] for s in cols], dtype=float)
     w = w_raw / max(float(w_raw.sum()), 1e-9)
+    w_norm_map = {s: float(w[i]) for i, s in enumerate(cols)}
 
     port_ret = rets.to_numpy(dtype=float) @ w
     ann_vol = float(np.std(port_ret, ddof=1) * np.sqrt(252.0)) * 100.0
@@ -61,7 +75,6 @@ def evaluate_portfolio_risk(
 
     corr_mat = rets.corr().round(2)
     high_corr_pairs: list[str] = []
-    cols = list(corr_mat.columns)
     for i in range(len(cols)):
         for j in range(i + 1, len(cols)):
             c_val = float(corr_mat.iloc[i, j])
@@ -71,20 +84,25 @@ def evaluate_portfolio_risk(
     # 3. 流动性 (20日日均成交额 ADV) 与数据新鲜度门禁
     liquidity_warnings: list[str] = []
     data_health_warnings: list[str] = []
-    latest_global_dt = close_df.index[-1]
+    latest_global_dt = pd.Timestamp(close_df.index[-1]).normalize()
 
     for s in cols:
         df_s = ohlcv_map[s]
-        last_dt = df_s.index[-1]
-        lag_days = int((latest_global_dt - last_dt).days)
+        last_dt = pd.Timestamp(df_s.index[-1])
+        if last_dt.tzinfo is not None:
+            last_dt = last_dt.tz_localize(None)
+        last_dt_norm = last_dt.normalize()
+        lag_days = int((latest_global_dt - last_dt_norm).days)
         if lag_days >= 5:
-            data_health_warnings.append(f"`{s}` 最新行情停留在 {last_dt.strftime('%Y-%m-%d')}（滞后 {lag_days} 天，可能停牌或数据源异常）")
+            data_health_warnings.append(
+                f"`{s}` 最新行情停留在 {last_dt_norm.strftime('%Y-%m-%d')}（滞后 {lag_days} 天，可能停牌或数据源异常）"
+            )
 
         if "Volume" in df_s.columns:
             tail20 = df_s.tail(20)
             dv_native = float((tail20["Close"].astype(float) * tail20["Volume"].astype(float)).mean())
             dv_usd = (dv_native / hkd_per_usd) if s.endswith(".HK") else dv_native
-            pos_usd = total_mv_usd * float(weights_map[s])
+            pos_usd = total_mv_usd * w_norm_map[s]
             if dv_usd < min_adv_usd:
                 liquidity_warnings.append(
                     f"`{s}` 近 20 日日均成交额仅约 `${dv_usd / 1e6:.2f}M`（低于 $2M 机构流动性红线），谨防滑点与流动性枯竭"
@@ -93,9 +111,12 @@ def evaluate_portfolio_risk(
                 liquidity_warnings.append(f"`{s}` 持仓金额超过日均成交额 5%，单日清仓存在明显冲击成本")
 
         # 异常单日跳空检测（提示可能存在未复权拆合股或重大突发事件）
-        last_jump = float(df_s["Close"].pct_change().iloc[-1]) if len(df_s) >= 2 else 0.0
+        pct_s = df_s["Close"].astype(float).pct_change().dropna()
+        last_jump = float(pct_s.iloc[-1]) if not pct_s.empty else 0.0
         if abs(last_jump) >= 0.35:
-            data_health_warnings.append(f"`{s}` 最近交易日涨跌幅达 {last_jump * 100:+.1f}%，请核对是否存在拆合股未复权或突发暴雷")
+            data_health_warnings.append(
+                f"`{s}` 最近交易日涨跌幅达 {last_jump * 100:+.1f}%，请核对是否存在拆合股未复权或突发暴雷"
+            )
 
     # 4. 极端情景压力测试（按美股/港股敞口差异化施压）
     us_w = sum(w[i] for i, s in enumerate(cols) if not s.endswith(".HK"))
