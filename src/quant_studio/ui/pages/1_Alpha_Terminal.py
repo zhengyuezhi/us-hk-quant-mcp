@@ -79,8 +79,17 @@ def _build_markdown_report(f_rep: FusedDecisionReport, dir_rep, fc_rep, fq_rep, 
     return "\n".join(lines)
 
 
+def _bump_realtime_bust(clear_cache: bool = True) -> int:
+    if clear_cache:
+        clear_realtime_market_caches()
+    st.session_state["realtime_bust_token"] = int(st.session_state.get("realtime_bust_token", 0)) + 1
+    return st.session_state["realtime_bust_token"]
+
+
 if "realtime_bust_token" not in st.session_state:
     st.session_state["realtime_bust_token"] = 0
+if "last_detail_snapshots" not in st.session_state:
+    st.session_state["last_detail_snapshots"] = {}
 
 # ==================== 侧边栏：参数 + 管理员权限锁 + 港股自选池 ====================
 with st.sidebar:
@@ -128,7 +137,6 @@ with st.sidebar:
                 st.info(f"已加入当前浏览器试用列表：{sym}")
         st.rerun()
 
-    # 自选为 0 时隐藏“已有自选股”下拉框与“移出自选池”按钮
     if len(hk_wl) > 0:
         del_hk = st.selectbox("已有自选股", hk_wl, key="alpha_del_hk")
         if st.button("🗑️ 移出自选池", width="stretch"):
@@ -174,15 +182,12 @@ run_scan = c_btn1.button(
     width="stretch",
     disabled=(len(scan_targets) == 0 or empty_cloud_hk_pool),
 )
-ttl_label = "45s 盘中档" if intra_iv in {"15m", "30m", "1h"} else "300s 日线档"
+ttl_label = "45s 盘中档" if intra_iv in {"15m", "30m"} else ("120s 1h档" if intra_iv == "1h" else "300s 日线档")
 mode_label = "强制直连实时" if force_realtime else f"共享缓存 ({ttl_label})"
 c_btn2.caption(f"{_session_banner()} · 当前模式：{mode_label}（SEC/筹码保持长缓存）。")
 
 if run_scan:
-    if force_realtime:
-        clear_realtime_market_caches()
-        st.session_state["realtime_bust_token"] += 1
-    bust = st.session_state["realtime_bust_token"]
+    bust = _bump_realtime_bust(clear_cache=force_realtime)
 
     results: dict[str, FusedDecisionReport] = {}
     errors: list[str] = []
@@ -196,7 +201,7 @@ if run_scan:
                 raw_t,
                 intraday_interval=intra_iv,
                 base_single_cap_pct=base_cap,
-                force_refresh=False,
+                force_refresh=force_realtime,
                 bust_token=bust,
             )
             results[rep.ticker] = rep
@@ -274,33 +279,55 @@ active_ticker = normalize_ticker(manual_tk or picked)
 should_render_detail = diagnose_btn or (active_ticker in scan_map)
 
 if should_render_detail:
-    if diagnose_btn and force_realtime:
-        clear_realtime_market_caches()
-        st.session_state["realtime_bust_token"] += 1
-    bust = st.session_state["realtime_bust_token"]
+    bust = _bump_realtime_bust(clear_cache=force_realtime) if diagnose_btn else int(st.session_state["realtime_bust_token"])
 
     with st.spinner(f"正在加载 {active_ticker} 全维度融合诊断视图..."):
         f_rep = cached_fusion_evaluate(
             active_ticker,
             intraday_interval=intra_iv,
             base_single_cap_pct=base_cap,
-            force_refresh=False,
+            force_refresh=force_realtime,
             bust_token=bust,
         )
         dir_rep = cached_directional(
             active_ticker,
             interval=intra_iv,
-            force_refresh=False,
+            force_refresh=force_realtime,
             bust_token=bust,
         )
         fc_rep = None
         try:
-            fc_rep = cached_five_day_forecast(active_ticker, period="2y")
+            fc_rep = cached_five_day_forecast(
+                active_ticker,
+                period="2y",
+                force_refresh=force_realtime,
+                bust_token=bust,
+            )
         except Exception:
             pass
-        sec_rep, hk_rep, fq_rep, nw_rep = cached_stock_context(active_ticker)
+        sec_rep, hk_rep, fq_rep, nw_rep = cached_stock_context(
+            active_ticker,
+            force_refresh=force_realtime,
+            bust_token=bust,
+        )
 
-    st.caption(f"🕒 诊断截面：`{f_rep.as_of_time}` · 拉取时间戳：`{current_utc_stamp()}`")
+    prev_snap = st.session_state["last_detail_snapshots"].get(active_ticker)
+    delta_hint = ""
+    if prev_snap:
+        px_diff = float(f_rep.last_price) - float(prev_snap["last_price"])
+        sc_diff = float(f_rep.fusion_score) - float(prev_snap["fusion_score"])
+        delta_hint = f" · 较上次快照：现价 `{px_diff:+.2f}` / 总分 `{sc_diff:+.1f}`（截面 `{prev_snap['as_of_time']}`）"
+
+    st.session_state["last_detail_snapshots"][active_ticker] = {
+        "last_price": f_rep.last_price,
+        "fusion_score": f_rep.fusion_score,
+        "as_of_time": f_rep.as_of_time,
+    }
+
+    st.caption(
+        f"🕒 诊断截面：`{f_rep.as_of_time}` · 拉取时间戳：`{current_utc_stamp()}`"
+        f" · 模式：`{'实时直连' if force_realtime else '分层缓存'}`{delta_hint}"
+    )
 
     top_l, top_r = st.columns([4.2, 1])
     with top_l:
