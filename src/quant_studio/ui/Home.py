@@ -2,16 +2,22 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from quant_studio.config.market_calendar import MarketCalendar
+from quant_studio.ops.health_monitor import render_system_health_bar
 from quant_studio.ui.shared_cache import (
     cached_geo_report,
     cached_hmm_regime,
     cached_market_regime,
+    render_admin_gate,
     render_glossary_and_disclaimer,
 )
 from quant_studio.ui.theme import inject_terminal_theme, render_page_header, style_terminal_chart
 
 st.set_page_config(page_title="Quant Studio Pro · 宏观指挥舱", page_icon="🏛️", layout="wide")
 inject_terminal_theme()
+
+# 强门禁校验：放在数据拉取之前，未通过密码直接拦截，不消耗上游行情/宏观配额
+render_admin_gate(sidebar_key="home_admin_pwd", require_login=True)
 
 with st.spinner("正在加载全站共享宏观、无前视 HMM 与政策面缓存..."):
     regime = cached_market_regime()
@@ -39,6 +45,10 @@ render_page_header(
     badge_text=f"{regime.regime_cn} · 融合总仓位上限 {int(final_mult * 100)}%",
     badge_level=badge_lvl,
 )
+
+# 市场实时时段 + 全站数据源与宏观快照健康状态栏
+st.caption(f"🕒 **市场时段**：{MarketCalendar.format_dual_session_banner()}")
+render_system_health_bar(macro_snapshot_path="data/macro_snapshot.json")
 
 # 1. 核心 5 联终端 KPI
 r1, r2, r3, r4, r5 = st.columns(5)
@@ -132,9 +142,9 @@ with right:
 st.markdown("---")
 st.markdown("### 🧭 精简投研工作台导航（左侧边栏切换）")
 workbenches = [
-    ("1 · Alpha Terminal（统一投研终端）", "融合总分排行 + 避雷熔断 + 多空翻转 K 线 + 5日厚尾概率锥 + SEC/港股筹码 + 舆情/财报一页全览。"),
+    ("1 · Alpha Terminal（统一投研终端）", "准实时融合排行 + 抱团聚类预警 + 双态多空翻转 K 线 + 5日概率锥 + 分桶归因与自动停机。"),
     ("2 · Strategy & Model Lab（策略与模型室）", "单票事件回测、Walk-Forward 防过拟合寻优、HRP 分层风险平价轮动与因子 RankIC 检验。"),
-    ("3 · Portfolio & Alerts（持仓与风控）", "模拟/实盘持仓追踪、2×ATR 动态止损告警、港股自选池云端同步与飞书风控日报。"),
+    ("3 · Portfolio & Alerts（持仓与风控）", "事件驱动净值账本、事前增量 VaR 模拟、极端危机压力测试、2×ATR 止损告警与飞书风控日报。"),
 ]
 cols = st.columns(3)
 for col, (t, desc) in zip(cols, workbenches):
