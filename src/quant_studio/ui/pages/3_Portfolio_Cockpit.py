@@ -164,7 +164,6 @@ def _render_pms_upgrade_section(
     fx_map: dict[str, float],
     snapshot_mv_usd_map: dict[str, float],
 ) -> None:
-    fig_st = None
     st.markdown("---")
     st.subheader("🏛️ 买方组合管理系统（PMS 进阶：交易账本 · 事前风控 · 危机压测）")
 
@@ -221,8 +220,17 @@ def _render_pms_upgrade_section(
             nav_df = ledger.build_nav_series(lookback_period="6mo", benchmark=bm_choice)
             if not nav_df.empty:
                 fig_nav = go.Figure()
-                fig_nav.add_trace(go.Scatter(x=nav_df.index, y=nav_df["nav"], name="组合净值", line=dict(color="#00E676", width=2.2)))
-                fig_nav.add_trace(go.Scatter(x=nav_df.index, y=nav_df["bench_nav"], name=f"基准 ({bm_choice})", line=dict(color="#2962FF", dash="dash")))
+                fig_nav.add_trace(
+                    go.Scatter(x=nav_df.index, y=nav_df["nav"], name="组合净值", line=dict(color="#00E676", width=2.2))
+                )
+                fig_nav.add_trace(
+                    go.Scatter(
+                        x=nav_df.index,
+                        y=nav_df["bench_nav"],
+                        name=f"基准 ({bm_choice})",
+                        line=dict(color="#2962FF", dash="dash"),
+                    )
+                )
                 fig_nav.update_layout(title="事件驱动组合净值曲线（含手续费/港股印花税）", yaxis_title="净值")
                 st.plotly_chart(style_terminal_chart(fig_nav, height=340), width="stretch")
 
@@ -298,48 +306,48 @@ def _render_pms_upgrade_section(
         if not active_notionals_usd:
             st.info("当前无持仓敞口，添加持仓或流水后可自动测算 4 大极端危机场景下的预期冲击。")
         else:
-            betas: dict[str, float] = {}
-            for tk in active_notionals_usd:
-                bm_col = "^HSI" if tk.endswith(".HK") else "SPY"
-                if tk in ret_df.columns and bm_col in ret_df.columns:
-                    sub = ret_df[[tk, bm_col]].dropna()
-                    b_var = float(np.var(sub[bm_col], ddof=1)) if len(sub) > 10 else 0.0
-                    betas[tk] = float(np.cov(sub[tk], sub[bm_col], ddof=1)[0, 1] / b_var) if b_var > 1e-12 else 1.0
+            try:
+                betas: dict[str, float] = {}
+                for tk in active_notionals_usd:
+                    bm_col = "^HSI" if tk.endswith(".HK") else "SPY"
+                    if tk in ret_df.columns and bm_col in ret_df.columns:
+                        sub = ret_df[[tk, bm_col]].dropna()
+                        b_var = float(np.var(sub[bm_col], ddof=1)) if len(sub) > 10 else 0.0
+                        betas[tk] = float(np.cov(sub[tk], sub[bm_col], ddof=1)[0, 1] / b_var) if b_var > 1e-12 else 1.0
+                    else:
+                        betas[tk] = 1.0
+
+                stress_res = run_historical_stress_tests(active_notionals_usd, betas)
+                stress_rows = [
+                    {
+                        "危机情景": s.scenario,
+                        "市场假设冲击": s.shock_desc,
+                        "预计损益 (USD)": s.estimated_pnl_usd,
+                        "预计组合回撤%": s.estimated_drawdown_pct,
+                    }
+                    for s in (stress_res or [])
+                ]
+
+                if not stress_rows:
+                    st.caption("暂无可绘制的极端危机压力测试数据。")
                 else:
-                    betas[tk] = 1.0
+                    stress_df = pd.DataFrame(stress_rows)
+                    st.dataframe(stress_df, width="stretch", hide_index=True)
 
-            stress_res = run_historical_stress_tests(active_notionals_usd, betas)
-            stress_rows = [
-                {
-                    "危机情景": s.scenario,
-                    "市场假设冲击": s.shock_desc,
-                    "预计损益 (USD)": s.estimated_pnl_usd,
-                    "预计组合回撤%": s.estimated_drawdown_pct,
-                }
-                for s in stress_res
-            ]
-
-            if not stress_rows:
-                st.caption("暂无可绘制的极端危机压力测试数据。")
-            else:
-                stress_df = pd.DataFrame(stress_rows)
-                st.dataframe(stress_df, width="stretch", hide_index=True)
-
-                fig_st = px.bar(
-                    stress_df,
-                    x="预计组合回撤%",
-                    y="危机情景",
-                    orientation="h",
-                    text="预计组合回撤%",
-                    color="预计组合回撤%",
-                    color_continuous_scale=["#FF5252", "#FFB74D"],
-                    title="极端危机情景下当前组合预期回撤幅度 (%)",
-                )
-                fig_st.update_traces(texttemplate="%{text:.2f}%", textposition="outside")
-                st.plotly_chart(style_terminal_chart(fig_st, height=300), width="stretch")
-
-    if fig_st is None:
-        st.caption("提示：当前未生成危机压力测试图表（无有效敞口或压测结果）。")
+                    stress_fig = px.bar(
+                        stress_df,
+                        x="预计组合回撤%",
+                        y="危机情景",
+                        orientation="h",
+                        text="预计组合回撤%",
+                        color="预计组合回撤%",
+                        color_continuous_scale=["#FF5252", "#FFB74D"],
+                        title="极端危机情景下当前组合预期回撤幅度 (%)",
+                    )
+                    stress_fig.update_traces(texttemplate="%{text:.2f}%", textposition="outside")
+                    st.plotly_chart(style_terminal_chart(stress_fig, height=300), width="stretch")
+            except Exception as exc:
+                st.warning(f"极端危机压力测试暂不可用：{exc}")
 
 
 # 初始化会话账本（外部访客互不干扰）
