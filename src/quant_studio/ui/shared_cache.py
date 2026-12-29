@@ -3,19 +3,24 @@ from __future__ import annotations
 import hmac
 import importlib
 import os
+import pkgutil
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 import streamlit as st
 
-from quant_studio.analytics.directional_signal import DirectionalSignalEngine
-from quant_studio.analytics.five_day_forecast import forecast_five_day_distribution
-from quant_studio.analytics.fusion_engine import FusionSignalEngine
 from quant_studio.config.markets import normalize_ticker
-from quant_studio.data.fundamentals_sec import fetch_sec_fundamentals
-from quant_studio.data.hk_flow import fetch_hk_flow_snapshot
-from quant_studio.data.news_sentiment import fetch_news_sentiment
-from quant_studio.fundamentals.quality import evaluate_fundamental_quality
+
+_SAFE_SCAN_PACKAGES = (
+    "quant_studio.analytics",
+    "quant_studio.macro",
+    "quant_studio.data",
+    "quant_studio.fundamentals",
+    "quant_studio.models",
+    "quant_studio.risk",
+    "quant_studio.portfolio",
+)
+_SYMBOL_CACHE: dict[str, Any] = {}
 
 
 def get_secret(key: str, default: str = "") -> str:
@@ -76,69 +81,90 @@ def render_admin_gate(
     return ok
 
 
-def _resolve_callable(candidates: list[tuple[str, str]], label: str) -> Callable[..., Any]:
-    """按候选模块路径动态解析函数，避免因不同页面不共用宏观模块而在 import 阶段直接报错。"""
+def _discover_symbol(
+    cache_key: str,
+    candidates: list[tuple[str, str]],
+    symbol_names: tuple[str, ...],
+) -> Callable[..., Any]:
+    """优先按候选路径导入；若模块名有差异，自动扫描安全子包定位目标函数/类。"""
+    if cache_key in _SYMBOL_CACHE:
+        return _SYMBOL_CACHE[cache_key]
+
     for mod_name, attr_name in candidates:
         try:
             mod = importlib.import_module(mod_name)
-            fn = getattr(mod, attr_name, None)
-            if callable(fn):
-                return fn
+            obj = getattr(mod, attr_name, None)
+            if callable(obj):
+                _SYMBOL_CACHE[cache_key] = obj
+                return obj
         except Exception:
             continue
-    tried = ", ".join(f"{m}.{a}" for m, a in candidates)
-    raise ImportError(f"未能定位 {label} 对应的底层函数（已尝试：{tried}）")
+
+    for pkg_name in _SAFE_SCAN_PACKAGES:
+        try:
+            pkg = importlib.import_module(pkg_name)
+        except Exception:
+            continue
+        pkg_path = getattr(pkg, "__path__", None)
+        if not pkg_path:
+            continue
+        for _, mod_name, _ in pkgutil.walk_packages(pkg_path, prefix=f"{pkg_name}."):
+            try:
+                mod = importlib.import_module(mod_name)
+            except Exception:
+                continue
+            for attr_name in symbol_names:
+                obj = getattr(mod, attr_name, None)
+                if callable(obj):
+                    _SYMBOL_CACHE[cache_key] = obj
+                    return obj
+
+    raise ImportError(f"未能定位 {cache_key}（查找符号：{', '.join(symbol_names)}）")
 
 
 # ==================== 宏观、政策面与无前视 HMM 共享缓存（供 Home.py 使用） ====================
 
 @st.cache_data(ttl=900, show_spinner=False)
 def cached_market_regime() -> Any:
-    fn = _resolve_callable(
-        [
+    fn = _discover_symbol(
+        "cached_market_regime",
+        candidates=[
             ("quant_studio.macro.regime", "evaluate_market_regime"),
             ("quant_studio.macro.regime", "detect_market_regime"),
-            ("quant_studio.macro.regime", "get_market_regime"),
             ("quant_studio.analytics.regime", "evaluate_market_regime"),
-            ("quant_studio.analytics.regime", "detect_market_regime"),
             ("quant_studio.analytics.market_regime", "evaluate_market_regime"),
         ],
-        "cached_market_regime",
+        symbol_names=("evaluate_market_regime", "detect_market_regime", "get_market_regime", "analyze_market_regime"),
     )
     return fn()
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def cached_geo_report() -> Any:
-    fn = _resolve_callable(
-        [
+    fn = _discover_symbol(
+        "cached_geo_report",
+        candidates=[
             ("quant_studio.macro.geopolitics", "evaluate_geopolitical_risk"),
             ("quant_studio.macro.geopolitics", "fetch_geo_report"),
-            ("quant_studio.macro.geopolitics", "evaluate_geo_risk"),
             ("quant_studio.data.geopolitics", "evaluate_geopolitical_risk"),
-            ("quant_studio.data.geopolitics", "fetch_geo_report"),
             ("quant_studio.analytics.geopolitics", "evaluate_geopolitical_risk"),
-            ("quant_studio.macro.epu", "evaluate_geopolitical_risk"),
         ],
-        "cached_geo_report",
+        symbol_names=("evaluate_geopolitical_risk", "fetch_geo_report", "evaluate_geo_risk", "get_geo_report"),
     )
     return fn()
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def cached_hmm_regime(ticker: str = "SPY", period: str = "3y") -> Any:
-    fn = _resolve_callable(
-        [
+    fn = _discover_symbol(
+        "cached_hmm_regime",
+        candidates=[
             ("quant_studio.analytics.hmm_regime", "fit_hmm_regime"),
             ("quant_studio.analytics.hmm_regime", "evaluate_hmm_regime"),
             ("quant_studio.analytics.hmm_regime", "detect_hmm_regime"),
-            ("quant_studio.analytics.hmm_regime", "run_hmm_regime"),
             ("quant_studio.macro.hmm_regime", "fit_hmm_regime"),
-            ("quant_studio.macro.hmm_regime", "evaluate_hmm_regime"),
-            ("quant_studio.analytics.regime", "fit_hmm_regime"),
-            ("quant_studio.analytics.regime", "evaluate_hmm_regime"),
         ],
-        "cached_hmm_regime",
+        symbol_names=("fit_hmm_regime", "evaluate_hmm_regime", "detect_hmm_regime", "run_hmm_regime"),
     )
     sym = normalize_ticker(ticker)
     return fn(sym, period=period)
@@ -156,22 +182,43 @@ def _interval_ttl(interval: str) -> int:
     return 300
 
 
+def _run_directional(ticker: str, interval: str) -> Any:
+    engine_cls = _discover_symbol(
+        "DirectionalSignalEngine",
+        candidates=[("quant_studio.analytics.directional_signal", "DirectionalSignalEngine")],
+        symbol_names=("DirectionalSignalEngine",),
+    )
+    sym = normalize_ticker(ticker)
+    return engine_cls().analyze(sym, interval=interval)
+
+
+def _run_fusion(ticker: str, intraday_interval: str, base_single_cap_pct: float) -> Any:
+    engine_cls = _discover_symbol(
+        "FusionSignalEngine",
+        candidates=[("quant_studio.analytics.fusion_engine", "FusionSignalEngine")],
+        symbol_names=("FusionSignalEngine",),
+    )
+    sym = normalize_ticker(ticker)
+    return engine_cls().evaluate(
+        sym,
+        intraday_interval=intraday_interval,
+        base_single_cap_pct=base_single_cap_pct,
+    )
+
+
 @st.cache_data(ttl=45, show_spinner=False)
 def _cached_directional_fast(ticker: str, interval: str, bust: int) -> Any:
-    sym = normalize_ticker(ticker)
-    return DirectionalSignalEngine().analyze(sym, interval=interval)
+    return _run_directional(ticker, interval)
 
 
 @st.cache_data(ttl=120, show_spinner=False)
 def _cached_directional_hourly(ticker: str, interval: str, bust: int) -> Any:
-    sym = normalize_ticker(ticker)
-    return DirectionalSignalEngine().analyze(sym, interval=interval)
+    return _run_directional(ticker, interval)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _cached_directional_daily(ticker: str, interval: str, bust: int) -> Any:
-    sym = normalize_ticker(ticker)
-    return DirectionalSignalEngine().analyze(sym, interval=interval)
+    return _run_directional(ticker, interval)
 
 
 def cached_directional(
@@ -194,32 +241,17 @@ def cached_directional(
 
 @st.cache_data(ttl=45, show_spinner=False)
 def _cached_fusion_fast(ticker: str, intraday_interval: str, base_single_cap_pct: float, bust: int) -> Any:
-    sym = normalize_ticker(ticker)
-    return FusionSignalEngine().evaluate(
-        sym,
-        intraday_interval=intraday_interval,
-        base_single_cap_pct=base_single_cap_pct,
-    )
+    return _run_fusion(ticker, intraday_interval, base_single_cap_pct)
 
 
 @st.cache_data(ttl=120, show_spinner=False)
 def _cached_fusion_hourly(ticker: str, intraday_interval: str, base_single_cap_pct: float, bust: int) -> Any:
-    sym = normalize_ticker(ticker)
-    return FusionSignalEngine().evaluate(
-        sym,
-        intraday_interval=intraday_interval,
-        base_single_cap_pct=base_single_cap_pct,
-    )
+    return _run_fusion(ticker, intraday_interval, base_single_cap_pct)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _cached_fusion_daily(ticker: str, intraday_interval: str, base_single_cap_pct: float, bust: int) -> Any:
-    sym = normalize_ticker(ticker)
-    return FusionSignalEngine().evaluate(
-        sym,
-        intraday_interval=intraday_interval,
-        base_single_cap_pct=base_single_cap_pct,
-    )
+    return _run_fusion(ticker, intraday_interval, base_single_cap_pct)
 
 
 def cached_fusion_evaluate(
@@ -246,8 +278,24 @@ def cached_fusion_evaluate(
 
 @st.cache_data(ttl=600, show_spinner=False)
 def _cached_five_day_forecast(ticker: str, period: str, bust: int) -> Any:
+    fn = _discover_symbol(
+        "forecast_five_day_distribution",
+        candidates=[
+            ("quant_studio.analytics.five_day_forecast", "forecast_five_day_distribution"),
+            ("quant_studio.analytics.forecast", "forecast_five_day_distribution"),
+            ("quant_studio.analytics.forecast_5d", "forecast_five_day_distribution"),
+            ("quant_studio.analytics.short_term_forecast", "forecast_five_day_distribution"),
+            ("quant_studio.analytics.return_forecast", "forecast_five_day_distribution"),
+        ],
+        symbol_names=(
+            "forecast_five_day_distribution",
+            "forecast_next_5_days",
+            "forecast_5d_distribution",
+            "run_five_day_forecast",
+        ),
+    )
     sym = normalize_ticker(ticker)
-    return forecast_five_day_distribution(sym, period=period)
+    return fn(sym, period=period)
 
 
 def cached_five_day_forecast(
@@ -268,21 +316,45 @@ def _cached_stock_context(ticker: str, bust: int) -> tuple[Any, Any, Any, Any]:
     sec_rep = None
     hk_rep = None
     nw_rep = None
+
     try:
         if not sym.endswith(".HK"):
-            sec_rep = fetch_sec_fundamentals(sym)
+            fetch_sec = _discover_symbol(
+                "fetch_sec_fundamentals",
+                candidates=[("quant_studio.data.fundamentals_sec", "fetch_sec_fundamentals")],
+                symbol_names=("fetch_sec_fundamentals", "get_sec_fundamentals"),
+            )
+            sec_rep = fetch_sec(sym)
     except Exception:
         pass
+
     try:
         if sym.endswith(".HK"):
-            hk_rep = fetch_hk_flow_snapshot(sym)
+            fetch_hk = _discover_symbol(
+                "fetch_hk_flow_snapshot",
+                candidates=[("quant_studio.data.hk_flow", "fetch_hk_flow_snapshot")],
+                symbol_names=("fetch_hk_flow_snapshot", "get_hk_flow_snapshot"),
+            )
+            hk_rep = fetch_hk(sym)
     except Exception:
         pass
+
     try:
-        nw_rep = fetch_news_sentiment(sym)
+        fetch_news = _discover_symbol(
+            "fetch_news_sentiment",
+            candidates=[("quant_studio.data.news_sentiment", "fetch_news_sentiment")],
+            symbol_names=("fetch_news_sentiment", "evaluate_news_sentiment", "analyze_news_sentiment"),
+        )
+        nw_rep = fetch_news(sym)
     except Exception:
         pass
-    fq_rep = evaluate_fundamental_quality(sym, sec_report=sec_rep)
+
+    eval_fq = _discover_symbol(
+        "evaluate_fundamental_quality",
+        candidates=[("quant_studio.fundamentals.quality", "evaluate_fundamental_quality")],
+        symbol_names=("evaluate_fundamental_quality", "score_fundamental_quality"),
+    )
+    fq_rep = eval_fq(sym, sec_report=sec_rep)
     return sec_rep, hk_rep, fq_rep, nw_rep
 
 
