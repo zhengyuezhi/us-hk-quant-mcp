@@ -46,17 +46,19 @@ MARKET_RULES: dict[Market, MarketRule] = {
 def normalize_ticker(ticker: str) -> str:
     """
     统一股票代码格式：
+    - 纯 1~5 位数字（如 700、0700、06166）自动识别为港股并补全 .HK
     - 港股自动规范为 Yahoo Finance 要求的 4 位数字加 .HK（如 700.HK -> 0700.HK，06166.HK -> 6166.HK）
     - 美股统一大写去空格（如 brk.b -> BRK-B）
     """
     t = ticker.strip().upper()
+    if t.isdigit() and 1 <= len(t) <= 5:
+        return f"{str(int(t)).zfill(4)}.HK"
     if t.endswith(".HK"):
         code = t.split(".")[0]
         if code.isdigit():
             return f"{str(int(code)).zfill(4)}.HK"
         return t
     if "." in t and not t.startswith("^"):
-        # 兼容 Yahoo 美股多类别股格式（如 BRK.B -> BRK-B）
         parts = t.split(".")
         if len(parts) == 2 and len(parts[1]) == 1:
             return f"{parts[0]}-{parts[1]}"
