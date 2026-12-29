@@ -1,8 +1,9 @@
 from dataclasses import dataclass, field
+import logging
 import math
 import numpy as np
 
-from quant_studio.analytics.directional_signal import DirectionalSignalEngine
+from quant_studio.analytics.directional_signal import DirectionalReport, DirectionalSignalEngine
 from quant_studio.analytics.forecaster import FiveDayForecaster
 from quant_studio.analytics.fundamental_quality import evaluate_fundamental_quality
 from quant_studio.analyzer.regime import MarketRegimeAnalyzer
@@ -12,36 +13,85 @@ from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.news_events import fetch_news_event_report
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 
+logger = logging.getLogger(__name__)
+
+_FALLBACK_WEIGHTS: dict[str, float] = {
+    "趋势与多周期": 0.40,
+    "5日概率漂移": 0.22,
+    "基本面质量": 0.20,
+    "新闻舆情": 0.12,
+    "港股筹码": 0.15,
+}
+
+
+def _get_calibrated_base_weights() -> tuple[dict[str, float], bool]:
+    """延迟读取实盘校准权重，彻底规避与 signal_audit.py 的循环导入。"""
+    try:
+        from quant_studio.analytics.signal_audit import CALIBRATED_WEIGHTS_PATH, load_calibrated_weights
+
+        is_calibrated = CALIBRATED_WEIGHTS_PATH.exists()
+        return load_calibrated_weights(), is_calibrated
+    except Exception as exc:
+        logger.warning("Fallback to default fusion weights: %s", exc)
+        return dict(_FALLBACK_WEIGHTS), False
+
 
 @dataclass
 class FusedDecisionReport:
     ticker: str
     as_of_time: str
     last_price: float
-    fusion_score: float                  # -100 (极强看空) ~ +100 (极强看多)
-    conviction_pct: float                # 信号置信度 (0 ~ 100%)
-    data_coverage_pct: float             # 有效数据源覆盖率
-    conflict_pct: float                  # 跨源信号分歧度 (0 ~ 100%)
+    fusion_score: float                  # -100 ~ +100
+    conviction_pct: float                # 综合置信度 0 ~ 100%
+    conflict_pct: float                  # 跨源分歧度 0 ~ 100%
+    data_coverage_pct: float             # 有效数据源权重覆盖率 0 ~ 100%
     mtf_aligned: bool                    # 日线与盘中周期是否共振
-    hard_veto: bool                      # 是否命中避雷熔断
-    action: str                          # 最终统一动作指令
-    max_position_pct: float              # 经宏观/政治/分歧/覆盖率折算后的建议单票仓位上限
+    hard_veto: bool                      # 是否触发重大事件避雷熔断
+    action: str
+    max_position_pct: float              # 结合宏观、置信度与避雷后的单票仓位上限 (%)
     flip_status: str
     flip_trigger_price: float
     stop_loss: float
     take_profit_2r: float
-    dimension_scores: dict[str, float] = field(default_factory=dict)  # 各正交维度 (-100~+100)
-    active_weights: dict[str, float] = field(default_factory=dict)
+    dimension_scores: dict[str, float] = field(default_factory=dict)
+    active_weights: dict[str, float] = field(default_factory=dict)  # 归一化后的生效权重 (%)
     flags: list[str] = field(default_factory=list)
     summary: str = ""
 
 
 class FusionSignalEngine:
-    """正交化分层信号融合引擎：统一解决页面分散、多源噪音放大与信号冲突问题。"""
+    """美港股多源正交融合引擎：自动加载实盘校准权重，含缺源重归一化、跨源分歧惩罚与避雷熔断。"""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.dir_engine = DirectionalSignalEngine()
         self.forecaster = FiveDayForecaster()
+
+    def _score_hk_chip(self, hk_rep) -> float | None:
+        """将港股南向资金与沽空数据映射为 -100 ~ +100 的筹码得分。"""
+        if hk_rep is None:
+            return None
+        preset = getattr(hk_rep, "sentiment_score", None)
+        if isinstance(preset, (int, float)) and np.isfinite(preset):
+            return round(float(np.clip(preset, -100.0, 100.0)), 1)
+
+        score = 0.0
+        has_signal = False
+        sb_5d = getattr(hk_rep, "southbound_5d_chg_pct", None)
+        if isinstance(sb_5d, (int, float)) and np.isfinite(sb_5d):
+            # 南向 5 日持股比例变动：+0.5% 以上显著偏多，-0.5% 以下显著偏空
+            score += float(np.clip(sb_5d * 80.0, -70.0, 70.0))
+            has_signal = True
+
+        short_m = getattr(hk_rep, "short_sell_turnover_hkd_m", None)
+        if isinstance(short_m, (int, float)) and np.isfinite(short_m) and short_m > 0:
+            # 高额沽空施压扣分（温和权重，避免大盘股天然成交额大导致误伤）
+            if short_m >= 800.0:
+                score -= 25.0
+            elif short_m >= 300.0:
+                score -= 12.0
+            has_signal = True
+
+        return round(float(np.clip(score, -100.0, 100.0)), 1) if has_signal else None
 
     def evaluate(
         self,
@@ -52,163 +102,199 @@ class FusionSignalEngine:
         geo_report=None,
     ) -> FusedDecisionReport:
         sym = normalize_ticker(ticker)
+        is_hk = sym.endswith(".HK")
+        cal_w, using_calibrated = _get_calibrated_base_weights()
+
         flags: list[str] = []
+        if using_calibrated:
+            flags.append("🎯 已加载实盘 T+5 RankIC 自适应校准权重")
 
-        # 0. 宏观与政治面（批量扫描时可由外部传入复用，避免重复请求）
-        regime = regime_report or MarketRegimeAnalyzer().evaluate()
-        geo = geo_report or fetch_geopolitical_report()
-        env_mult = float(regime.position_multiplier) * float(geo.position_haircut)
+        # 0. 宏观与地缘/政治面（支持外部批量扫描复用，避免重复请求）
+        regime = regime_report if regime_report is not None else MarketRegimeAnalyzer().evaluate()
+        geo = geo_report if geo_report is not None else fetch_geopolitical_report()
 
-        # 1. 多周期趋势共振（日线定方向 + 小时/15m 找切入）
-        d_daily = self.dir_engine.analyze(sym, interval="1d")
-        d_intra = None
-        try:
-            d_intra = self.dir_engine.analyze(sym, interval=intraday_interval)
-        except Exception:
-            flags.append(f"盘中 {intraday_interval} 数据缺失，仅依赖日线结构")
+        # 1. 维度一：多周期趋势共振（日线 + 盘中）
+        daily_rep: DirectionalReport = self.dir_engine.analyze(sym, interval="1d")
+        exec_rep = daily_rep
+        mtf_aligned = True
 
-        if d_intra is not None:
-            mtf_raw = 0.65 * (d_daily.direction_score / 100.0) + 0.35 * (d_intra.direction_score / 100.0)
-            mtf_aligned = not (abs(d_daily.direction_score) >= 25 and abs(d_intra.direction_score) >= 25 and (d_daily.direction_score * d_intra.direction_score < 0))
-            if not mtf_aligned:
-                mtf_raw *= 0.55
-                flags.append(f"大小周期冲突（日线 {d_daily.direction_score:+.0f} vs {intraday_interval} {d_intra.direction_score:+.0f}），已自动降权防假突破")
-        else:
-            mtf_raw = d_daily.direction_score / 100.0
-            mtf_aligned = True
-
-        # 2. 其余 4 大正交维度按需加载，失败则动态重归一化（不拖垮整体评分）
-        dim_norm: dict[str, float] = {"趋势与多周期": float(np.clip(mtf_raw, -1.0, 1.0))}
-        base_weights: dict[str, float] = {"趋势与多周期": 0.40}
-        available_sources = 1
-        total_possible_sources = 5 if sym.endswith(".HK") else 4
-
-        # 2a. 5 日概率预测（严格按样本外可靠性 reliability_weight 动态赋权）
-        try:
-            fc = self.forecaster.forecast(sym, period="2y")
-            available_sources += 1
-            fc_sig = float(np.clip((fc.prob_up_5d_pct - 50.0) / 30.0, -1.0, 1.0))
-            dim_norm["5日概率漂移"] = fc_sig
-            dyn_w = 0.22 * fc.reliability_weight
-            base_weights["5日概率漂移"] = dyn_w
-            if fc.reliability_weight <= 0.05:
-                flags.append(f"5日预测样本外校准较弱（胜率 {fc.oos_directional_accuracy_pct}% / Brier {fc.brier_score}），融合权重已自动压至 0")
-        except Exception:
-            flags.append("5日预测跳过（历史样本不足或拉取异常）")
-
-        # 2b. 基本面质量分
-        company_name = None
-        if not sym.endswith(".HK"):
+        if intraday_interval != "1d":
             try:
-                sec = fetch_sec_edgar_profile(sym)
-                company_name = sec.company_name if sec else None
-            except Exception:
-                pass
-        try:
-            fq = evaluate_fundamental_quality(sym)
-            available_sources += 1
-            dim_norm["基本面质量"] = float(np.clip((fq.quality_score - 50.0) / 35.0, -1.0, 1.0))
-            base_weights["基本面质量"] = 0.20
-            for rf in fq.red_flags[:2]:
-                flags.append(f"基本面警示：{rf}")
-        except Exception:
-            pass
-
-        # 2c. 新闻舆情与避雷
-        hard_veto = False
-        try:
-            nw = fetch_news_event_report(sym, company_name=company_name)
-            available_sources += 1
-            dim_norm["新闻舆情"] = float(np.clip((nw.sentiment_score - 50.0) / 35.0, -1.0, 1.0))
-            base_weights["新闻舆情"] = 0.12
-            if nw.hard_veto:
-                hard_veto = True
-                for vr in nw.veto_reasons[:2]:
-                    flags.insert(0, f"避雷熔断：{vr}")
-        except Exception:
-            pass
-
-        # 2d. 港股筹码（南向增减 + 估算沽空占比）
-        if sym.endswith(".HK"):
-            hk = load_hk_sentiment(sym)
-            if hk and (hk.southbound_5d_chg_pct is not None or hk.short_sell_shares is not None):
-                available_sources += 1
-                chip_parts = []
-                if hk.southbound_5d_chg_pct is not None:
-                    chip_parts.append(math.tanh(hk.southbound_5d_chg_pct / 0.25))
-                if hk.short_sell_shares is not None and not d_daily.df.empty:
-                    last_vol = float(d_daily.df["Volume"].iloc[-1])
-                    if last_vol > 0:
-                        est_sr = (hk.short_sell_shares / last_vol) * 100.0
-                        if 0 < est_sr <= 85.0:
-                            # 估算沽空占比超过 20% 偏压制，低于 10% 偏中性/温和
-                            chip_parts.append(float(np.clip((15.0 - est_sr) / 20.0, -1.0, 1.0)))
-                if chip_parts:
-                    dim_norm["港股筹码"] = float(np.mean(chip_parts))
-                    base_weights["港股筹码"] = 0.15
-
-        # 3. 缺源动态重归一化 + 跨源分歧惩罚
-        w_sum = sum(base_weights.values())
-        norm_weights = {k: (v / w_sum if w_sum > 0 else 0.0) for k, v in base_weights.items()}
-
-        raw_mean = sum(norm_weights[k] * dim_norm[k] for k in norm_weights)
-        variance = sum(norm_weights[k] * ((dim_norm[k] - raw_mean) ** 2) for k in norm_weights)
-        disagreement = math.sqrt(max(0.0, variance))
-        conflict_pct = round(min(100.0, disagreement * 125.0), 1)
-
-        # 分歧越大，融合得分越向 0 收缩，避免“多空打架时给重仓建议”
-        conflict_damping = 1.0 - 0.45 * min(1.0, disagreement)
-        fused_score = round(float(np.clip(raw_mean * conflict_damping * 100.0, -100.0, 100.0)), 1)
-
-        coverage_pct = round(available_sources / total_possible_sources * 100.0, 1)
-        conviction = round(
-            min(100.0, max(0.0, abs(fused_score) * (0.55 + 0.45 * (coverage_pct / 100.0)) * (1.0 - 0.3 * (conflict_pct / 100.0)))),
-            1,
-        )
-
-        # 4. 最终行动与仓位上限
-        if hard_veto:
-            action = "🚨 避雷熔断（暂缓做多）"
-            max_pos = 0.0
+                intra_rep = self.dir_engine.analyze(sym, interval=intraday_interval)
+                exec_rep = intra_rep
+                same_sign = (daily_rep.direction_score * intra_rep.direction_score) >= 0
+                mtf_aligned = bool(same_sign)
+                trend_score = 0.60 * daily_rep.direction_score + 0.40 * intra_rep.direction_score
+                if not mtf_aligned:
+                    trend_score *= 0.72
+                    flags.append(
+                        f"大小周期分歧：日线({daily_rep.direction_score:+.0f}) vs {intraday_interval}({intra_rep.direction_score:+.0f})，趋势分已折减"
+                    )
+            except Exception as exc:
+                logger.warning("Intraday %s unavailable for %s, fallback to 1d: %s", intraday_interval, sym, exc)
+                trend_score = daily_rep.direction_score
         else:
-            if fused_score >= 42 and mtf_aligned:
-                action = "🟢 高共振做多"
-            elif fused_score >= 20:
-                action = "🟩 偏多轻仓"
-            elif fused_score <= -42 and mtf_aligned:
-                action = "🔴 高共振做空/对冲"
-            elif fused_score <= -20:
-                action = "🟧 偏空减仓"
+            trend_score = daily_rep.direction_score
+
+        dim_scores: dict[str, float] = {"趋势与多周期": round(float(np.clip(trend_score, -100.0, 100.0)), 1)}
+        raw_weights: dict[str, float] = {"趋势与多周期": float(cal_w.get("趋势与多周期", 0.40))}
+
+        # 2. 维度二：样本外校准 5 日概率漂移（按 Brier 可靠性动态缩放权重）
+        w_fc_base = float(cal_w.get("5日概率漂移", 0.22))
+        try:
+            fc_rep = self.forecaster.forecast(sym, period="2y")
+            fc_score = float(np.clip((fc_rep.prob_up_5d_pct - 50.0) * 2.0, -100.0, 100.0))
+            rel_w = max(0.0, min(1.0, float(getattr(fc_rep, "reliability_weight", 1.0))))
+            dim_scores["5日概率漂移"] = round(fc_score, 1)
+            if rel_w > 0.05:
+                raw_weights["5日概率漂移"] = w_fc_base * rel_w
             else:
-                action = "⚪ 观望/区间策略"
+                raw_weights["5日概率漂移"] = 0.0
+                flags.append(f"5日模型样本外校准偏弱 (Brier={fc_rep.brier_score})，已自动降权至 0")
+        except Exception as exc:
+            logger.info("5d forecaster skipped for %s: %s", sym, exc)
 
-            cov_factor = 0.65 + 0.35 * (coverage_pct / 100.0)
-            conv_factor = min(1.0, max(0.35, conviction / 55.0))
-            max_pos = round(base_single_cap_pct * env_mult * cov_factor * conv_factor, 1) if abs(fused_score) >= 20 else 0.0
+        # 3. 维度三：基本面质量
+        w_fq_base = float(cal_w.get("基本面质量", 0.20))
+        try:
+            fq_rep = evaluate_fundamental_quality(sym)
+            fq_score = float(np.clip((float(fq_rep.quality_score) - 50.0) * 2.0, -100.0, 100.0))
+            dim_scores["基本面质量"] = round(fq_score, 1)
+            raw_weights["基本面质量"] = w_fq_base
+            if fq_rep.red_flags:
+                flags.append(f"财报提示：{fq_rep.red_flags[0]}")
+        except Exception as exc:
+            logger.info("Fundamental quality skipped for %s: %s", sym, exc)
 
-        summary = (
-            f"融合分 {fused_score:+.1f}（置信 {conviction}% / 分歧 {conflict_pct}% / 数据覆盖 {coverage_pct}%）"
-            f"｜建议：{action}｜单票上限：{max_pos}%｜翻转位：{d_daily.flip_trigger_price}"
+        # 4. 维度四：防误报新闻舆情与 P1 避雷熔断
+        w_nw_base = float(cal_w.get("新闻舆情", 0.12))
+        hard_veto = False
+        veto_reasons: list[str] = []
+        try:
+            comp_name = None
+            if not is_hk:
+                try:
+                    sec_p = fetch_sec_edgar_profile(sym)
+                    comp_name = sec_p.company_name if sec_p else None
+                except Exception:
+                    pass
+            nw_rep = fetch_news_event_report(sym, company_name=comp_name)
+            veto_reasons = list(getattr(nw_rep, "veto_reasons", []) or [])
+            hard_veto = bool(getattr(nw_rep, "hard_veto", False) or veto_reasons)
+            matched_cnt = int(getattr(nw_rep, "matched_count", 0) or 0)
+            nw_score = float(np.clip(float(nw_rep.sentiment_score), -100.0, 100.0))
+            if matched_cnt > 0 or hard_veto:
+                dim_scores["新闻舆情"] = round(nw_score, 1)
+                raw_weights["新闻舆情"] = w_nw_base
+        except Exception as exc:
+            logger.info("News event skipped for %s: %s", sym, exc)
+
+        # 5. 维度五：港股专属筹码面（南向资金 + HKEX 沽空）
+        w_hk_base = float(cal_w.get("港股筹码", 0.15)) if is_hk else 0.0
+        if is_hk:
+            try:
+                hk_rep = load_hk_sentiment(sym)
+                hk_score = self._score_hk_chip(hk_rep)
+                if hk_score is not None:
+                    dim_scores["港股筹码"] = hk_score
+                    raw_weights["港股筹码"] = w_hk_base
+            except Exception as exc:
+                logger.info("HK sentiment skipped for %s: %s", sym, exc)
+
+        # ==================== 缺源重归一化 + 跨源分歧度惩罚 ====================
+        possible_w = (
+            float(cal_w.get("趋势与多周期", 0.40))
+            + w_fc_base
+            + w_fq_base
+            + w_nw_base
+            + (w_hk_base if is_hk else 0.0)
         )
+        active_sum = sum(w for w in raw_weights.values() if w > 0)
+        data_coverage_pct = round(min(100.0, (active_sum / max(possible_w, 1e-6)) * 100.0), 1)
+
+        if active_sum <= 1e-9:
+            norm_w = {"趋势与多周期": 1.0}
+        else:
+            norm_w = {k: (w / active_sum) for k, w in raw_weights.items() if w > 0}
+
+        active_weights_pct = {k: round(norm_w.get(k, 0.0) * 100.0, 1) for k in dim_scores.keys()}
+        raw_fusion = sum(dim_scores[k] * norm_w.get(k, 0.0) for k in dim_scores.keys())
+
+        # 计算加权跨源分歧度（各维度打架越严重，分歧度越高）
+        weighted_var = sum(norm_w.get(k, 0.0) * ((dim_scores[k] - raw_fusion) ** 2) for k in dim_scores.keys())
+        weighted_std = math.sqrt(max(0.0, weighted_var))
+        conflict_pct = round(min(100.0, (weighted_std / 80.0) * 100.0), 1)
+
+        # 分歧度惩罚：最高压减 42% 方向强度
+        conflict_damping = max(0.58, 1.0 - 0.42 * (conflict_pct / 100.0))
+        fusion_score = round(float(np.clip(raw_fusion * conflict_damping, -100.0, 100.0)), 1)
+
+        if conflict_pct >= 45.0:
+            flags.append(f"跨源分歧偏大 ({conflict_pct}%)，已触发方向强度衰减与仓位折减")
+
+        # 综合置信度（由数据覆盖率、跨源一致性与方向显著性共同决定）
+        conviction = (
+            0.40 * data_coverage_pct
+            + 0.35 * (100.0 - conflict_pct)
+            + 0.25 * min(100.0, abs(fusion_score) * 1.4)
+        )
+        if not mtf_aligned:
+            conviction *= 0.85
+        conviction_pct = round(float(np.clip(conviction, 10.0, 98.0)), 1)
+
+        # 宏观 × 政治面仓位乘数
+        macro_mult = max(0.25, min(1.0, float(regime.position_multiplier) * float(geo.position_haircut)))
+
+        # ==================== 避雷熔断与最终行动指令 ====================
+        if hard_veto:
+            fusion_score = round(min(fusion_score, -75.0), 1)
+            action = "🚫 避雷熔断 (VETO)"
+            max_pos_pct = 0.0
+            for vr in reversed(veto_reasons[:2]):
+                flags.insert(0, f"🚨 避雷熔断：{vr}")
+            summary = f"触发重大负面事件避雷熔断，建议仓位强制归零（参考止损 {exec_rep.stop_loss}）。"
+        else:
+            if fusion_score >= 42.0:
+                action = "🟢 强共振做多 (Strong Long)"
+            elif fusion_score >= 20.0:
+                action = "🟩 偏多试仓 (Mild Long)"
+            elif fusion_score <= -42.0:
+                action = "🔴 强共振防御/对冲 (Strong Short)"
+            elif fusion_score <= -20.0:
+                action = "🟧 偏空减仓 (Mild Short)"
+            else:
+                action = "⚪ 震荡观望 (Neutral)"
+
+            if fusion_score >= 20.0:
+                strength = min(1.0, max(0.35, fusion_score / 65.0))
+                raw_cap = base_single_cap_pct * macro_mult * (conviction_pct / 100.0) * strength
+                max_pos_pct = round(float(np.clip(raw_cap, 1.0, base_single_cap_pct)), 1)
+            else:
+                max_pos_pct = 0.0
+
+            summary = (
+                f"融合总分 {fusion_score:+.1f}（置信 {conviction_pct}% / 分歧 {conflict_pct}% / 覆盖 {data_coverage_pct}%），"
+                f"宏观×政策上限 {int(macro_mult * 100)}%，建议单票上限 {max_pos_pct}%，{exec_rep.flip_status}。"
+            )
 
         return FusedDecisionReport(
             ticker=sym,
-            as_of_time=d_intra.as_of_time if d_intra else d_daily.as_of_time,
-            last_price=d_intra.last_price if d_intra else d_daily.last_price,
-            fusion_score=fused_score,
-            conviction_pct=conviction,
-            data_coverage_pct=coverage_pct,
+            as_of_time=exec_rep.as_of_time,
+            last_price=exec_rep.last_price,
+            fusion_score=fusion_score,
+            conviction_pct=conviction_pct,
             conflict_pct=conflict_pct,
+            data_coverage_pct=data_coverage_pct,
             mtf_aligned=mtf_aligned,
             hard_veto=hard_veto,
             action=action,
-            max_position_pct=max_pos,
-            flip_status=d_daily.flip_status,
-            flip_trigger_price=d_daily.flip_trigger_price,
-            stop_loss=d_daily.stop_loss,
-            take_profit_2r=d_daily.take_profit_2r,
-            dimension_scores={k: round(v * 100.0, 1) for k, v in dim_norm.items()},
-            active_weights={k: round(v * 100.0, 1) for k, v in norm_weights.items()},
+            max_position_pct=max_pos_pct,
+            flip_status=exec_rep.flip_status,
+            flip_trigger_price=exec_rep.flip_trigger_price,
+            stop_loss=exec_rep.stop_loss,
+            take_profit_2r=exec_rep.take_profit_2r,
+            dimension_scores=dim_scores,
+            active_weights=active_weights_pct,
             flags=flags,
             summary=summary,
         )
