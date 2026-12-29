@@ -1,1 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+.venv/
+venv/
 
+# 敏感配置与本地行情缓存
+.env
+data_cache/
+*.parquet
+*.parquet.tmp
+
+# 系统文件
+.DS_Store
+Thumbs.db
