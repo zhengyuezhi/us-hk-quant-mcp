@@ -8,7 +8,6 @@ from quant_studio.config.markets import normalize_ticker
 
 logger = logging.getLogger(__name__)
 
-# 不同 K 线周期对应的合理拉取窗口（兼容 Yahoo Finance 分钟线限制）
 INTERVAL_PERIOD_MAP = {
     "5m": "5d",
     "15m": "5d",
@@ -26,17 +25,17 @@ class DirectionalReport:
     last_price: float
     direction_score: float       # -100 (极强空头) ~ +100 (极强多头)
     action: str                  # 建议做多 / 偏多试仓 / 观望震荡 / 偏空对冲 / 建议做空
-    flip_status: str             # 空转多确认 / 空转多预警 / 多转空确认 / 多转空预警 / 多头延续 / 空头延续 / 震荡无方向
-    flip_trigger_price: float    # 触发空转多或多转空的精确临界价（Supertrend 轨道）
+    flip_status: str             # 空转多确认 / 空转多预警 / 多转空确认 / 多转空预警 / 多头延续 / 空头延续
+    flip_trigger_price: float    # 含缓冲带的精确翻转临界价
     dist_to_flip_pct: float      # 当前价距翻转临界价的百分比
     vwap: float | None
     rsi14: float
     adx14: float
     stop_loss: float
     take_profit_2r: float
-    strategy_adjustment: str     # 准实时策略切换建议
+    strategy_adjustment: str
     reasons: list[str]
-    df: pd.DataFrame             # 附带计算好指标的 K 线，供前端画图
+    df: pd.DataFrame
 
 
 def _clean_yf_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -46,19 +45,24 @@ def _clean_yf_df(df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
         df.columns = df.columns.get_level_values(0)
     needed = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
-    out = df[needed].dropna(subset=["Close"]).copy()
-    return out
+    return df[needed].dropna(subset=["Close"]).copy()
 
 
-def _compute_supertrend(df: pd.DataFrame, period: int = 10, mult: float = 3.0) -> tuple[pd.Series, pd.Series]:
+def _compute_supertrend(
+    df: pd.DataFrame,
+    period: int = 10,
+    mult: float = 3.0,
+    buffer_atr: float = 0.25,
+) -> tuple[pd.Series, pd.Series]:
+    """带 ATR 死区缓冲与 2 棒确认的 Supertrend，显著降低横盘贴轨假翻转。"""
     high, low, close = df["High"].astype(float), df["Low"].astype(float), df["Close"].astype(float)
     prev_c = close.shift(1)
     tr = pd.concat([(high - low), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
-    atr = tr.rolling(period, min_periods=1).mean()
+    atr = tr.rolling(period, min_periods=1).mean().to_numpy()
 
-    hl2 = (high + low) / 2.0
-    upper_basic = (hl2 + mult * atr).to_numpy()
-    lower_basic = (hl2 - mult * atr).to_numpy()
+    hl2 = ((high + low) / 2.0).to_numpy()
+    upper_basic = hl2 + mult * atr
+    lower_basic = hl2 - mult * atr
     c_arr = close.to_numpy()
 
     n = len(df)
@@ -70,16 +74,22 @@ def _compute_supertrend(df: pd.DataFrame, period: int = 10, mult: float = 3.0) -
     for i in range(1, n):
         upper[i] = upper_basic[i] if (upper_basic[i] < upper[i - 1] or c_arr[i - 1] > upper[i - 1]) else upper[i - 1]
         lower[i] = lower_basic[i] if (lower_basic[i] > lower[i - 1] or c_arr[i - 1] < lower[i - 1]) else lower[i - 1]
+        buf = buffer_atr * atr[i]
 
         if direction[i - 1] == 1:
-            if c_arr[i] < lower[i]:
+            # 跌破下轨超过缓冲带，或连续 2 根收盘位于下轨下方才翻空
+            strong_break = c_arr[i] < (lower[i] - buf)
+            two_bar_confirm = (c_arr[i] < lower[i]) and (c_arr[i - 1] < lower[i - 1])
+            if strong_break or two_bar_confirm:
                 direction[i] = -1
                 st_line[i] = upper[i]
             else:
                 direction[i] = 1
                 st_line[i] = lower[i]
         else:
-            if c_arr[i] > upper[i]:
+            strong_break = c_arr[i] > (upper[i] + buf)
+            two_bar_confirm = (c_arr[i] > upper[i]) and (c_arr[i - 1] > upper[i - 1])
+            if strong_break or two_bar_confirm:
                 direction[i] = 1
                 st_line[i] = lower[i]
             else:
@@ -115,28 +125,31 @@ def _compute_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
 
 
 def _detect_divergence(close: pd.Series, rsi: pd.Series, lookback: int = 20) -> str | None:
-    """检测近期价格与 RSI(14) 的顶/底背离（左侧空转多/多转空预警）。"""
     if len(close) < lookback + 5:
         return None
     recent_c = close.iloc[-lookback:]
     recent_r = rsi.iloc[-lookback:]
     mid = lookback // 2
 
-    first_low_px, second_low_px = recent_c.iloc[:mid].min(), recent_c.iloc[mid:].min()
-    first_low_rsi, second_low_rsi = recent_r.iloc[:mid].min(), recent_r.iloc[mid:].min()
-    if second_low_px < first_low_px * 0.995 and second_low_rsi > first_low_rsi + 3.0 and recent_r.iloc[-1] < 45:
+    if (
+        recent_c.iloc[mid:].min() < recent_c.iloc[:mid].min() * 0.995
+        and recent_r.iloc[mid:].min() > recent_r.iloc[:mid].min() + 3.0
+        and recent_r.iloc[-1] < 45
+    ):
         return "BULL_DIV"
 
-    first_high_px, second_high_px = recent_c.iloc[:mid].max(), recent_c.iloc[mid:].max()
-    first_high_rsi, second_high_rsi = recent_r.iloc[:mid].max(), recent_r.iloc[mid:].max()
-    if second_high_px > first_high_px * 1.005 and second_high_rsi < first_high_rsi - 3.0 and recent_r.iloc[-1] > 55:
+    if (
+        recent_c.iloc[mid:].max() > recent_c.iloc[:mid].max() * 1.005
+        and recent_r.iloc[mid:].max() < recent_r.iloc[:mid].max() - 3.0
+        and recent_r.iloc[-1] > 55
+    ):
         return "BEAR_DIV"
 
     return None
 
 
 class DirectionalSignalEngine:
-    """准实时多空方向判定、空转多/多转空状态机与动态调策引擎。"""
+    """准实时多空方向判定、防打脸翻转状态机与动态调策引擎。"""
 
     def fetch_intraday(self, ticker: str, interval: str = "15m") -> pd.DataFrame:
         sym = normalize_ticker(ticker)
@@ -173,7 +186,7 @@ class DirectionalSignalEngine:
         loss = (-delta.clip(upper=0.0)).rolling(14, min_periods=1).mean().replace(0, np.nan)
         df["rsi14"] = (100.0 - 100.0 / (1.0 + gain / loss)).fillna(50.0)
 
-        df["st_dir"], df["st_line"] = _compute_supertrend(df, period=10, mult=3.0)
+        df["st_dir"], df["st_line"] = _compute_supertrend(df, period=10, mult=3.0, buffer_atr=0.25)
         df["adx14"] = _compute_adx(df, period=14)
         df["vwap"] = _compute_intraday_vwap(df) if interval != "1d" else np.nan
 
@@ -192,16 +205,14 @@ class DirectionalSignalEngine:
         adx_now = float(last["adx14"])
         vwap_now = float(last["vwap"]) if pd.notna(last["vwap"]) else None
 
-        # ---------------- 1. 多空方向综合打分 (-100 ~ +100) ----------------
+        # 1. 多空方向打分 (-100 ~ +100)
         score = 0.0
         reasons: list[str] = []
 
-        # 趋势结构 (±45)
         score += 20.0 if st_dir_now == 1 else -20.0
         score += 15.0 if last_px > last["ema20"] else -15.0
         score += 10.0 if last["ema20"] > last["ema60"] else -10.0
 
-        # 动量与日内成本线 VWAP (±35)
         if last["macd_hist"] > 0 and last["macd_hist"] > prev["macd_hist"]:
             score += 15.0
             reasons.append("MACD 红柱放大（多头动量增强）")
@@ -216,10 +227,10 @@ class DirectionalSignalEngine:
         if vwap_now is not None:
             if last_px > vwap_now:
                 score += 10.0
-                reasons.append(f"现价站上日内均价线 VWAP({vwap_now:.2f})")
+                reasons.append(f"站上日内 VWAP({vwap_now:.2f})")
             else:
                 score -= 10.0
-                reasons.append(f"现价受压于日内均价线 VWAP({vwap_now:.2f}) 下方")
+                reasons.append(f"受压于日内 VWAP({vwap_now:.2f}) 下方")
 
         if 52 <= rsi_now <= 70:
             score += 10.0
@@ -227,22 +238,25 @@ class DirectionalSignalEngine:
             score -= 10.0
         elif rsi_now > 78:
             score -= 5.0
-            reasons.append(f"RSI({rsi_now:.1f}) 严重超买，防短线回踩")
+            reasons.append(f"RSI({rsi_now:.1f}) 超买，防回踩")
         elif rsi_now < 22:
             score += 5.0
-            reasons.append(f"RSI({rsi_now:.1f}) 严重超卖，防空头回补反弹")
+            reasons.append(f"RSI({rsi_now:.1f}) 超卖，防空头回补")
 
-        # 量能确认 (±20)
         vol_ma20 = float(df["Volume"].rolling(20, min_periods=1).mean().iloc[-1])
         vol_ratio = (float(last["Volume"]) / vol_ma20) if vol_ma20 > 0 else 1.0
-        bar_up = last_px >= float(last["Open"])
         if vol_ratio >= 1.3:
-            if bar_up:
+            if last_px >= float(last["Open"]):
                 score += 15.0
-                reasons.append(f"放量阳线（量比 {vol_ratio:.2f}x），买盘主动承接")
+                reasons.append(f"放量阳线（量比 {vol_ratio:.2f}x）")
             else:
                 score -= 15.0
-                reasons.append(f"放量阴线（量比 {vol_ratio:.2f}x），抛压集中释放")
+                reasons.append(f"放量阴线（量比 {vol_ratio:.2f}x）")
+
+        # 无趋势震荡市（ADX < 18）自动压缩方向分，防假信号
+        if adx_now < 18:
+            score *= 0.72
+            reasons.append(f"ADX={adx_now:.1f}<18 处于无趋势震荡，方向分已衰减")
 
         score = round(float(np.clip(score, -100.0, 100.0)), 1)
 
@@ -257,7 +271,7 @@ class DirectionalSignalEngine:
         else:
             action = "⚪ 震荡观望 (Neutral)"
 
-        # ---------------- 2. 空转多 / 多转空状态机 ----------------
+        # 2. 空转多 / 多转空状态机（含 0.25*ATR 缓冲后的真实临界价）
         recent_dirs = df["st_dir"].iloc[-3:].tolist()
         macd_flip_up = prev["macd_hist"] <= 0 < last["macd_hist"]
         macd_flip_down = prev["macd_hist"] >= 0 > last["macd_hist"]
@@ -266,25 +280,27 @@ class DirectionalSignalEngine:
         div = _detect_divergence(close, df["rsi14"])
 
         if recent_dirs[-1] == 1 and (-1 in recent_dirs[:-1]):
-            flip_status = "🔥 空转多确认（Supertrend 翻多）"
-            reasons.insert(0, "右侧空转多触发：价格有效突破 Supertrend 上轨，空头趋势终结")
+            flip_status = "🔥 空转多确认（穿透缓冲轨）"
+            reasons.insert(0, "右侧空转多确认：有效突破 Supertrend+0.25ATR 缓冲轨")
         elif recent_dirs[-1] == -1 and (1 in recent_dirs[:-1]):
-            flip_status = "⚠️ 多转空确认（Supertrend 翻空）"
-            reasons.insert(0, "右侧多转空触发：价格有效跌破 Supertrend 下轨，多头保护失效")
+            flip_status = "⚠️ 多转空确认（跌破缓冲轨）"
+            reasons.insert(0, "右侧多转空确认：有效跌破 Supertrend-0.25ATR 缓冲轨")
         elif st_dir_now == -1 and (div == "BULL_DIV" or (ema_cross_up and macd_flip_up)):
             flip_status = "🌱 空转多预警（底背离/站回EMA20）"
-            reasons.insert(0, "左侧空转多预警：出现 RSI 底背离或放量收回 EMA20，若突破翻多临界价即确认反转")
+            reasons.insert(0, "左侧空转多预警：关注是否突破翻多临界价")
         elif st_dir_now == 1 and (div == "BEAR_DIV" or (ema_cross_down and macd_flip_down)):
             flip_status = "🌩️ 多转空预警（顶背离/跌破EMA20）"
-            reasons.insert(0, "左侧多转空预警：出现 RSI 顶背离或跌破 EMA20，建议收紧追踪止盈")
+            reasons.insert(0, "左侧多转空预警：建议收紧移动止盈")
         elif st_dir_now == 1:
             flip_status = "📈 多头趋势延续"
         else:
             flip_status = "📉 空头趋势延续"
 
-        dist_to_flip = round((st_line_now / last_px - 1.0) * 100.0, 2)
+        trigger_px = (st_line_now - 0.25 * atr14) if st_dir_now == 1 else (st_line_now + 0.25 * atr14)
+        trigger_px = max(0.01, trigger_px)
+        dist_to_flip = round((trigger_px / last_px - 1.0) * 100.0, 2)
 
-        # ---------------- 3. 止损目标与动态调策建议 ----------------
+        # 3. 止损目标与动态调策
         if score >= 0:
             stop_loss = round(min(st_line_now, last_px - 2.0 * atr14), 2)
             risk = max(last_px - stop_loss, last_px * 0.01)
@@ -295,17 +311,17 @@ class DirectionalSignalEngine:
             take_profit = round(max(0.01, last_px - 2.0 * risk), 2)
 
         if "空转多确认" in flip_status:
-            adj = "切入【右侧趋势做多】：回踩 EMA20 分批建仓，止损设于 Supertrend 下轨，关闭反手做空策略。"
+            adj = "切入【右侧趋势做多】：回踩 EMA20 分批建仓，止损设于 Supertrend 下轨。"
         elif "多转空确认" in flip_status:
-            adj = "切入【防御/做空对冲】：多头仓位立即止盈或减半；美股可融券/买 Put/反向 ETF，港股可买入南方两倍做空恒科(07552.HK)对冲。"
+            adj = "切入【防御/对冲模式】：多头止盈减仓；美股可买 Put/反向 ETF，港股可用 07552.HK 对冲。"
         elif adx_now < 18:
-            adj = "当前 ADX < 18（无趋势震荡）：暂停海龟/均线突破策略，切换为【布林带/RSI(2) 区间高抛低吸】，严禁追涨杀跌。"
+            adj = "ADX < 18 无趋势震荡：暂停突破追单，切换为【布林带/RSI(2) 区间高抛低吸】。"
         elif score >= 45:
-            adj = "维持【顺势趋势多头】：沿 EMA20/Supertrend 移动止盈，不轻易猜顶做空。"
+            adj = "维持【顺势趋势多头】：沿 EMA20/Supertrend 移动止盈。"
         elif score <= -45:
-            adj = "维持【空头压制模式】：禁止左侧盲目抄底，仅在反弹至 EMA20/VWAP 遇阻时轻仓顺势做空或保持现金。"
+            adj = "维持【空头压制模式】：禁止左侧盲目抄底，仅反弹遇阻轻仓对冲或持币。"
         else:
-            adj = "维持【轻仓观察】：等待价格突破/跌破临界翻转价后再切换主策略。"
+            adj = "维持【轻仓观察】：等待有效突破临界翻转价后再切换主策略。"
 
         return DirectionalReport(
             ticker=sym,
@@ -315,7 +331,7 @@ class DirectionalSignalEngine:
             direction_score=score,
             action=action,
             flip_status=flip_status,
-            flip_trigger_price=round(st_line_now, 2),
+            flip_trigger_price=round(trigger_px, 2),
             dist_to_flip_pct=dist_to_flip,
             vwap=round(vwap_now, 2) if vwap_now is not None else None,
             rsi14=round(rsi_now, 1),
