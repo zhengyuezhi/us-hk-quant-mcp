@@ -1,10 +1,21 @@
 from dataclasses import dataclass
 import logging
+import time
 import numpy as np
 import pandas as pd
 import yfinance as yf
 
 from quant_studio.config.markets import normalize_ticker
+
+try:
+    from quant_studio.data.cache import MarketDataService
+except Exception:
+    MarketDataService = None  # type: ignore
+
+try:
+    from quant_studio.ops.health_monitor import ProviderHealthMonitor
+except Exception:
+    ProviderHealthMonitor = None  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -13,8 +24,11 @@ INTERVAL_PERIOD_MAP = {
     "15m": "5d",
     "30m": "1mo",
     "1h": "1mo",
-    "1d": "1y",
+    "1d": "2y",
 }
+
+_YF_COOLDOWN_SEC = 300.0
+_YF_COOLDOWN_UNTIL = 0.0
 
 
 @dataclass
@@ -38,6 +52,21 @@ class DirectionalReport:
     df: pd.DataFrame
 
 
+def _record_health(provider: str, *, ok: bool, latency_ms: float = 0.0, degraded: bool = False, error: str = "") -> None:
+    if ProviderHealthMonitor is None:
+        return
+    try:
+        ProviderHealthMonitor.record(
+            provider,
+            ok=ok,
+            latency_ms=latency_ms,
+            degraded=degraded,
+            error=error,
+        )
+    except Exception:
+        pass
+
+
 def _clean_yf_df(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
@@ -45,7 +74,16 @@ def _clean_yf_df(df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
         df.columns = df.columns.get_level_values(0)
     needed = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
-    return df[needed].dropna(subset=["Close"]).copy()
+    cleaned = df[needed].dropna(subset=["Close"]).copy()
+    if "Volume" not in cleaned.columns:
+        cleaned["Volume"] = 0.0
+    if "Open" not in cleaned.columns:
+        cleaned["Open"] = cleaned["Close"]
+    if "High" not in cleaned.columns:
+        cleaned["High"] = cleaned["Close"]
+    if "Low" not in cleaned.columns:
+        cleaned["Low"] = cleaned["Close"]
+    return cleaned
 
 
 def _compute_supertrend(
@@ -77,7 +115,6 @@ def _compute_supertrend(
         buf = buffer_atr * atr[i]
 
         if direction[i - 1] == 1:
-            # 跌破下轨超过缓冲带，或连续 2 根收盘位于下轨下方才翻空
             strong_break = c_arr[i] < (lower[i] - buf)
             two_bar_confirm = (c_arr[i] < lower[i]) and (c_arr[i - 1] < lower[i - 1])
             if strong_break or two_bar_confirm:
@@ -152,23 +189,84 @@ class DirectionalSignalEngine:
     """准实时多空方向判定、防打脸翻转状态机与动态调策引擎。"""
 
     def fetch_intraday(self, ticker: str, interval: str = "15m") -> pd.DataFrame:
+        global _YF_COOLDOWN_UNTIL
         sym = normalize_ticker(ticker)
         period = INTERVAL_PERIOD_MAP.get(interval, "5d")
-        raw = yf.download(
-            sym,
-            period=period,
-            interval=interval,
-            auto_adjust=True,
-            progress=False,
-            threads=False,
-        )
-        return _clean_yf_df(raw)
+        now = time.time()
+
+        if now >= _YF_COOLDOWN_UNTIL:
+            t0 = time.perf_counter()
+            try:
+                raw = yf.download(
+                    sym,
+                    period=period,
+                    interval=interval,
+                    auto_adjust=True,
+                    progress=False,
+                    threads=False,
+                )
+                cleaned = _clean_yf_df(raw)
+                if not cleaned.empty:
+                    _record_health("yfinance", ok=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
+                    return cleaned
+            except Exception as exc:
+                err_s = str(exc)
+                if "401" in err_s or "429" in err_s or "Invalid Crumb" in err_s:
+                    _YF_COOLDOWN_UNTIL = time.time() + _YF_COOLDOWN_SEC
+                _record_health(
+                    "yfinance",
+                    ok=False,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    degraded=True,
+                    error=err_s,
+                )
+                logger.warning("yfinance %s (%s) failed: %s", sym, interval, exc)
+
+        # 降级兜底：走 MarketDataService（含 Stooq / 本地缓存）
+        if MarketDataService is not None:
+            t0 = time.perf_counter()
+            try:
+                svc = MarketDataService()
+                if interval == "1d" and hasattr(svc, "get_daily"):
+                    fb = svc.get_daily(sym, period=period)
+                elif hasattr(svc, "get_history"):
+                    fb = svc.get_history(sym, period=period, interval=interval)
+                else:
+                    fb = pd.DataFrame()
+                cleaned_fb = _clean_yf_df(fb)
+                if not cleaned_fb.empty:
+                    _record_health(
+                        "stooq",
+                        ok=True,
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        degraded=True,
+                    )
+                    return cleaned_fb
+            except Exception as fb_exc:
+                logger.warning("MarketDataService fallback failed for %s (%s): %s", sym, interval, fb_exc)
+
+        return pd.DataFrame()
 
     def analyze(self, ticker: str, interval: str = "15m") -> DirectionalReport:
         sym = normalize_ticker(ticker)
-        df = self.fetch_intraday(sym, interval=interval)
+        used_interval = interval
+        df = self.fetch_intraday(sym, interval=used_interval)
+        fallback_note: str | None = None
+
+        if (df.empty or len(df) < 35) and used_interval == "1d":
+            for fb_iv in ("1h", "30m"):
+                fb_df = self.fetch_intraday(sym, interval=fb_iv)
+                if not fb_df.empty and len(fb_df) >= 35:
+                    df = fb_df
+                    fallback_note = f"1d 有效 K 线不足，已自动降级至 {fb_iv} 评估"
+                    used_interval = fb_iv
+                    break
+
         if df.empty or len(df) < 35:
-            raise ValueError(f"{sym} 在 {interval} 周期下有效 K 线不足（当前 {len(df)} 根），请切换至 30m / 1h / 1d。")
+            cur_len = 0 if df.empty else len(df)
+            raise ValueError(
+                f"{sym} 在 {used_interval} 周期下有效 K 线不足（当前 {cur_len} 根），请切换至 30m / 1h。"
+            )
 
         df = df.copy()
         close = df["Close"].astype(float)
@@ -188,7 +286,7 @@ class DirectionalSignalEngine:
 
         df["st_dir"], df["st_line"] = _compute_supertrend(df, period=10, mult=3.0, buffer_atr=0.25)
         df["adx14"] = _compute_adx(df, period=14)
-        df["vwap"] = _compute_intraday_vwap(df) if interval != "1d" else np.nan
+        df["vwap"] = _compute_intraday_vwap(df) if used_interval != "1d" else np.nan
 
         tr = pd.concat(
             [(df["High"] - df["Low"]), (df["High"] - close.shift(1)).abs(), (df["Low"] - close.shift(1)).abs()],
@@ -205,9 +303,10 @@ class DirectionalSignalEngine:
         adx_now = float(last["adx14"])
         vwap_now = float(last["vwap"]) if pd.notna(last["vwap"]) else None
 
-        # 1. 多空方向打分 (-100 ~ +100)
         score = 0.0
         reasons: list[str] = []
+        if fallback_note:
+            reasons.append(fallback_note)
 
         score += 20.0 if st_dir_now == 1 else -20.0
         score += 15.0 if last_px > last["ema20"] else -15.0
@@ -253,7 +352,6 @@ class DirectionalSignalEngine:
                 score -= 15.0
                 reasons.append(f"放量阴线（量比 {vol_ratio:.2f}x）")
 
-        # 无趋势震荡市（ADX < 18）自动压缩方向分，防假信号
         if adx_now < 18:
             score *= 0.72
             reasons.append(f"ADX={adx_now:.1f}<18 处于无趋势震荡，方向分已衰减")
@@ -271,7 +369,6 @@ class DirectionalSignalEngine:
         else:
             action = "⚪ 震荡观望 (Neutral)"
 
-        # 2. 空转多 / 多转空状态机（含 0.25*ATR 缓冲后的真实临界价）
         recent_dirs = df["st_dir"].iloc[-3:].tolist()
         macd_flip_up = prev["macd_hist"] <= 0 < last["macd_hist"]
         macd_flip_down = prev["macd_hist"] >= 0 > last["macd_hist"]
@@ -300,7 +397,6 @@ class DirectionalSignalEngine:
         trigger_px = max(0.01, trigger_px)
         dist_to_flip = round((trigger_px / last_px - 1.0) * 100.0, 2)
 
-        # 3. 止损目标与动态调策
         if score >= 0:
             stop_loss = round(min(st_line_now, last_px - 2.0 * atr14), 2)
             risk = max(last_px - stop_loss, last_px * 0.01)
@@ -325,7 +421,7 @@ class DirectionalSignalEngine:
 
         return DirectionalReport(
             ticker=sym,
-            interval=interval,
+            interval=used_interval,
             as_of_time=df.index[-1].strftime("%Y-%m-%d %H:%M"),
             last_price=round(last_px, 2),
             direction_score=score,
