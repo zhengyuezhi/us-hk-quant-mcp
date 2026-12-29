@@ -1,4 +1,5 @@
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
@@ -87,11 +88,17 @@ PRESET_SCREENER_CONFIGS: dict[str, ScreenerConfig] = {
 
 
 class ScreenerEngine:
-    """并发多因子量化选股引擎。"""
+    """并发多因子量化选股引擎（低并发防限流版）。"""
 
-    def __init__(self, data_service: MarketDataService | None = None, max_workers: int = 5):
+    def __init__(
+        self,
+        data_service: MarketDataService | None = None,
+        max_workers: int = 2,
+        request_delay: float = 0.2,
+    ):
         self.data_service = data_service or MarketDataService()
         self.max_workers = max_workers
+        self.request_delay = request_delay
 
     def _evaluate_condition(self, row: pd.Series, cond: FilterCondition) -> bool:
         if cond.field not in row.index or pd.isna(row[cond.field]):
@@ -126,6 +133,8 @@ class ScreenerEngine:
 
     def _scan_single(self, ticker: str, period: str, min_bars: int) -> tuple[str, pd.Series | None, str | None]:
         try:
+            if self.request_delay > 0:
+                time.sleep(self.request_delay)
             df = self.data_service.get_ohlcv(ticker, period=period)
             if df.empty or len(df) < min_bars:
                 return ticker, None, f"insufficient bars ({len(df)})"
@@ -234,9 +243,4 @@ class ScreenerEngine:
 
         return ScreenerReport(
             strategy_name=config.name,
-            universe_size=len(tickers),
-            scanned_count=scanned_count,
-            passed_count=len(passed_rows),
-            failed_tickers=failed,
-            results=results,
-        )
+            universe_
