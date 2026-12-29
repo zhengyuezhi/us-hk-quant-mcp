@@ -1,0 +1,22 @@
+name: Daily Feishu Quant Brief
+
+on:
+  schedule:
+    - cron: "45 10 * * 1-5"   # UTC 10:45 = 北京时间 18:45
+  workflow_dispatch:
+
+jobs:
+  push-feishu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install quant-studio
+        run: pip install -e .
+      - name: Run daily brief & push to Feishu
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+        run: python -m quant_studio.jobs.daily_feishu_brief
