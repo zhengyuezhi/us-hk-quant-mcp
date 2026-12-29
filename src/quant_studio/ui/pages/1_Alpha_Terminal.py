@@ -1,0 +1,296 @@
+import time
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+from quant_studio.analytics.directional_signal import DirectionalSignalEngine
+from quant_studio.analytics.forecaster import FiveDayForecaster
+from quant_studio.analytics.fundamental_quality import evaluate_fundamental_quality
+from quant_studio.analytics.fusion_engine import FusedDecisionReport, FusionSignalEngine
+from quant_studio.analyzer.regime import MarketRegimeAnalyzer
+from quant_studio.config.markets import normalize_ticker
+from quant_studio.data.cache import MarketDataService
+from quant_studio.data.geo_politics import fetch_geopolitical_report
+from quant_studio.data.hk_sentiment import load_hk_sentiment
+from quant_studio.data.news_events import fetch_news_event_report
+from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
+from quant_studio.data.watchlist import add_hk_watchlist, load_hk_watchlist, remove_hk_watchlist
+from quant_studio.screener.universe import UniverseManager
+from quant_studio.ui.theme import inject_terminal_theme, render_page_header, style_terminal_chart
+
+st.set_page_config(page_title="Alpha Terminal · 统一融合终端", page_icon="⚡", layout="wide")
+inject_terminal_theme()
+
+render_page_header(
+    title="Alpha Terminal · 多源信号融合投研终端",
+    subtitle="多周期共振 × 样本外校准 5日概率 × SEC/港股筹码 × 财报排雷 × 防误报舆情熔断",
+    badge_text="正交融合引擎 v2",
+    badge_level="green",
+)
+
+# ==================== 侧边栏：参数 + 港股盘后自选池云端管理 ====================
+with st.sidebar:
+    st.subheader("⚙️ 融合扫描配置")
+    presets = ["自定义自选", "港股自选池 (云端)"] + list(UniverseManager.list_presets())
+    pool_choice = st.selectbox("选择扫描股票池", presets, index=0)
+    custom_raw = st.text_input(
+        "自定义代码（逗号分隔，建议 ≤10 只）",
+        value="NVDA, AAPL, MSFT, TSLA, 0700.HK, 9988.HK, 06166.HK",
+        disabled=(pool_choice != "自定义自选"),
+    )
+    intra_iv = st.selectbox("盘中共振周期", ["15m", "30m", "1h", "1d"], index=2)
+    base_cap = st.slider("单票基础仓位上限 (%)", 5.0, 25.0, 15.0, step=1.0)
+    hide_veto = st.checkbox("排行表自动过滤避雷熔断标的", value=False)
+
+    st.markdown("---")
+    st.subheader("🇭🇰 港股盘后同步自选池")
+    hk_wl = load_hk_watchlist()
+    st.caption(f"当前共 {len(hk_wl)} 只（每日 18:30 自动抓沽空与南向）")
+    new_hk = st.text_input("添加港股（如 01211 / 09988）", value="", key="alpha_add_hk")
+    if st.button("➕ 加入自选池", width="stretch") and new_hk.strip():
+        ok, msg = add_hk_watchlist(new_hk)
+        (st.success if ok else st.warning)(msg)
+        st.rerun()
+    if hk_wl:
+        del_hk = st.selectbox("已有自选股", hk_wl, key="alpha_del_hk")
+        if st.button("🗑️ 移出自选池", width="stretch"):
+            ok, msg = remove_hk_watchlist(del_hk)
+            (st.success if ok else st.warning)(msg)
+            st.rerun()
+
+# 解析目标池
+if pool_choice == "自定义自选":
+    scan_targets = [x.strip() for x in custom_raw.split(",") if x.strip()][:10]
+elif pool_choice == "港股自选池 (云端)":
+    scan_targets = hk_wl[:10]
+else:
+    scan_targets = UniverseManager.resolve(universe_name=pool_choice)[:10]
+
+# ==================== 上半区：批量融合雷达排行 ====================
+c_btn1, c_btn2 = st.columns([1.4, 3.6])
+run_scan = c_btn1.button(f"⚡ 一键融合扫描 ({len(scan_targets)} 只标的)", type="primary", width="stretch")
+c_btn2.caption("自动复用单次宏观/政治面结果；按融合分降序排列，分歧过大或样本外校准失效的信号会自动降权。")
+
+if run_scan:
+    fusion_engine = FusionSignalEngine()
+    regime = MarketRegimeAnalyzer().evaluate()
+    geo = fetch_geopolitical_report()
+
+    results: dict[str, FusedDecisionReport] = {}
+    errors: list[str] = []
+    prog = st.progress(0.0, text="正在启动多源融合扫描...")
+
+    for i, raw_t in enumerate(scan_targets):
+        prog.progress((i + 1) / max(len(scan_targets), 1), text=f"正在融合分析 {raw_t} ({i + 1}/{len(scan_targets)})...")
+        try:
+            rep = fusion_engine.evaluate(
+                raw_t,
+                intraday_interval=intra_iv,
+                base_single_cap_pct=base_cap,
+                regime_report=regime,
+                geo_report=geo,
+            )
+            results[rep.ticker] = rep
+            time.sleep(0.15)
+        except Exception as exc:
+            errors.append(f"{raw_t}: {exc}")
+
+    prog.empty()
+    st.session_state["alpha_scan_results"] = results
+    st.session_state["alpha_scan_errors"] = errors
+
+scan_map: dict[str, FusedDecisionReport] = st.session_state.get("alpha_scan_results", {})
+if scan_map:
+    rows = []
+    for rep in scan_map.values():
+        if hide_veto and rep.hard_veto:
+            continue
+        rows.append(
+            {
+                "代码": rep.ticker,
+                "现价": rep.last_price,
+                "融合总分": rep.fusion_score,
+                "操作指令": rep.action,
+                "置信度%": rep.conviction_pct,
+                "分歧度%": rep.conflict_pct,
+                "覆盖率%": rep.data_coverage_pct,
+                "建议上限%": rep.max_position_pct,
+                "翻转状态": rep.flip_status,
+                "临界翻转价": rep.flip_trigger_price,
+                "参考止损": rep.stop_loss,
+                "2R目标": rep.take_profit_2r,
+            }
+        )
+    if rows:
+        rank_df = pd.DataFrame(rows).sort_values("融合总分", ascending=False)
+        st.dataframe(rank_df, width="stretch", hide_index=True)
+
+    for err in st.session_state.get("alpha_scan_errors", []):
+        st.warning(f"跳过 {err}")
+
+st.markdown("---")
+
+# ==================== 下半区：单票全维度深度诊断 ====================
+st.subheader("🔬 单票全维度融合诊断")
+d_c1, d_c2, d_c3 = st.columns([2, 2, 1])
+default_tk = next(iter(scan_map.keys()), "NVDA")
+picked = d_c1.selectbox("从扫描结果快速切换", list(scan_map.keys())) if scan_map else default_tk
+manual_tk = d_c2.text_input("或直接输入任意美港股代码", value=picked)
+diagnose_btn = d_c3.button("🔍 深度诊断", type="primary", width="stretch")
+
+active_ticker = normalize_ticker(manual_tk or picked)
+should_render_detail = diagnose_btn or (active_ticker in scan_map)
+
+if should_render_detail:
+    with st.spinner(f"正在加载 {active_ticker} 全维度融合诊断视图..."):
+        if active_ticker in scan_map and not diagnose_btn:
+            f_rep = scan_map[active_ticker]
+        else:
+            f_rep = FusionSignalEngine().evaluate(active_ticker, intraday_interval=intra_iv, base_single_cap_pct=base_cap)
+
+        dir_rep = DirectionalSignalEngine().analyze(active_ticker, interval=intra_iv)
+        fc_rep = None
+        try:
+            fc_rep = FiveDayForecaster().forecast(active_ticker, period="2y")
+        except Exception:
+            pass
+        sec_rep = fetch_sec_edgar_profile(active_ticker) if not active_ticker.endswith(".HK") else None
+        hk_rep = load_hk_sentiment(active_ticker) if active_ticker.endswith(".HK") else None
+        fq_rep = evaluate_fundamental_quality(active_ticker)
+        nw_rep = fetch_news_event_report(active_ticker, company_name=(sec_rep.company_name if sec_rep else None))
+
+    if f_rep.hard_veto:
+        st.error(f"🚨 **{f_rep.ticker} 触发重大事件避雷熔断，建议仓位已强制归零**：{f_rep.summary}")
+    elif f_rep.fusion_score >= 35:
+        st.success(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+    elif f_rep.fusion_score <= -35:
+        st.warning(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+    else:
+        st.info(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1.metric("融合总分", f"{f_rep.fusion_score:+.1f}", f"置信 {f_rep.conviction_pct}%")
+    k2.metric("最终建议", f_rep.action.split(" ")[-1], f"单票上限 {f_rep.max_position_pct}%")
+    k3.metric("跨源分歧 / 覆盖", f"{f_rep.conflict_pct}%", f"覆盖率 {f_rep.data_coverage_pct}%", delta_color="inverse")
+    k4.metric("临界翻转价", f"{f_rep.flip_trigger_price}", f"距现价 {dir_rep.dist_to_flip_pct:+.2f}%")
+    k5.metric("2×ATR 参考止损", f"{f_rep.stop_loss}", f"2R 目标 {f_rep.take_profit_2r}")
+    k6.metric("5日上涨概率", f"{fc_rep.prob_up_5d_pct}%" if fc_rep else "N/A", f"可靠性 {fc_rep.reliability_weight}" if fc_rep else "")
+
+    t1, t2, t3, t4 = st.tabs(["📊 融合归因与风控", "⚡ 多空翻转 K 线", "🔮 5日厚尾概率锥", "🏛️ 财报 · 筹码 · 舆情"])
+
+    with t1:
+        col_a, col_b = st.columns([1.2, 1])
+        with col_a:
+            dim_df = pd.DataFrame(
+                {
+                    "维度": list(f_rep.dimension_scores.keys()),
+                    "标准化得分": list(f_rep.dimension_scores.values()),
+                    "生效权重%": [f_rep.active_weights.get(k, 0.0) for k in f_rep.dimension_scores.keys()],
+                }
+            )
+            fig_dim = px.bar(
+                dim_df,
+                x="标准化得分",
+                y="维度",
+                orientation="h",
+                text="生效权重%",
+                color="标准化得分",
+                color_continuous_scale=["#FF5252", "#848E9C", "#00E676"],
+                range_color=[-100, 100],
+                title="各正交维度得分与动态重归一化权重",
+            )
+            fig_dim.update_traces(texttemplate="权重 %{text:.1f}%", textposition="outside")
+            st.plotly_chart(style_terminal_chart(fig_dim, height=340), width="stretch")
+        with col_b:
+            st.markdown("#### 🛡️ 策略执行与风控提示")
+            st.write(f"- **动态调策**：{dir_rep.strategy_adjustment}")
+            st.write(f"- **多周期共振**：{'🟢 日线与盘中方向一致' if f_rep.mtf_aligned else '🟡 大小周期存在分歧（已自动降权）'}")
+            if f_rep.flags:
+                st.markdown("**触发风控/校准标签：**")
+                for fl in f_rep.flags:
+                    st.write(f"- {fl}")
+            else:
+                st.write("- 当前无异常风控警示。")
+
+    with t2:
+        df_plot = dir_rep.df.tail(85)
+        fig_k = go.Figure()
+        fig_k.add_trace(
+            go.Candlestick(
+                x=df_plot.index,
+                open=df_plot["Open"],
+                high=df_plot["High"],
+                low=df_plot["Low"],
+                close=df_plot["Close"],
+                name="K线",
+            )
+        )
+        fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["ema20"], name="EMA20", line=dict(color="#2962FF", width=1.5)))
+        if dir_rep.vwap is not None:
+            fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["vwap"], name="VWAP", line=dict(color="#AB47BC", dash="dot")))
+        fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["st_line"].where(df_plot["st_dir"] == 1), name="多头防守轨", line=dict(color="#00E676", width=2)))
+        fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["st_line"].where(df_plot["st_dir"] == -1), name="空头压制轨", line=dict(color="#FF5252", width=2)))
+        fig_k.update_layout(title=f"{dir_rep.ticker} ({intra_iv}) · {dir_rep.flip_status} · 临界价 {dir_rep.flip_trigger_price}", xaxis_rangeslider_visible=False)
+        st.plotly_chart(style_terminal_chart(fig_k, height=440), width="stretch")
+
+    with t3:
+        if fc_rep is None:
+            st.warning("该标的样本不足，跳过 5 日厚尾概率预测。")
+        else:
+            st.info(fc_rep.signal_summary)
+            c_fc1, c_fc2, c_fc3, c_fc4 = st.columns(4)
+            c_fc1.metric("样本外胜率", f"{fc_rep.oos_directional_accuracy_pct}%", f"独立块≈{fc_rep.effective_oos_blocks}")
+            c_fc2.metric("Brier 校准分", f"{fc_rep.brier_score}", "越低于 0.25 越准", delta_color="inverse")
+            c_fc3.metric("5日 P10 ~ P90", f"{fc_rep.p10_5d_price} ~ {fc_rep.p90_5d_price}")
+            c_fc4.metric("Purged CV α", f"{fc_rep.selected_alpha}", f"融合权重 {fc_rep.reliability_weight}")
+
+            hist_df = MarketDataService().get_ohlcv(fc_rep.ticker, period="3mo").tail(35)
+            ft = fc_rep.forecast_table
+            x_hist = [d.strftime("%Y-%m-%d") for d in hist_df.index]
+            y_hist = hist_df["Close"].tolist()
+            x_fut = [x_hist[-1]] + ft["预测交易日"].tolist()
+
+            fig_fc = go.Figure()
+            fig_fc.add_trace(go.Scatter(x=x_hist, y=y_hist, name="历史收盘", line=dict(color="#2962FF", width=2)))
+            fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P90乐观上沿"].tolist(), name="P90 上沿", line=dict(color="#00E676", dash="dot")))
+            fig_fc.add_trace(
+                go.Scatter(
+                    x=x_fut,
+                    y=[y_hist[-1]] + ft["P10悲观下沿"].tolist(),
+                    name="P10 下沿",
+                    fill="tonexty",
+                    fillcolor="rgba(41, 98, 255, 0.14)",
+                    line=dict(color="#FF5252", dash="dot"),
+                )
+            )
+            fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P50中性中枢"].tolist(), name="P50 中枢", line=dict(color="#FFD740", width=2.5, dash="dash")))
+            fig_fc.update_layout(title=f"{fc_rep.ticker} 未来 5 日残差 Bootstrap 厚尾概率锥")
+            st.plotly_chart(style_terminal_chart(fig_fc, height=390), width="stretch")
+
+    with t4:
+        m_left, m_right = st.columns(2)
+        with m_left:
+            st.markdown(f"#### 🏛️ 基本面质量：{fq_rep.grade}（{fq_rep.quality_score} 分）")
+            if sec_rep:
+                st.write(f"- **SEC CIK**：`{sec_rep.cik}` | 最新报告：`{sec_rep.latest_filing_form}` ({sec_rep.latest_filing_date})")
+                st.write(f"- **营收 / 增速**：`{sec_rep.revenue_b}B` (`{sec_rep.revenue_yoy_pct}%`) | **净利润**：`{sec_rep.net_income_b}B` | **ROE**：`{sec_rep.roe_pct}%`")
+                st.write(f"- **近 30 天高管 Form 4 申报**：`{sec_rep.form4_count_30d}` 份")
+            if hk_rep:
+                st.markdown("#### 🇭🇰 港股筹码面（HKEX 沽空 + 南向资金）")
+                st.write(f"- **数据日期**：`{hk_rep.as_of_date}` | **当日沽空额**：`{hk_rep.short_sell_turnover_hkd_m}M HKD`")
+                st.write(f"- **南向持股比例**：`{hk_rep.southbound_hold_ratio_pct}%` | **近 5 日变动**：`{hk_rep.southbound_5d_chg_pct}%`")
+            for hl in fq_rep.highlights:
+                st.success(f"✅ {hl}")
+            for rf in fq_rep.red_flags:
+                st.warning(f"⚠️ {rf}")
+
+        with m_right:
+            st.markdown(f"#### 📰 舆情与事件避雷：{nw_rep.sentiment_label}（{nw_rep.sentiment_score} 分 · 有效新闻 {nw_rep.matched_count} 条）")
+            for vr in nw_rep.veto_reasons:
+                st.error(vr)
+            if nw_rep.headlines:
+                for h in nw_rep.headlines:
+                    st.write(f"- {h}")
+            else:
+                st.caption("近期未检索到高相关公司新闻。")
