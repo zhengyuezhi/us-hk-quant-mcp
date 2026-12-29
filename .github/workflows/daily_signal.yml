@@ -1,0 +1,22 @@
+name: Daily Quant Signal Push
+
+on:
+  schedule:
+    - cron: "0 9 * * 1-5"   # UTC 09:00 = 北京时间 17:00（周一至周五）
+  workflow_dispatch:
+
+jobs:
+  daily-report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install quant-studio
+        run: pip install .
+      - name: Run daily report
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WATCHLIST: "NVDA,AAPL,MSFT,0700.HK,06166.HK"
+        run: python -m quant_studio.jobs.daily_report
