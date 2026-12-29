@@ -2,7 +2,7 @@ name: Daily Quant Signal Push
 
 on:
   schedule:
-    - cron: "0 9 * * 1-5"   # UTC 09:00 = 北京时间 17:00（周一至周五）
+    - cron: "0 9 * * 1-5"   # UTC 09:00 = 北京/新加坡时间 17:00（周一至周五）
   workflow_dispatch:
 
 jobs:
@@ -13,10 +13,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install quant-studio
-        run: pip install .
+      - name: Install dependencies & quant-studio
+        run: |
+          python -m pip install --upgrade pip
+          if [ -s requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          pip install -e .
       - name: Run daily report
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
           WATCHLIST: "NVDA,AAPL,MSFT,0700.HK,06166.HK"
         run: python -m quant_studio.jobs.daily_report
