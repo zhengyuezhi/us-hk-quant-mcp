@@ -1,5 +1,6 @@
 from pydantic import BaseModel
 from quant_studio.data.cache import MarketDataService
+from quant_studio.data.macro_fred import MacroSnapshot, fetch_fred_macro
 from quant_studio.indicators.technical import sma
 
 
@@ -15,14 +16,15 @@ class IndexStatus(BaseModel):
 class MarketRegimeReport(BaseModel):
     regime: str                  # RISK_ON / NEUTRAL / RISK_OFF
     regime_cn: str
-    position_multiplier: float   # 建议仓位折算系数 (1.0 / 0.7 / 0.5)
+    position_multiplier: float   # 建议仓位折算系数 (1.0 / 0.8 / 0.7 / 0.5)
     vix_level: float | None = None
     summary: str
     indices: list[IndexStatus] = []
+    macro: MacroSnapshot | None = None
 
 
 class MarketRegimeAnalyzer:
-    """基于 SPY、QQQ、恒生指数(^HSI) 与恐慌指数(^VIX) 判断宏观风险环境。"""
+    """基于 SPY、QQQ、恒生指数(^HSI)、VIX 与 FRED 美债/信用利差判断宏观风险环境。"""
 
     def __init__(self, data_service: MarketDataService | None = None):
         self.data_service = data_service or MarketDataService()
@@ -72,18 +74,24 @@ class MarketRegimeAnalyzer:
         except Exception:
             pass
 
-        if vix_val is not None and vix_val >= 28:
-            regime, regime_cn, mult = "RISK_OFF", "高波动防御模式", 0.5
-            summary = f"VIX 恐慌指数升至 {vix_val}（≥28），市场剧烈波动，建议将单票与总仓位折半。"
+        macro = fetch_fred_macro()
+
+        if (vix_val is not None and vix_val >= 28) or macro.stress_level == "HIGH":
+            regime, regime_cn, mult = "RISK_OFF", "高波动/流动性防御模式", 0.5
+            summary = f"VIX={vix_val}，宏观流动性承压（{macro.summary}），建议将单票与总仓位折半。"
         elif valid_count > 0 and bull_count == 0:
             regime, regime_cn, mult = "RISK_OFF", "空头防御模式", 0.5
             summary = "美港股核心指数均位于年线（MA200）下方，建议严控仓位，以防守和超卖短线为主。"
         elif valid_count > 0 and bull_count >= 2 and (vix_val is None or vix_val < 22):
-            regime, regime_cn, mult = "RISK_ON", "多头进攻模式", 1.0
-            summary = "核心宽基指数多数站稳年线且 VIX 处于安全区，可按正常风控预算执行趋势策略。"
+            if macro.stress_level == "ELEVATED":
+                regime, regime_cn, mult = "NEUTRAL", "多头但利率承压", 0.8
+                summary = f"股指趋势偏多，但宏观利率边际收紧（{macro.summary}），建议仓位打 8 折。"
+            else:
+                regime, regime_cn, mult = "RISK_ON", "多头进攻模式", 1.0
+                summary = f"核心宽基指数站稳年线且 VIX/利率处于安全区，可按正常风控预算执行趋势策略。"
         else:
             regime, regime_cn, mult = "NEUTRAL", "分化震荡模式", 0.7
-            summary = "市场结构分化或波动率抬升，建议将单票仓位上限打 7 折，精选高夏普标的。"
+            summary = f"市场结构分化或波动率抬升（{macro.summary}），建议单票仓位上限打 7 折。"
 
         return MarketRegimeReport(
             regime=regime,
@@ -92,4 +100,5 @@ class MarketRegimeAnalyzer:
             vix_level=vix_val,
             summary=summary,
             indices=indices,
+            macro=macro,
         )
