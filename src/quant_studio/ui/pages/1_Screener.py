@@ -22,11 +22,15 @@ with col3:
     top_n = st.number_input("输出前 N 名", min_value=5, max_value=50, value=15)
 
 custom_input = st.text_input("附加自定义代码（逗号分隔，可选）", placeholder="例如: 06166.HK, NVDA, TSM")
+ignore_filters = st.checkbox("跳过硬性过滤条件（查看股票池全量多因子打分与指标明细）", value=False)
 
 if st.button("🚀 开始扫描选股", type="primary"):
     custom_list = [x.strip() for x in custom_input.split(",") if x.strip()] if custom_input else None
     tickers = UniverseManager.resolve(universe_name=universe_choice, custom_tickers=custom_list)
-    cfg = PRESET_SCREENER_CONFIGS[preset_key].model_copy(update={"top_n": int(top_n)})
+    updates: dict = {"top_n": int(top_n)}
+    if ignore_filters:
+        updates["filters"] = []
+    cfg = PRESET_SCREENER_CONFIGS[preset_key].model_copy(update=updates)
 
     with st.spinner(f"正在并发扫描 {len(tickers)} 只标的（命中本地 Parquet 缓存将秒级返回）..."):
         report = ScreenerEngine().run(tickers, cfg)
@@ -47,4 +51,4 @@ if st.button("🚀 开始扫描选股", type="primary"):
             mime="text/csv",
         )
     else:
-        st.warning("当前条件下暂无符合要求的标的，可切换选股预设或扩大股票池。")
+        st.warning("当前条件下暂无符合要求的标的，可勾选上方「跳过硬性过滤条件」查看全池指标明细，或切换选股预设。")
