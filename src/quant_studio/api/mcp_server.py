@@ -178,6 +178,63 @@ def recommend_stocks(
     tickers = UniverseManager.resolve(universe_name=universe if universe else None, custom_tickers=custom_list)
     return recommender.recommend(tickers, risk_profile=profile, period="1y", top_n=top_n).model_dump()
 
+@mcp.tool()
+def run_portfolio_rotation_backtest(
+    universe: str = "US_TECH_CORE",
+    factor_field: str = "roc20",
+    higher_is_better: bool = True,
+    top_n: int = 4,
+    rebalance_days: int = 20,
+    weighting: str = "inv_vol",
+    period: str = "3y",
+) -> dict:
+    """多标的截面轮动组合回测（共享资金池、定期调仓、T+1 开盘撮合、含换手费与基准对比）。"""
+    tickers = UniverseManager.resolve(universe_name=universe)
+    bm = "^HSI" if "HK" in universe else "SPY"
+    cfg = RotationConfig(
+        factor_field=factor_field,
+        higher_is_better=higher_is_better,
+        top_n=top_n,
+        rebalance_days=rebalance_days,
+        weighting=weighting,
+        benchmark=bm,
+    )
+    res = PortfolioRotationBacktester(data_service=data_service).run(tickers, cfg, period=period)
+    return {
+        "date_range": res.date_range,
+        "valid_tickers_count": len(res.valid_tickers),
+        "portfolio_metrics": res.metrics,
+        "benchmark_metrics": res.benchmark_metrics,
+        "recent_5_rebalances": res.rebalance_log[-5:],
+    }
+
+
+@mcp.tool()
+def evaluate_factor_ic(
+    universe: str = "ALL_US",
+    factor_field: str = "roc20",
+    forward_days: int = 10,
+    n_quantiles: int = 3,
+) -> dict:
+    """截面因子统计学检验（IC / RankIC / ICIR / t值与分组年化收益单调性）。"""
+    tickers = UniverseManager.resolve(universe_name=universe)
+    rep = FactorResearchEngine(data_service=data_service).evaluate_factor(
+        tickers, factor_field=factor_field, period="2y", forward_days=forward_days, n_quantiles=n_quantiles
+    )
+    return {
+        "factor": rep.factor_name,
+        "forward_days": rep.forward_days,
+        "valid_tickers": rep.valid_tickers,
+        "sample_dates": rep.sample_dates,
+        "ic_mean": rep.ic_mean,
+        "rank_ic_mean": rep.rank_ic_mean,
+        "icir": rep.icir,
+        "win_rate_pct": rep.rank_ic_win_rate_pct,
+        "t_stat": rep.t_stat,
+        "verdict": rep.verdict,
+        "quantile_ann_returns_pct": rep.quantile_ann_returns_pct,
+    }
+    
 
 class APIKeyMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
