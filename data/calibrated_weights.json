@@ -1,0 +1,53 @@
+{
+  "updated_at": "2026-12-29 18:20 UTC",
+  "matured_total": 0,
+  "weights": {
+    "趋势与多周期": 0.4,
+    "5日概率漂移": 0.22,
+    "基本面质量": 0.2,
+    "新闻舆情": 0.12,
+    "港股筹码": 0.15
+  },
+  "audit": {
+    "趋势与多周期": {
+      "samples": 0,
+      "rank_ic": 0.0,
+      "hit_rate_pct": 50.0,
+      "prior_weight": 0.4,
+      "calibrated_weight": 0.4,
+      "status": "⚪ 样本不足 (0/20)，沿用先验"
+    },
+    "5日概率漂移": {
+      "samples": 0,
+      "rank_ic": 0.0,
+      "hit_rate_pct": 50.0,
+      "prior_weight": 0.22,
+      "calibrated_weight": 0.22,
+      "status": "⚪ 样本不足 (0/20)，沿用先验"
+    },
+    "基本面质量": {
+      "samples": 0,
+      "rank_ic": 0.0,
+      "hit_rate_pct": 50.0,
+      "prior_weight": 0.2,
+      "calibrated_weight": 0.2,
+      "status": "⚪ 样本不足 (0/20)，沿用先验"
+    },
+    "新闻舆情": {
+      "samples": 0,
+      "rank_ic": 0.0,
+      "hit_rate_pct": 50.0,
+      "prior_weight": 0.12,
+      "calibrated_weight": 0.12,
+      "status": "⚪ 样本不足 (0/20)，沿用先验"
+    },
+    "港股筹码": {
+      "samples": 0,
+      "rank_ic": 0.0,
+      "hit_rate_pct": 50.0,
+      "prior_weight": 0.15,
+      "calibrated_weight": 0.15,
+      "status": "⚪ 样本不足 (0/20)，沿用先验"
+    }
+  }
+}
