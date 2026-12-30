@@ -5,6 +5,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,11 @@ from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.news_events import fetch_news_event_report
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 
+try:
+    from quant_studio.data.cn_free_feeds import fetch_jin10_macro_flash
+except Exception:
+    fetch_jin10_macro_flash = None  # type: ignore
+
 logger = logging.getLogger(__name__)
 
 _FALLBACK_WEIGHTS: dict[str, float] = {
@@ -29,6 +35,56 @@ _FALLBACK_WEIGHTS: dict[str, float] = {
     "港股筹码": 0.15,
 }
 _DEFAULT_CALIBRATED_PATH = Path("data/calibrated_weights.json")
+
+# 金十宏观快讯风控缓存（5 分钟 TTL，避免批量扫描重复请求）
+_JIN10_RISK_CACHE: tuple[float, float, str | None] = (0.0, 1.0, None)
+_JIN10_RISK_KEYWORDS = (
+    "熔断", "战争", "空袭", "导弹", "制裁", "关税升级", "加征关税",
+    "大幅加息", "衰退", "违约", "流动性危机", "银行倒闭", "崩盘", "停摆",
+)
+_JIN10_CALM_KEYWORDS = ("降息", "降准", "停火", "协议达成", "刺激计划", "宽松")
+
+
+def _evaluate_jin10_macro_risk() -> tuple[float, str | None]:
+    """第三梯队：将金十宏观快讯纳入风控仓位折减（返回 haircut 0.75~1.0 与提示文案）。"""
+    global _JIN10_RISK_CACHE
+    now = time.time()
+    if (now - _JIN10_RISK_CACHE[0]) <= 300.0:
+        return _JIN10_RISK_CACHE[1], _JIN10_RISK_CACHE[2]
+
+    if fetch_jin10_macro_flash is None:
+        return 1.0, None
+
+    try:
+        items = fetch_jin10_macro_flash(limit=12) or []
+        risk_hits = 0
+        calm_hits = 0
+        sample_hit = ""
+        for it in items:
+            txt = f"{it.get('title', '')} {it.get('content', '')}" if isinstance(it, dict) else str(it)
+            if any(k in txt for k in _JIN10_RISK_KEYWORDS):
+                risk_hits += 1
+                if not sample_hit:
+                    sample_hit = txt.strip()[:42]
+            if any(k in txt for k in _JIN10_CALM_KEYWORDS):
+                calm_hits += 1
+
+        net_risk = max(0, risk_hits - (calm_hits // 2))
+        if net_risk >= 3:
+            haircut = 0.75
+            note = f"📰 金十宏观快讯预警：近期出现 {risk_hits} 条高危宏观风险（如“{sample_hit}...”），仓位上限已折减至 75%"
+        elif net_risk >= 1:
+            haircut = 0.88
+            note = f"📰 金十宏观快讯提示：监测到 {risk_hits} 条偏空宏观事件（如“{sample_hit}...”），仓位上限温和折减至 88%"
+        else:
+            haircut = 1.0
+            note = None
+
+        _JIN10_RISK_CACHE = (now, haircut, note)
+        return haircut, note
+    except Exception as exc:
+        logger.debug("Jin10 macro risk scoring skipped: %s", exc)
+        return 1.0, None
 
 
 def _get_calibrated_base_weights() -> tuple[dict[str, float], bool]:
@@ -44,7 +100,7 @@ def _get_calibrated_base_weights() -> tuple[dict[str, float], bool]:
 
 
 def _load_forecaster_calibration() -> dict[str, Any]:
-    """读取大样本 OOS 审计写回的 5 日预测校准配置（如 enable_in_fusion / brier_zero_weight_cutoff）。"""
+    """读取大样本 OOS 审计写回的 5 日预测校准配置。"""
     path = _DEFAULT_CALIBRATED_PATH
     try:
         from quant_studio.analytics.signal_audit import CALIBRATED_WEIGHTS_PATH
@@ -78,26 +134,25 @@ class FusedDecisionReport:
     mtf_aligned: bool                    # 日线与盘中周期是否共振
     hard_veto: bool                      # 是否触发重大事件避雷熔断
     action: str
-    max_position_pct: float              # 结合宏观、置信度与避雷后的单票仓位上限 (%)
+    max_position_pct: float              # 结合宏观、金十快讯、置信度与避雷后的单票仓位上限 (%)
     flip_status: str
     flip_trigger_price: float
     stop_loss: float
     take_profit_2r: float
     dimension_scores: dict[str, float] = field(default_factory=dict)
-    active_weights: dict[str, float] = field(default_factory=dict)  # 归一化后的生效权重 (%)
+    active_weights: dict[str, float] = field(default_factory=dict)
     flags: list[str] = field(default_factory=list)
     summary: str = ""
 
 
 class FusionSignalEngine:
-    """美港股多源正交融合引擎：自动加载实盘校准与 OOS 治理开关，含缺源重归一化、跨源分歧惩罚与避雷熔断。"""
+    """美港股多源正交融合引擎：自动加载 OOS 治理开关与金十宏观快讯风控折减。"""
 
     def __init__(self) -> None:
         self.dir_engine = DirectionalSignalEngine()
         self.forecaster = FiveDayForecaster()
 
     def _score_hk_chip(self, hk_rep) -> float | None:
-        """将港股南向资金与沽空数据映射为 -100 ~ +100 的筹码得分。"""
         if hk_rep is None:
             return None
         preset = getattr(hk_rep, "sentiment_score", None)
@@ -140,9 +195,12 @@ class FusionSignalEngine:
         if using_calibrated:
             flags.append("🎯 已加载实盘校准与 OOS 治理配置")
 
-        # 0. 宏观与地缘/政治面（支持外部批量扫描复用，避免重复请求）
+        # 0. 宏观、地缘与金十快讯风控折减
         regime = regime_report if regime_report is not None else MarketRegimeAnalyzer().evaluate()
         geo = geo_report if geo_report is not None else fetch_geopolitical_report()
+        jin10_haircut, jin10_note = _evaluate_jin10_macro_risk()
+        if jin10_note:
+            flags.append(jin10_note)
 
         # 1. 维度一：多周期趋势共振（日线 + 盘中，带降级容错）
         daily_rep: DirectionalReport | None = None
@@ -190,7 +248,6 @@ class FusionSignalEngine:
         w_trend_base = float(cal_w.get("趋势与多周期", 0.40))
         w_fc_base = float(cal_w.get("5日概率漂移", 0.22))
 
-        # 若全局 OOS 审计判定 5 日预测不融入打分，将 65% 的原配额让渡给实测最强的趋势维度
         if not fc_enabled:
             w_trend_eff = w_trend_base + w_fc_base * 0.65
             w_fc_possible = 0.0
@@ -202,7 +259,7 @@ class FusionSignalEngine:
         dim_scores: dict[str, float] = {"趋势与多周期": round(float(np.clip(trend_score, -100.0, 100.0)), 1)}
         raw_weights: dict[str, float] = {"趋势与多周期": w_trend_eff}
 
-        # 2. 维度二：样本外校准 5 日概率漂移（受 OOS 治理开关与单票 Brier 门禁双重约束）
+        # 2. 维度二：5 日概率漂移
         try:
             fc_rep = self.forecaster.forecast(sym, period="2y")
             fc_score = float(np.clip((fc_rep.prob_up_5d_pct - 50.0) * 2.0, -100.0, 100.0))
@@ -255,7 +312,7 @@ class FusionSignalEngine:
         except Exception as exc:
             logger.info("News event skipped for %s: %s", sym, exc)
 
-        # 5. 维度五：港股专属筹码面（南向资金 + HKEX 沽空）
+        # 5. 维度五：港股专属筹码面
         w_hk_base = float(cal_w.get("港股筹码", 0.15)) if is_hk else 0.0
         if is_hk:
             try:
@@ -299,9 +356,12 @@ class FusionSignalEngine:
             conviction *= 0.85
         conviction_pct = round(float(np.clip(conviction, 10.0, 98.0)), 1)
 
-        macro_mult = max(0.25, min(1.0, float(regime.position_multiplier) * float(geo.position_haircut)))
+        macro_mult = max(
+            0.25,
+            min(1.0, float(regime.position_multiplier) * float(geo.position_haircut) * jin10_haircut),
+        )
 
-        # ==================== 避雷熔断与最终行动指令（对齐 [20, 45] 黄金买点区） ====================
+        # ==================== 避雷熔断与最终行动指令 ====================
         if hard_veto:
             fusion_score = round(min(fusion_score, -75.0), 1)
             action = "🚫 避雷熔断 (VETO)"
@@ -310,11 +370,10 @@ class FusionSignalEngine:
                 flags.insert(0, f"🚨 避雷熔断：{vr}")
             summary = f"触发重大负面事件避雷熔断，建议仓位强制归零（参考止损 {exec_rep.stop_loss}）。"
         else:
-            if fusion_score > 45.0:
-                action = "🟡 偏热多头/勿追高 (Overheated Long)"
-                flags.append(f"融合总分 {fusion_score:+.1f} 进入 >45 过热区，建议等回踩低吸并自动收紧追高仓位")
+            if fusion_score >= 45.0:
+                action = "🟢 强共振多头 (Strong Long)"
             elif fusion_score >= 20.0:
-                action = "🟢 黄金多头 (Golden Long)"
+                action = "🟩 黄金多头 (Golden Long)"
             elif fusion_score <= -42.0:
                 action = "🔴 强共振防御/对冲 (Strong Short)"
             elif fusion_score <= -20.0:
@@ -323,16 +382,15 @@ class FusionSignalEngine:
                 action = "⚪ 震荡观望 (Neutral)"
 
             if fusion_score >= 20.0:
-                strength = min(1.0, max(0.40, fusion_score / 45.0))
-                overheat_haircut = 0.75 if fusion_score > 45.0 else 1.0
-                raw_cap = base_single_cap_pct * macro_mult * (conviction_pct / 100.0) * strength * overheat_haircut
+                strength = min(1.0, max(0.40, fusion_score / 55.0))
+                raw_cap = base_single_cap_pct * macro_mult * (conviction_pct / 100.0) * strength
                 max_pos_pct = round(float(np.clip(raw_cap, 1.0, base_single_cap_pct)), 1)
             else:
                 max_pos_pct = 0.0
 
             summary = (
                 f"融合总分 {fusion_score:+.1f}（置信 {conviction_pct}% / 分歧 {conflict_pct}% / 覆盖 {data_coverage_pct}%），"
-                f"宏观×政策上限 {int(macro_mult * 100)}%，建议单票上限 {max_pos_pct}%，{exec_rep.flip_status}。"
+                f"宏观×快讯上限 {int(macro_mult * 100)}%，建议单票上限 {max_pos_pct}%，{exec_rep.flip_status}。"
             )
 
         return FusedDecisionReport(
