@@ -52,6 +52,39 @@ class ActionTicket:
     data_trust_warning: str | None = None
     track_record_note: str | None = None
     holding_source: str | None = None
+    horizon: str = "short_term"
+    net_breakeven_price: float = 0.0
+    market_gate_note: str | None = None
+
+
+def evaluate_market_gate(ticker: str, horizon: str = "short_term", mds=None) -> tuple[bool, str]:
+    """
+    基于样本外实证有效的大盘弱势空仓门禁：
+    - 短期 (short_term)：美股看 SPY >= MA20，港股看 ^HSI >= MA20
+    - 中长期 (mid_long_term)：美股看 SPY >= MA50，港股看 ^HSI >= MA50
+    基准数据拉取异常时返回 (True, 提示文案)，避免误拦正常分析。
+    """
+    sym = normalize_ticker(ticker)
+    bm = "^HSI" if sym.endswith(".HK") else "SPY"
+    ma_win = 20 if horizon == "short_term" else 50
+    try:
+        if mds is None:
+            from quant_studio.data.cache import MarketDataService
+
+            mds = MarketDataService()
+        df = mds.get_ohlcv(bm, period="6mo", interval="1d")
+        if df is None or len(df) < ma_win + 2 or "Close" not in df.columns:
+            return True, f"大盘基准 {bm} 样本不足，暂未启用门禁"
+        close = df["Close"].astype(float).dropna()
+        if len(close) < ma_win:
+            return True, f"大盘基准 {bm} 有效收盘不足，暂未启用门禁"
+        last_c = float(close.iloc[-1])
+        ma_v = float(close.rolling(ma_win).mean().iloc[-1])
+        if last_c >= ma_v:
+            return True, f"🟢 大盘门禁开启：{bm} 现价 {last_c:.2f} ≥ MA{ma_win} ({ma_v:.2f})"
+        return False, f"🔴 大盘弱势门禁触发：{bm} 现价 {last_c:.2f} < MA{ma_win} ({ma_v:.2f})，建议暂停新开多仓"
+    except Exception as exc:
+        return True, f"大盘门禁探测跳过 ({exc})"
 
 
 def load_real_holding_state(
@@ -229,10 +262,14 @@ def build_action_ticket(
     hkd_per_usd: float = 7.78,
     hk_lot_size: int = 100,
     is_data_degraded: bool = False,
+    horizon: str = "short_term",
+    market_gate_open: bool | None = None,
+    market_gate_note: str | None = None,
 ) -> ActionTicket:
     px = float(fusion.last_price)
     df: pd.DataFrame = directional.df
     is_hk = fusion.ticker.endswith(".HK")
+    is_short = horizon == "short_term"
 
     # 若外部未显式传入 holding，则自动联动真实账本与快照持仓
     if holding is None:
@@ -248,7 +285,7 @@ def build_action_ticket(
     vwap = directional.vwap if directional.vwap is not None else ema20
     anchor = min(ema20, vwap) if px >= ema20 else px * 0.99
 
-    # 1. 理想回踩买点区间 & 突破追击价
+    # 1. 理想回踩买点区间、突破追击价与双轨防追高红线
     ideal_low = round(max(0.01, min(anchor, px) * 0.992), 2)
     ideal_high = round(max(ideal_low, min(px, max(ema20, vwap) * 1.005)), 2)
     dist_from_ema_pct = (px / max(ema20, 1e-6) - 1.0) * 100.0
@@ -256,16 +293,24 @@ def build_action_ticket(
     recent_high = float(df["High"].tail(10).max()) if (df is not None and "High" in df.columns and not df.empty) else px * 1.02
     breakout_px = round(max(px * 1.005, recent_high), 2)
 
+    chase_limit_pct = 3.0 if is_short else 4.5
     chase_warning = None
-    if dist_from_ema_pct >= 4.5 and fusion.fusion_score >= 20:
-        chase_warning = f"现价已偏离 EMA20 ({ema20:.2f}) 达 +{dist_from_ema_pct:.1f}%，严禁直接追高，建议挂单等回踩 {ideal_low}~{ideal_high}。"
+    if dist_from_ema_pct >= chase_limit_pct and fusion.fusion_score >= 20:
+        chase_warning = (
+            f"现价已偏离 EMA20 ({ema20:.2f}) 达 +{dist_from_ema_pct:.1f}%（超 {chase_limit_pct:.1f}% 红线），"
+            f"严禁脉冲追高，建议挂单等回踩 {ideal_low}~{ideal_high}。"
+        )
 
-    # 2. 止损与 4 档阶梯止盈
+    # 2. 止损、含费保本位与 4 档阶梯止盈（港股往返扣费 0.40%，美股 0.10%）
+    cost_rt = 0.004 if is_hk else 0.001
     sl = round(min(float(fusion.stop_loss), px * 0.985), 2)
     risk_r = max(px - sl, px * 0.02)
     be_trigger = round(px + 1.0 * risk_r, 2)
-    tp1 = round(px + 1.5 * risk_r, 2)
-    tp2 = round(max(float(fusion.take_profit_2r), px + 2.5 * risk_r), 2)
+    net_be_px = round(px * (1.0 + cost_rt + 0.001), 2)
+    tp1_mult = 1.5 if is_short else 2.5
+    tp2_mult = 2.5 if is_short else 3.5
+    tp1 = round(px + tp1_mult * risk_r, 2)
+    tp2 = round(max(float(fusion.take_profit_2r), px + tp2_mult * risk_r), 2)
 
     # 3. 建议股数（港股自动按手向下取整）
     max_usd = account_equity_usd * (float(fusion.max_position_pct) / 100.0)
@@ -282,6 +327,10 @@ def build_action_ticket(
             headline = "🚫 严禁买入（触发避雷熔断）"
             one_liner = "存在重大负面事件熔断，无论技术面如何均强制空仓观望。"
             batch_plan = "不建仓（建议仓位 0%）。"
+        elif market_gate_open is False:
+            headline = "🛑 暂停新开多仓（大盘弱势门禁）"
+            one_liner = market_gate_note or "大盘处于均线下方弱势期；样本外对照显示此门禁可显著压低回撤。"
+            batch_plan = f"保持现金等待基准站回均线，再关注 {ideal_low}~{ideal_high} 回踩机会。"
         elif "损耗" in directional.action or "损耗" in directional.flip_status:
             headline = "🚫 观望（杠杆震荡损耗期）"
             one_liner = "底层处于无趋势横盘，正反杠杆 ETF 都会被双边磨耗，等出方向再动手。"
@@ -301,6 +350,7 @@ def build_action_ticket(
     else:
         mode = "持仓处置"
         pnl_pct = (px / max(holding.avg_cost, 1e-6) - 1.0) * 100.0
+        hold_be_px = round(holding.avg_cost * (1.0 + cost_rt + 0.001), 2)
         if fusion.hard_veto or px <= sl:
             headline = "🔴 立即止损 / 清仓"
             one_liner = f"已触发避雷熔断或跌破止损线 {sl}（当前持仓 {holding.shares:g} 股，浮盈亏 {pnl_pct:+.1f}%），保本金优先，禁止补仓摊平。"
@@ -309,24 +359,40 @@ def build_action_ticket(
             headline = "🟧 逢反弹减仓（趋势转弱）"
             one_liner = f"融合分转负（{fusion.fusion_score:+.1f}），当前持仓占比 {holding.weight_pct:.1f}%，建议趁反弹先减 50% 锁定风控。"
             batch_plan = f"跌破 {sl} 清仓剩余部分；未重新站回 {fusion.flip_trigger_price} 前不加仓。"
-        elif fusion.fusion_score >= 42 and holding.weight_pct < fusion.max_position_pct * 0.8 and pnl_pct >= 2.0:
+        elif (
+            fusion.fusion_score >= 42
+            and holding.weight_pct < fusion.max_position_pct * 0.8
+            and pnl_pct >= 2.0
+            and chase_warning is None
+            and (market_gate_open is not False)
+        ):
             headline = "📈 可轻仓加仓（浮盈顺势）"
             one_liner = f"已有安全垫（浮盈 {pnl_pct:+.1f}%）且趋势强共振，当前仓位 {holding.weight_pct:.1f}% 低于上限 {fusion.max_position_pct:.1f}%。"
-            batch_plan = f"仅在回踩 {ideal_low}~{ideal_high} 不破或突破 {breakout_px} 时加仓，加仓后止损上移至成本 {holding.avg_cost:.2f} 附近。"
+            batch_plan = f"仅在回踩 {ideal_low}~{ideal_high} 不破或突破 {breakout_px} 时加仓，加仓后止损上移至含费保本位 {hold_be_px} 附近。"
         elif pnl_pct >= 8.0:
-            headline = "🛡️ 锁利持有（上移保本止损）"
-            one_liner = f"当前浮盈 {pnl_pct:+.1f}%（成本 {holding.avg_cost:.2f}），已脱离成本区，将止损上移至成本上方让利润奔跑。"
+            headline = "🛡️ 锁利持有（上移含费保本止损）"
+            one_liner = f"当前浮盈 {pnl_pct:+.1f}%（成本 {holding.avg_cost:.2f}），已脱离成本区，将止损上移至含费保本位 {hold_be_px} 上方让利润奔跑。"
             batch_plan = f"到达 {tp1} 可先止盈 30%~40%，剩余仓位沿 EMA20 ({ema20:.2f}) 跟踪。"
         else:
             headline = "⏸️ 持有观察（不加仓）"
-            one_liner = f"当前浮盈亏 {pnl_pct:+.1f}%（持仓 {holding.shares:g} 股 / 占比 {holding.weight_pct:.1f}%），未破止损位 {sl} 前继续持有。"
-            batch_plan = f"守住 {sl} 拿住；若连续 8~10 个交易日横盘无突破则主动换仓。"
+            gate_suffix = "；当前大盘门禁关闭，暂不加仓" if market_gate_open is False else ""
+            one_liner = f"当前浮盈亏 {pnl_pct:+.1f}%（持仓 {holding.shares:g} 股 / 占比 {holding.weight_pct:.1f}%），未破止损位 {sl} 前继续持有{gate_suffix}。"
+            time_hint = "5~8" if is_short else "15~30"
+            batch_plan = f"守住 {sl} 拿住；若连续 {time_hint} 个交易日横盘无突破则主动换仓。"
 
     exit_rules = [
-        f"1️⃣ **保本止损**：涨到 `{be_trigger}`（+1R）时，把止损上移到买入成本价，立于不败之地。",
-        f"2️⃣ **第一止盈（锁利）**：涨到 `{tp1}`（+1.5R）或 RSI > 78 时，先卖出 35%~50% 落袋为安。",
-        f"3️⃣ **趋势卖点（吃主升）**：剩余仓位不设死上限，直到日线收盘跌破 EMA20 (`{ema20:.2f}`) 或出现多转空确认再清仓（参考目标 `{tp2}`）。",
-        "4️⃣ **时间止损**：买入后若连续 8~10 个交易日横盘不动、融合分回落至 20 以下，主动换仓提高资金效率。",
+        f"1️⃣ **含费保本止损**：涨到 `{be_trigger}`（+1R）时，把止损上移到 `{net_be_px}`（已覆盖往返费用），防止港股“假保本变实亏”。",
+        f"2️⃣ **第一止盈（锁利）**：涨到 `{tp1}`（+{tp1_mult:.1f}R）或 RSI > 78 时，先卖出 35%~50% 落袋为安。",
+        (
+            f"3️⃣ **趋势卖点（短期）**：剩余仓位跌破 EMA20 (`{ema20:.2f}`) 或出现多转空确认再离场（参考目标 `{tp2}`）。"
+            if is_short
+            else f"3️⃣ **波段卖点（防洗盘）**：入场满 8 个交易日后再以日线收盘跌破 EMA20 (`{ema20:.2f}`) 离场（参考目标 `{tp2}`）。"
+        ),
+        (
+            "4️⃣ **时间止损（短期）**：买入后若连续 5~8 个交易日横盘不动、融合分回落至 20 以下，主动换仓提高资金效率。"
+            if is_short
+            else "4️⃣ **时间止损（中长期）**：持仓满 30~50 个交易日仍无趋势突破或动能衰减，主动换仓释放资金。"
+        ),
     ]
 
     trust_warn = (
@@ -358,6 +424,9 @@ def build_action_ticket(
         data_trust_warning=trust_warn,
         track_record_note=track_note,
         holding_source=holding.source if holding else None,
+        horizon=horizon,
+        net_breakeven_price=net_be_px,
+        market_gate_note=market_gate_note,
     )
 
 
