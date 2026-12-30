@@ -1,0 +1,84 @@
+name: Weekly Top-10 Strong Leader Rotation
+
+on:
+  schedule:
+    # 每周日 UTC 12:00（北京时间周日 20:00，赶在周一港/美股开盘前推送）
+    - cron: "0 12 * * 0"
+  workflow_dispatch:
+    inputs:
+      top_n:
+        description: "入选强势龙头只数（默认 10）"
+        required: false
+        default: "10"
+        type: string
+      force_download:
+        description: "是否忽略缓存强制拉取最新行情"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weekly-top10-rotation
+  cancel-in-progress: false
+
+jobs:
+  weekly-rotation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Restore research dataset cache
+        uses: actions/cache@v4
+        with:
+          path: data/research_cache
+          key: research-cache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            research-cache-${{ runner.os }}-
+
+      - name: Build Weekly Top-10 Leader Rotation & Push Feishu
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+        run: |
+          ARGS="--top-n ${{ inputs.top_n || '10' }}"
+          if [ "${{ inputs.force_download }}" = "true" ]; then
+            ARGS="$ARGS --force-download"
+          fi
+          python scripts/run_weekly_top10_rotation.py $ARGS
+
+      - name: Publish Top-10 Summary to GitHub Actions UI
+        if: always()
+        run: |
+          if [ -f data/weekly_top10_rotation.md ]; then
+            cat data/weekly_top10_rotation.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Commit weekly rotation report
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/weekly_top10_rotation.json data/weekly_top10_rotation.md
+          if [ -n "$(git status --porcelain)" ]; then
+            git commit -m "chore(rotation): update weekly Top-10 strong leaders"
+            git pull --rebase --autostash origin main
+            git push
+          fi
