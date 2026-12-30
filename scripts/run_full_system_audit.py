@@ -34,6 +34,10 @@ CALIBRATED_PATH = ROOT / "data" / "calibrated_weights.json"
 ARCHIVE_DIR = ROOT / "data" / "validation_reports"
 
 
+def _fmt_pct(val: float | None) -> str:
+    return f"{val:+.2f}%" if isinstance(val, (int, float)) else "N/A"
+
+
 def _load_local_cache() -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
     ohlcv_map: dict[str, pd.DataFrame] = {}
     bench_map: dict[str, pd.DataFrame] = {}
@@ -122,30 +126,64 @@ def _render_markdown(audit: dict, cal_notes: list[str]) -> str:
     fc = audit["suite_2_forecaster_calibration"]
     lev = audit["suite_3_leveraged_etf_ablation"]
     st_tour = audit["suite_4_classic_strategy_tournament"]
+    bm = dual.get("benchmarks_oos") or {}
 
     lines = [
-        f"# Quant Studio Pro 全系统大样本样本外体检报告",
+        "# Quant Studio Pro 全系统大样本样本外体检报告",
         f"- **审计时间**：`{audit['generated_at_utc']}` ｜ **样本规模**：`{ds['total_loaded_tickers']} 只标的`（核心池 `{ds['core_stocks_for_fusion']} 只`）｜ **盲测窗口**：最近 `{ds['oos_days']}` 交易日",
-        "",
-        "## 1. 双轨融合与执行单（短期 + 中长期样本外成绩）",
     ]
+    if bm:
+        lines.append(
+            f"- **同期买入持有基准**：SPY `{_fmt_pct(bm.get('SPY_buy_hold_pct'))}` ｜ HSI `{_fmt_pct(bm.get('HSI_buy_hold_pct'))}` ｜ 全池等权 `{_fmt_pct(bm.get('universe_equal_weight_pct'))}`（美股 `{_fmt_pct(bm.get('us_equal_weight_pct'))}` / 港股 `{_fmt_pct(bm.get('hk_equal_weight_pct'))}`）"
+        )
+
+    lines.extend(["", "## 1. 双轨融合与执行单（短期 + 中长期样本外真实盯市成绩）"])
 
     for h_key in ("short_term", "mid_long_term"):
         h = dual["horizons"][h_key]
+        p = h["selected_params"]
         m = h["oos_metrics"]
         ab_g = h["ablation_gate_off"]
         ab_s = h["ablation_static_2r"]
+        ab_pb = h.get("ablation_pullback_only")
+        ab_nopb = h.get("ablation_no_pullback")
+        ab_cap45 = h.get("ablation_score_capped_45")
+        by_mkt = h.get("oos_by_market") or {}
         flag = "🟢 通过治理门禁" if h["governance_passed"] else "🟡 观察/未过门禁"
+
+        score_rng = f"[{p.get('entry_score_min')}, {p.get('entry_score_max', 100.0)}]"
+        pb_flag = "开启回踩" if p.get("use_pullback_filter") else "不限回踩"
+
         lines.extend(
             [
                 f"### {h['horizon_cn']}（{flag}）",
-                f"- **选中参数高原**：入场分≥`{h['selected_params']['entry_score_min']}` / 止损`{h['selected_params']['stop_atr_mult']}ATR` / TP1 `{h['selected_params']['tp1_r_mult']}R` / 最长持仓 `{h['selected_params']['max_hold_days']}日`",
-                f"- **样本外表现**：年化 **`{m['ann_return_pct']:+.2f}%`** ｜ 最大回撤 **`{m['max_drawdown_pct']:.2f}%`** ｜ Calmar `{m['calmar_ratio']}` ｜ 均持仓 `{m['avg_hold_days']}天`",
+                f"- **选中参数高原**：入场分 `{score_rng}` / `{pb_flag}` / 止损 `{p['stop_atr_mult']}ATR` / TP1 `{p['tp1_r_mult']}R` / 最长持仓 `{p['max_hold_days']}日`",
+                f"- **样本外表现（原子入槽+逐日盯市）**：年化 **`{m['ann_return_pct']:+.2f}%`** ｜ 最大回撤 **`{m['max_drawdown_pct']:.2f}%`** ｜ Calmar `{m['calmar_ratio']}` ｜ 均持仓 `{m['avg_hold_days']}天` ｜ 均仓位 `{m['avg_exposure_pct']}%`",
                 f"- **真实胜率与期望**：按笔 `{m['trade_win_rate_pct']}%` / 按信号日 **`{m['signal_day_win_rate_pct']}%`**（{m['signal_days']}信号日 / {m['total_trades']}笔）｜ 每笔净收益 **`{m['avg_net_ret_pct']:+.3f}%`** ｜ 盈亏比 `{m['profit_factor']}` ｜ 上/下半年 `{m['h1_return_pct']:+.1f}%` / `{m['h2_return_pct']:+.1f}%`",
-                f"- **A/B 消融对照**：关大盘门禁回撤 `{ab_g['max_drawdown_pct']:.2f}%`（年化 `{ab_g['ann_return_pct']:+.2f}%`）｜ 改静态 2R 年化 `{ab_s['ann_return_pct']:+.2f}%`",
-                "",
+                f"- **A/B 消融（风控与退出）**：关大盘门禁年化 `{ab_g['ann_return_pct']:+.2f}%` / 回撤 `{ab_g['max_drawdown_pct']:.2f}%` ｜ 改静态 2R 年化 `{ab_s['ann_return_pct']:+.2f}%` / 均笔 `{ab_s['avg_net_ret_pct']:+.3f}%`",
             ]
         )
+
+        extra_ab = []
+        if ab_cap45:
+            extra_ab.append(
+                f"截断>45追高区：年化 `{ab_cap45['ann_return_pct']:+.2f}%` / 均笔 `{ab_cap45['avg_net_ret_pct']:+.3f}%` / PF `{ab_cap45['profit_factor']}`"
+            )
+        if ab_pb and ab_nopb:
+            extra_ab.append(
+                f"回踩过滤 ON vs OFF：均笔 `{ab_pb['avg_net_ret_pct']:+.3f}%` vs `{ab_nopb['avg_net_ret_pct']:+.3f}%`（回撤 `{ab_pb['max_drawdown_pct']:.2f}%` vs `{ab_nopb['max_drawdown_pct']:.2f}%`）"
+            )
+        if extra_ab:
+            lines.append(f"- **A/B 消融（防追高）**：{' ｜ '.join(extra_ab)}")
+
+        if by_mkt:
+            us_m = by_mkt.get("US") or {}
+            hk_m = by_mkt.get("HK") or {}
+            lines.append(
+                f"- **美股 vs 港股分拆**：US `{us_m.get('total_trades', 0)}笔` (胜率 `{us_m.get('win_rate_pct', 0)}%` / 均笔 `{us_m.get('avg_net_ret_pct', 0):+.3f}%` / PF `{us_m.get('profit_factor', 0)}`) ｜ "
+                f"HK `{hk_m.get('total_trades', 0)}笔` (胜率 `{hk_m.get('win_rate_pct', 0)}%` / 均笔 `{hk_m.get('avg_net_ret_pct', 0):+.3f}%` / PF `{hk_m.get('profit_factor', 0)}`)"
+            )
+        lines.append("")
 
     lines.append("## 2. 融合总分 5 档分桶单调性（样本外）")
     for b in dual.get("score_bucket_monotonicity_oos") or []:
