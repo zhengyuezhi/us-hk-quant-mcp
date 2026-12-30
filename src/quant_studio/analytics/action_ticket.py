@@ -1,12 +1,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import math
+import json
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
+import plotly.graph_objects as go
 
 from quant_studio.analytics.directional_signal import DirectionalReport
 from quant_studio.analytics.fusion_engine import FusedDecisionReport
+from quant_studio.config.markets import normalize_ticker
+
+try:
+    from quant_studio.portfolio.trade_ledger import TradeLedger
+except Exception:
+    TradeLedger = None  # type: ignore
+
+PORTFOLIO_JSON_PATH = Path("data/paper_portfolio.json")
+SIGNAL_LEDGER_PATH = Path("data/signal_ledger.jsonl")
 
 
 @dataclass
@@ -14,13 +26,14 @@ class HoldingState:
     shares: float = 0.0
     avg_cost: float = 0.0
     weight_pct: float = 0.0
+    source: str = ""
 
 
 @dataclass
 class ActionTicket:
     ticker: str
     mode: str                     # "空仓决策" / "持仓处置"
-    headline: str                 # 最直白结论：✅ 可分批买入 / ⏳ 等回踩勿追高 / 📈 持仓可加仓 / 🔴 立即止损 等
+    headline: str                 # 最直白结论
     one_liner: str                # 一句话人话理由
     last_price: float
     ideal_buy_low: float
@@ -37,6 +50,173 @@ class ActionTicket:
     batch_plan: str
     exit_rules: list[str] = field(default_factory=list)
     data_trust_warning: str | None = None
+    track_record_note: str | None = None
+    holding_source: str | None = None
+
+
+def load_real_holding_state(
+    ticker: str,
+    current_price: float,
+    *,
+    hkd_per_usd: float = 7.78,
+    account_equity_usd: float = 50000.0,
+    session_holdings: list[dict[str, Any]] | None = None,
+    portfolio_path: Path = PORTFOLIO_JSON_PATH,
+) -> tuple[HoldingState | None, float]:
+    """
+    自动联动真实持仓（优先级：TradeLedger 实盘流水 > 会话持仓 > data/paper_portfolio.json）。
+    返回: (HoldingState 或 None, 估算账户总净值 USD)
+    """
+    sym = normalize_ticker(ticker)
+    fx_hkd_to_usd = 1.0 / max(float(hkd_per_usd), 1e-6)
+
+    # 1. 优先读事件驱动交易账本 TradeLedger
+    if TradeLedger is not None:
+        try:
+            ledger = TradeLedger(fx_hkd_to_usd=fx_hkd_to_usd)
+            positions = ledger.get_open_positions()
+            if positions:
+                cash_usd = max(0.0, float(ledger.get_cash_usd()))
+                tot_mv_usd = 0.0
+                target_mv_usd = 0.0
+                target_pos = None
+                for tk, pos in positions.items():
+                    norm_tk = normalize_ticker(tk)
+                    px_est = current_price if norm_tk == sym else float(pos.avg_cost)
+                    mv_usd = (pos.shares * px_est * fx_hkd_to_usd) if norm_tk.endswith(".HK") else (pos.shares * px_est)
+                    tot_mv_usd += max(0.0, mv_usd)
+                    if norm_tk == sym and pos.shares > 0:
+                        target_pos = pos
+                        target_mv_usd = mv_usd
+
+                equity_usd = max(account_equity_usd, tot_mv_usd + cash_usd)
+                if target_pos is not None:
+                    w_pct = round((target_mv_usd / max(equity_usd, 1e-6)) * 100.0, 1)
+                    return (
+                        HoldingState(
+                            shares=float(target_pos.shares),
+                            avg_cost=float(target_pos.avg_cost),
+                            weight_pct=w_pct,
+                            source="TradeLedger 交易账本",
+                        ),
+                        equity_usd,
+                    )
+                return None, equity_usd
+        except Exception:
+            pass
+
+    # 2. 其次读会话持仓或磁盘 data/paper_portfolio.json
+    raw_list: list[dict[str, Any]] = []
+    src_label = ""
+    if session_holdings:
+        raw_list = list(session_holdings)
+        src_label = "Cockpit 会话持仓"
+    elif portfolio_path.exists():
+        try:
+            payload = json.loads(portfolio_path.read_text(encoding="utf-8"))
+            if isinstance(payload.get("holdings"), list):
+                raw_list = payload["holdings"]
+                src_label = "paper_portfolio.json"
+        except Exception:
+            raw_list = []
+
+    if not raw_list:
+        return None, account_equity_usd
+
+    tot_mv_usd = 0.0
+    target_mv_usd = 0.0
+    target_item: dict[str, Any] | None = None
+    for h in raw_list:
+        tk = normalize_ticker(str(h.get("ticker", "")))
+        sh = float(h.get("shares", 0.0) or 0.0)
+        cost = float(h.get("avg_cost", 0.0) or 0.0)
+        if sh <= 0:
+            continue
+        px_est = current_price if tk == sym else cost
+        mv_usd = (sh * px_est * fx_hkd_to_usd) if tk.endswith(".HK") else (sh * px_est)
+        tot_mv_usd += max(0.0, mv_usd)
+        if tk == sym:
+            target_item = {"shares": sh, "avg_cost": cost}
+            target_mv_usd = mv_usd
+
+    equity_usd = max(account_equity_usd, tot_mv_usd)
+    if target_item is not None:
+        w_pct = round((target_mv_usd / max(equity_usd, 1e-6)) * 100.0, 1)
+        return (
+            HoldingState(
+                shares=target_item["shares"],
+                avg_cost=target_item["avg_cost"],
+                weight_pct=w_pct,
+                source=src_label,
+            ),
+            equity_usd,
+        )
+    return None, equity_usd
+
+
+def load_signal_track_record(
+    action_label: str,
+    *,
+    ledger_path: Path = SIGNAL_LEDGER_PATH,
+    min_samples: int = 5,
+) -> str | None:
+    """从 data/signal_ledger.jsonl 统计同类信号的历史 T+5 胜率与盈亏比背书。"""
+    if not ledger_path.exists():
+        return "📊 历史战绩背书：台账尚无已结算样本（盘后任务将自动累计 T+5 胜率）。"
+
+    exact_rets: list[float] = []
+    bucket_rets: list[float] = []
+    want_long = any(k in action_label for k in ("做多", "试仓", "Long"))
+    want_short = any(k in action_label for k in ("做空", "对冲", "减仓", "Short"))
+
+    try:
+        for line in ledger_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+
+            ret_val = rec.get("realized_ret_5d_pct", rec.get("ret_5d_pct", rec.get("forward_ret_5d_pct")))
+            if ret_val is None:
+                continue
+            try:
+                ret_f = float(ret_val)
+            except Exception:
+                continue
+
+            rec_act = str(rec.get("action") or rec.get("signal_action") or "")
+            if rec_act and rec_act == action_label:
+                exact_rets.append(ret_f)
+
+            rec_long = any(k in rec_act for k in ("做多", "试仓", "Long"))
+            rec_short = any(k in rec_act for k in ("做空", "对冲", "减仓", "Short"))
+            if (want_long and rec_long) or (want_short and rec_short):
+                bucket_rets.append(ret_f)
+    except Exception:
+        return None
+
+    samples = exact_rets if len(exact_rets) >= min_samples else bucket_rets
+    scope_name = f"【{action_label}】" if len(exact_rets) >= min_samples else ("【多头类信号】" if want_long else "【空头防御类信号】")
+    if len(samples) < min_samples:
+        return f"📊 历史战绩背书：{scope_name}已结算样本仅 {len(samples)} 笔（满 {min_samples} 笔后自动展示胜率与盈亏比）。"
+
+    # 若为空头防御信号，下跌视为判断正确
+    eff = [(-r if want_short else r) for r in samples]
+    wins = [r for r in eff if r > 0]
+    losses = [r for r in eff if r < 0]
+    win_rate = len(wins) / len(eff) * 100.0
+    avg_win = sum(wins) / len(wins) if wins else 0.0
+    avg_loss = abs(sum(losses) / len(losses)) if losses else 0.0
+    payoff = f"{(avg_win / avg_loss):.2f}:1" if avg_loss > 1e-6 else "∞"
+    avg_ret = sum(eff) / len(eff)
+
+    return (
+        f"📊 历史战绩背书：同类{scope_name}共结算 **{len(eff)}** 次，"
+        f"5 日胜率 **{win_rate:.1f}%**，平均盈亏比 **{payoff}**，均笔收益 **{avg_ret:+.2f}%**。"
+    )
 
 
 def build_action_ticket(
@@ -44,6 +224,7 @@ def build_action_ticket(
     directional: DirectionalReport,
     *,
     holding: HoldingState | None = None,
+    session_holdings: list[dict[str, Any]] | None = None,
     account_equity_usd: float = 50000.0,
     hkd_per_usd: float = 7.78,
     hk_lot_size: int = 100,
@@ -52,6 +233,16 @@ def build_action_ticket(
     px = float(fusion.last_price)
     df: pd.DataFrame = directional.df
     is_hk = fusion.ticker.endswith(".HK")
+
+    # 若外部未显式传入 holding，则自动联动真实账本与快照持仓
+    if holding is None:
+        holding, account_equity_usd = load_real_holding_state(
+            fusion.ticker,
+            px,
+            hkd_per_usd=hkd_per_usd,
+            account_equity_usd=account_equity_usd,
+            session_holdings=session_holdings,
+        )
 
     ema20 = float(df["ema20"].iloc[-1]) if (df is not None and "ema20" in df.columns and not df.empty) else px * 0.98
     vwap = directional.vwap if directional.vwap is not None else ema20
@@ -76,17 +267,14 @@ def build_action_ticket(
     tp1 = round(px + 1.5 * risk_r, 2)
     tp2 = round(max(float(fusion.take_profit_2r), px + 2.5 * risk_r), 2)
 
-    # 3. 建议股数（按单票上限折算，港股自动按手向下取整）
+    # 3. 建议股数（港股自动按手向下取整）
     max_usd = account_equity_usd * (float(fusion.max_position_pct) / 100.0)
     max_native = max_usd * hkd_per_usd if is_hk else max_usd
     raw_shares = int(max_native / max(px, 1e-6)) if max_native > 0 else 0
-    if is_hk and raw_shares > 0:
-        suggested_shares = (raw_shares // hk_lot_size) * hk_lot_size
-    else:
-        suggested_shares = raw_shares
+    suggested_shares = ((raw_shares // hk_lot_size) * hk_lot_size) if (is_hk and raw_shares > 0) else raw_shares
     suggested_amt = round(suggested_shares * px, 2)
 
-    # 4. 区分「空仓决策」与「持仓处置」给出直白指令
+    # 4. 区分「空仓决策」与「持仓处置」
     has_pos = holding is not None and holding.shares > 0
     if not has_pos:
         mode = "空仓决策"
@@ -115,24 +303,24 @@ def build_action_ticket(
         pnl_pct = (px / max(holding.avg_cost, 1e-6) - 1.0) * 100.0
         if fusion.hard_veto or px <= sl:
             headline = "🔴 立即止损 / 清仓"
-            one_liner = f"已触发避雷熔断或跌破止损线 {sl}（当前浮盈亏 {pnl_pct:+.1f}%），保本金优先，禁止补仓摊平。"
+            one_liner = f"已触发避雷熔断或跌破止损线 {sl}（当前持仓 {holding.shares:g} 股，浮盈亏 {pnl_pct:+.1f}%），保本金优先，禁止补仓摊平。"
             batch_plan = "盘中反抽无力即分批或市价清仓。"
         elif fusion.fusion_score <= -20:
             headline = "🟧 逢反弹减仓（趋势转弱）"
-            one_liner = f"融合分转负（{fusion.fusion_score:+.1f}），主升浪动能减弱，建议趁反弹先减 50% 锁定风控。"
+            one_liner = f"融合分转负（{fusion.fusion_score:+.1f}），当前持仓占比 {holding.weight_pct:.1f}%，建议趁反弹先减 50% 锁定风控。"
             batch_plan = f"跌破 {sl} 清仓剩余部分；未重新站回 {fusion.flip_trigger_price} 前不加仓。"
         elif fusion.fusion_score >= 42 and holding.weight_pct < fusion.max_position_pct * 0.8 and pnl_pct >= 2.0:
             headline = "📈 可轻仓加仓（浮盈顺势）"
             one_liner = f"已有安全垫（浮盈 {pnl_pct:+.1f}%）且趋势强共振，当前仓位 {holding.weight_pct:.1f}% 低于上限 {fusion.max_position_pct:.1f}%。"
-            batch_plan = f"仅在回踩 {ideal_low}~{ideal_high} 不破或突破 {breakout_px} 时加仓，加仓后止损上移至成本附近。"
+            batch_plan = f"仅在回踩 {ideal_low}~{ideal_high} 不破或突破 {breakout_px} 时加仓，加仓后止损上移至成本 {holding.avg_cost:.2f} 附近。"
         elif pnl_pct >= 8.0:
             headline = "🛡️ 锁利持有（上移保本止损）"
-            one_liner = f"当前浮盈 {pnl_pct:+.1f}%，已脱离成本区，将止损上移至成本价 {holding.avg_cost:.2f} 上方，让利润奔跑。"
+            one_liner = f"当前浮盈 {pnl_pct:+.1f}%（成本 {holding.avg_cost:.2f}），已脱离成本区，将止损上移至成本上方让利润奔跑。"
             batch_plan = f"到达 {tp1} 可先止盈 30%~40%，剩余仓位沿 EMA20 ({ema20:.2f}) 跟踪。"
         else:
             headline = "⏸️ 持有观察（不加仓）"
-            one_liner = f"当前浮盈亏 {pnl_pct:+.1f}%，仓位 {holding.weight_pct:.1f}%，未破止损位 {sl} 前继续持有，不盲目加仓。"
-            batch_plan = f"守住 {sl} 拿住；若连续 8-10 个交易日横盘无突破则换股。"
+            one_liner = f"当前浮盈亏 {pnl_pct:+.1f}%（持仓 {holding.shares:g} 股 / 占比 {holding.weight_pct:.1f}%），未破止损位 {sl} 前继续持有。"
+            batch_plan = f"守住 {sl} 拿住；若连续 8~10 个交易日横盘无突破则主动换仓。"
 
     exit_rules = [
         f"1️⃣ **保本止损**：涨到 `{be_trigger}`（+1R）时，把止损上移到买入成本价，立于不败之地。",
@@ -141,9 +329,12 @@ def build_action_ticket(
         "4️⃣ **时间止损**：买入后若连续 8~10 个交易日横盘不动、融合分回落至 20 以下，主动换仓提高资金效率。",
     ]
 
-    trust_warn = None
-    if is_data_degraded:
-        trust_warn = "⚠️ 当前行情触发了免费备源降级或周期回退，点位仅供参考，下单前请务必核对券商实时盘口。"
+    trust_warn = (
+        "⚠️ 当前行情触发了免费备源降级或周期回退，点位仅供参考，下单前请务必核对券商实时盘口。"
+        if is_data_degraded
+        else None
+    )
+    track_note = load_signal_track_record(fusion.action)
 
     return ActionTicket(
         ticker=fusion.ticker,
@@ -165,4 +356,66 @@ def build_action_ticket(
         batch_plan=batch_plan,
         exit_rules=exit_rules,
         data_trust_warning=trust_warn,
+        track_record_note=track_note,
+        holding_source=holding.source if holding else None,
     )
+
+
+def overlay_action_ticket_on_chart(fig: go.Figure, ticket: ActionTicket) -> go.Figure:
+    """在 K 线主图上叠加理想买点阴影带、突破价、止损红线与第一/第二止盈线。"""
+    if fig is None or ticket is None:
+        return fig
+
+    # 1. 理想回踩买点阴影区
+    fig.add_hrect(
+        y0=ticket.ideal_buy_low,
+        y1=ticket.ideal_buy_high,
+        fillcolor="rgba(0, 230, 118, 0.12)",
+        line_width=0,
+        annotation_text=f"理想买点区 {ticket.ideal_buy_low}~{ticket.ideal_buy_high}",
+        annotation_position="top left",
+        annotation_font_color="#00E676",
+    )
+
+    # 2. 止损红线
+    fig.add_hline(
+        y=ticket.stop_loss_price,
+        line_dash="dash",
+        line_color="#FF5252",
+        line_width=1.6,
+        annotation_text=f"🛑 止损 {ticket.stop_loss_price}",
+        annotation_position="bottom right",
+        annotation_font_color="#FF5252",
+    )
+
+    # 3. 突破追击价
+    fig.add_hline(
+        y=ticket.breakout_buy_price,
+        line_dash="dot",
+        line_color="#29B6F6",
+        line_width=1.2,
+        annotation_text=f"⚡ 突破买点 {ticket.breakout_buy_price}",
+        annotation_position="top right",
+        annotation_font_color="#29B6F6",
+    )
+
+    # 4. 第一止盈 / 第二止盈绿线
+    fig.add_hline(
+        y=ticket.tp1_price,
+        line_dash="dash",
+        line_color="#69F0AE",
+        line_width=1.3,
+        annotation_text=f"🎯 TP1 锁利 {ticket.tp1_price}",
+        annotation_position="top right",
+        annotation_font_color="#69F0AE",
+    )
+    fig.add_hline(
+        y=ticket.tp2_price,
+        line_dash="dot",
+        line_color="#00E676",
+        line_width=1.2,
+        annotation_text=f"🚀 TP2 目标 {ticket.tp2_price}",
+        annotation_position="top right",
+        annotation_font_color="#00E676",
+    )
+    return fig
