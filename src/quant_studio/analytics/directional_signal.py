@@ -224,7 +224,27 @@ class DirectionalSignalEngine:
                 )
                 logger.warning("yfinance %s (%s) failed: %s", sym, interval, exc)
 
-        # 降级兜底：走 MarketDataService（含 Stooq / 本地缓存）
+        # 第一备源：腾讯财经前复权日线 + 腾讯/新浪实时最新价补丁
+        if interval == "1d":
+            try:
+                tx_df = fetch_tencent_daily_ohlcv(sym, count=320)
+                cleaned_tx = _clean_yf_df(tx_df)
+                if not cleaned_tx.empty:
+                    rt = fetch_realtime_quote(sym)
+                    if rt and float(rt.get("price", 0.0)) > 0:
+                        rt_px = float(rt["price"])
+                        cleaned_tx.iloc[-1, cleaned_tx.columns.get_loc("Close")] = rt_px
+                        cleaned_tx.iloc[-1, cleaned_tx.columns.get_loc("High")] = max(
+                            float(cleaned_tx.iloc[-1]["High"]), rt_px
+                        )
+                        cleaned_tx.iloc[-1, cleaned_tx.columns.get_loc("Low")] = min(
+                            float(cleaned_tx.iloc[-1]["Low"]), rt_px
+                        )
+                    return cleaned_tx
+            except Exception as tx_exc:
+                logger.warning("Tencent daily fallback failed for %s: %s", sym, tx_exc)
+
+        # 第二备源：走 MarketDataService（含 Stooq / 本地缓存）
         if MarketDataService is not None:
             t0 = time.perf_counter()
             try:
@@ -249,7 +269,7 @@ class DirectionalSignalEngine:
 
         return pd.DataFrame()
 
-    def analyze(self, ticker: str, interval: str = "15m") -> DirectionalReport:
+    def analyze(self, ticker: str, interval: str = "15m", _skip_proxy: bool = False) -> DirectionalReport:
         sym = normalize_ticker(ticker)
         used_interval = interval
         df = self.fetch_intraday(sym, interval=used_interval)
@@ -421,7 +441,7 @@ class DirectionalSignalEngine:
         else:
             adj = "维持【轻仓观察】：等待有效突破临界翻转价后再切换主策略。"
 
-        return DirectionalReport(
+        report = DirectionalReport(
             ticker=sym,
             interval=used_interval,
             as_of_time=df.index[-1].strftime("%Y-%m-%d %H:%M"),
@@ -440,3 +460,15 @@ class DirectionalSignalEngine:
             reasons=reasons[:5],
             df=df,
         )
+
+        # 杠杆/反向 ETF 底层标的校准（如 SOXL/SOXS -> SOXX），消除多空逻辑打架
+        if not _skip_proxy:
+            spec = get_leveraged_spec(sym)
+            if spec is not None:
+                try:
+                    proxy_rep = self.analyze(spec.underlying, interval=used_interval, _skip_proxy=True)
+                    report = reconcile_etf_with_underlying(report, proxy_rep, spec)
+                except Exception as exc:
+                    logger.warning("Underlying proxy %s calibration skipped: %s", spec.underlying, exc)
+
+        return report
