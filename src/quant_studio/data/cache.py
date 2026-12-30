@@ -16,6 +16,12 @@ import yfinance as yf
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.ops.health_monitor import ProviderHealthMonitor
 
+try:
+    from quant_studio.data.cn_free_feeds import fetch_realtime_quote, fetch_tencent_daily_ohlcv
+except Exception:
+    fetch_realtime_quote = None  # type: ignore
+    fetch_tencent_daily_ohlcv = None  # type: ignore
+
 logger = logging.getLogger(__name__)
 
 _COLD_TTL_SEC = 6 * 3600
@@ -47,7 +53,7 @@ class DataHealthReport:
 
 
 class MarketDataService:
-    """支持冷热增量拼接、Yahoo 401/429 冷却熔断、Stooq/AkShare 热备与数据质量门禁。"""
+    """支持冷热增量拼接、Yahoo 401/429 冷却熔断、腾讯/新浪/AkShare/Stooq 多源热备与数据质量门禁。"""
 
     _mem_cache: dict[tuple[str, str, str], tuple[float, pd.DataFrame]] = {}
     _yf_cooldown_until: float = 0.0
@@ -73,8 +79,16 @@ class MarketDataService:
         if "Close" not in keep:
             return pd.DataFrame()
         out = out[keep].dropna(subset=["Close"])
+        if "Volume" not in out.columns:
+            out["Volume"] = 0.0
+        if "Open" not in out.columns:
+            out["Open"] = out["Close"]
+        if "High" not in out.columns:
+            out["High"] = out["Close"]
+        if "Low" not in out.columns:
+            out["Low"] = out["Close"]
         out = out[~out.index.duplicated(keep="last")].sort_index()
-        return out
+        return out[["Open", "High", "Low", "Close", "Volume"]]
 
     @staticmethod
     def _to_stooq_symbol(ticker: str) -> str:
@@ -91,6 +105,24 @@ class MarketDataService:
         p = (period or "1y").lower().strip()
         mapping = {"5d": 10, "1mo": 35, "3mo": 100, "60d": 65, "6mo": 190, "1y": 370, "2y": 740, "5y": 1850}
         return mapping.get(p, 370)
+
+    @staticmethod
+    def _patch_latest_realtime_quote(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
+        """用腾讯/新浪免费实时报价修正日线最后一根 K 线的现价，降低盘中延迟。"""
+        if df.empty or fetch_realtime_quote is None or ticker.startswith("^"):
+            return df
+        try:
+            rt = fetch_realtime_quote(ticker)
+            if rt and float(rt.get("price", 0.0)) > 0:
+                rt_px = float(rt["price"])
+                out = df.copy()
+                out.iloc[-1, out.columns.get_loc("Close")] = rt_px
+                out.iloc[-1, out.columns.get_loc("High")] = max(float(out.iloc[-1]["High"]), rt_px)
+                out.iloc[-1, out.columns.get_loc("Low")] = min(float(out.iloc[-1]["Low"]), rt_px)
+                return out
+        except Exception as exc:
+            logger.debug("Realtime quote patch skipped for %s: %s", ticker, exc)
+        return df
 
     def _download_yfinance(self, ticker: str, period: str, interval: str) -> pd.DataFrame:
         if time.time() < self._yf_cooldown_until:
@@ -138,6 +170,24 @@ class MarketDataService:
             raise last_exc
         return pd.DataFrame()
 
+    def _download_tencent_daily(self, ticker: str, period: str) -> pd.DataFrame:
+        """腾讯财经免费前复权日线热备（覆盖美股与港股，自动跳过 ^ 指数代码）。"""
+        if fetch_tencent_daily_ohlcv is None or ticker.startswith("^"):
+            return pd.DataFrame()
+        try:
+            days = self._period_to_days(period)
+            count = min(1200, max(120, days))
+            raw = fetch_tencent_daily_ohlcv(ticker, count=count)
+            df = self._normalize_df(raw)
+            if not df.empty:
+                cutoff = pd.Timestamp.now() - pd.Timedelta(days=days)
+                df = df[df.index >= cutoff]
+                if not df.empty:
+                    return self._patch_latest_realtime_quote(df, ticker)
+        except Exception as exc:
+            logger.debug("Tencent 日线热备失败 %s: %s", ticker, exc)
+        return pd.DataFrame()
+
     def _download_stooq_daily(self, ticker: str, period: str) -> pd.DataFrame:
         t0 = time.perf_counter()
         stooq_sym = self._to_stooq_symbol(ticker)
@@ -152,8 +202,9 @@ class MarketDataService:
             if not df.empty:
                 cutoff = pd.Timestamp.now() - pd.Timedelta(days=self._period_to_days(period))
                 df = df[df.index >= cutoff]
-                ProviderHealthMonitor.record("stooq", ok=True, latency_ms=(time.perf_counter() - t0) * 1000)
-                return df
+                if not df.empty:
+                    ProviderHealthMonitor.record("stooq", ok=True, latency_ms=(time.perf_counter() - t0) * 1000)
+                    return self._patch_latest_realtime_quote(df, ticker)
         except Exception as exc:
             ProviderHealthMonitor.record("stooq", ok=False, latency_ms=(time.perf_counter() - t0) * 1000, error=str(exc))
             logger.debug("Stooq 热备失败 %s: %s", ticker, exc)
@@ -232,7 +283,15 @@ class MarketDataService:
         except Exception as exc:
             logger.warning("主源 yfinance 失败 (%s %s/%s): %s", ticker, period, interval, exc)
 
-        # 热备 1：港股 AkShare（支持盘中与日线）
+        # 热备 1：腾讯财经免费前复权日线 + 实时价补丁（覆盖美港股）
+        if interval not in _INTRADAY_INTERVALS:
+            tx_df = self._download_tencent_daily(ticker, period=period)
+            if not tx_df.empty:
+                self._mem_cache[key] = (now, tx_df)
+                self._save_disk(ticker, period, interval, tx_df)
+                return tx_df.copy(), "fallback_tencent"
+
+        # 热备 2：港股 AkShare（支持盘中与日线）
         if ticker.upper().endswith(".HK"):
             ak_df = self._download_akshare_hk(ticker, period=period, interval=interval)
             if not ak_df.empty:
@@ -240,7 +299,7 @@ class MarketDataService:
                 self._save_disk(ticker, period, interval, ak_df)
                 return ak_df.copy(), "fallback_akshare"
 
-        # 热备 2：Stooq（免费无密钥，覆盖美港股日线）
+        # 热备 3：Stooq（免费无密钥，覆盖美港股与指数日线）
         if interval not in _INTRADAY_INTERVALS:
             sq_df = self._download_stooq_daily(ticker, period=period)
             if not sq_df.empty:
@@ -248,7 +307,7 @@ class MarketDataService:
                 self._save_disk(ticker, period, interval, sq_df)
                 return sq_df.copy(), "fallback_stooq"
 
-        # 降级 3：过期内存缓存 / 磁盘快照
+        # 降级 4：过期内存缓存 / 磁盘快照
         if key in self._mem_cache and not self._mem_cache[key][1].empty:
             return self._mem_cache[key][1].copy(), "stale_mem"
         disk_df = self._load_disk(ticker, period, interval)
@@ -266,6 +325,20 @@ class MarketDataService:
     ) -> pd.DataFrame:
         df, _ = self.get_ohlcv_with_health(ticker, period=period, interval=interval, force_refresh=force_refresh)
         return df
+
+    def get_daily(self, ticker: str, period: str = "1y", force_refresh: bool = False) -> pd.DataFrame:
+        """兼容日线快捷调用别名。"""
+        return self.get_ohlcv(ticker, period=period, interval="1d", force_refresh=force_refresh)
+
+    def get_history(
+        self,
+        ticker: str,
+        period: str = "1y",
+        interval: str = "1d",
+        force_refresh: bool = False,
+    ) -> pd.DataFrame:
+        """兼容历史行情快捷调用别名。"""
+        return self.get_ohlcv(ticker, period=period, interval=interval, force_refresh=force_refresh)
 
     def get_ohlcv_with_health(
         self,
