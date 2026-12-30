@@ -40,3 +40,16 @@ jobs:
             git pull --rebase --autostash origin main
             git push
           fi
+      - name: Commit sentinel & price alert state if changed
+        run: |
+          FILES=""
+          [ -n "$(git status --porcelain data/alert_cooldown.json)" ] && FILES="$FILES data/alert_cooldown.json"
+          [ -n "$(git status --porcelain data/price_alerts.json)" ] && FILES="$FILES data/price_alerts.json"
+          if [ -n "$FILES" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add $FILES
+            git commit -m "chore: update intraday sentinel & price alert state"
+            git pull --rebase --autostash origin main
+            git push
+          fi
