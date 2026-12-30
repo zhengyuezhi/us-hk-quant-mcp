@@ -1,17 +1,32 @@
-name: Monthly Dual-Horizon Model OOS Audit
+name: Full System OOS Audit & Auto-Calibration
 
 on:
   schedule:
-    # 每月 1 日 UTC 02:00（北京时间 10:00）自动执行双轨样本外体检
+    # 每月 1 日 UTC 02:00（北京时间 10:00）自动跑全系统大样本样本外体检
     - cron: "0 2 1 * *"
   workflow_dispatch:
+    inputs:
+      force_download:
+        description: "是否忽略缓存强制重拉 5 年全池数据"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      oos_days:
+        description: "样本外盲测交易日数（默认 252 = 1年）"
+        required: false
+        default: "252"
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  audit:
+  full-audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,25 +35,47 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e .
 
-      - name: Run dual-horizon OOS validation & calibration
+      - name: Restore 5y research dataset cache
+        uses: actions/cache@v4
+        with:
+          path: data/research_cache
+          # 按周轮换缓存键，既避免每次全量重拉，又能保证数据定期保鲜
+          key: research-cache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            research-cache-${{ runner.os }}-
+
+      - name: Run full-system OOS audit & governed calibration
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
-        run: python scripts/run_oos_validation.py
+        run: |
+          ARGS="--oos-days ${{ inputs.oos_days || '252' }}"
+          if [ "${{ inputs.force_download }}" = "true" ]; then
+            ARGS="$ARGS --force-download"
+          fi
+          python scripts/run_full_system_audit.py $ARGS
 
-      - name: Commit validation report & calibrated weights
+      - name: Publish audit summary to GitHub Actions UI
+        if: always()
+        run: |
+          if [ -f data/full_audit_summary.md ]; then
+            cat data/full_audit_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Commit lightweight reports & calibrated weights
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/validation_report.json data/validation_reports/ data/calibrated_weights.json
+          git add data/full_audit_report.json data/full_audit_summary.md data/calibrated_weights.json data/validation_reports/
           if [ -n "$(git status --porcelain)" ]; then
-            git commit -m "chore(audit): monthly dual-horizon OOS validation & calibration"
+            git commit -m "chore(audit): full-system OOS validation & calibration"
             git pull --rebase --autostash origin main
             git push
           fi
