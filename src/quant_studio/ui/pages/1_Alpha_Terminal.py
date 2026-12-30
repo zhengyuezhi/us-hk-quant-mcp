@@ -10,6 +10,7 @@ import streamlit as st
 from quant_studio.analytics.action_ticket import (
     ActionTicket,
     build_action_ticket,
+    evaluate_market_gate,
     overlay_action_ticket_on_chart,
 )
 from quant_studio.analytics.flip_confirm import evaluate_flip_confirmation
@@ -37,7 +38,7 @@ inject_terminal_theme()
 
 render_page_header(
     title="Alpha Terminal · 多源信号融合投研终端",
-    subtitle="直白交易执行单 × 多周期共振 × 样本外校准 5日概率 × SEC/港股筹码 × 财报排雷 × 防误报舆情熔断",
+    subtitle="双轨直白交易执行单 × 大盘弱势门禁 × 多周期共振 × 样本外校准 5日概率 × SEC/港股筹码 × 财报排雷",
     badge_text="准实时分层缓存 · 生产版",
     badge_level="green",
 )
@@ -130,14 +131,16 @@ def _build_markdown_report(
         f"- **翻转状态**：{f_rep.flip_status}｜临界翻转价 `{f_rep.flip_trigger_price}`｜2×ATR 止损 `{f_rep.stop_loss}`｜2R 目标 `{f_rep.take_profit_2r}`",
     ]
     if ticket is not None:
+        hz_cn = "短期 (2–8天)" if ticket.horizon == "short_term" else "中长期 (15–50天)"
         lines.extend(
             [
                 "",
-                f"## 直白交易执行单（{ticket.mode}）",
+                f"## 直白交易执行单（{ticket.mode} · {hz_cn}）",
                 f"- **核心结论**：{ticket.headline}",
                 f"- **人话解读**：{ticket.one_liner}",
+                f"- **大盘门禁**：{ticket.market_gate_note or '未启用'}",
                 f"- **理想买点区间**：`{ticket.ideal_buy_low} ~ {ticket.ideal_buy_high}`｜**突破追击价**：`{ticket.breakout_buy_price}`",
-                f"- **止损价**：`{ticket.stop_loss_price}`｜**保本位**：`{ticket.breakeven_trigger_price}`｜**TP1/TP2**：`{ticket.tp1_price} / {ticket.tp2_price}`",
+                f"- **止损价**：`{ticket.stop_loss_price}`｜**触发/含费保本位**：`{ticket.breakeven_trigger_price} / {ticket.net_breakeven_price}`｜**TP1/TP2**：`{ticket.tp1_price} / {ticket.tp2_price}`",
                 f"- **分批节奏**：{ticket.batch_plan}",
             ]
         )
@@ -449,6 +452,7 @@ should_render_detail = diagnose_btn or (active_ticker in scan_map)
 
 if should_render_detail:
     bust = _bump_realtime_bust(clear_cache=force_realtime) if diagnose_btn else int(st.session_state["realtime_bust_token"])
+    mds = MarketDataService()
 
     with st.spinner(f"正在加载 {active_ticker} 全维度融合诊断视图..."):
         f_rep = cached_fusion_evaluate(
@@ -465,7 +469,7 @@ if should_render_detail:
             bust_token=bust,
         )
         flip_conf = evaluate_flip_confirmation(dir_rep)
-        _, health_rep = MarketDataService().get_ohlcv_with_health(
+        _, health_rep = mds.get_ohlcv_with_health(
             active_ticker,
             period="60d" if intra_iv != "1d" else "1y",
             interval=intra_iv,
@@ -500,12 +504,35 @@ if should_render_detail:
         "as_of_time": f_rep.as_of_time,
     }
 
+    # 视图模式 + 短期/中长期双轨切换 + 简报导出占位栏
+    c_mode, c_hz, c_dl = st.columns([2.0, 2.0, 1.0])
+    view_mode = c_mode.radio(
+        "界面模式",
+        ["⚡ 直白决策模式", "🔬 专业投研模式"],
+        horizontal=True,
+        index=0,
+        key="alpha_view_mode",
+    )
+    horizon_label = c_hz.radio(
+        "交易周期",
+        ["短期 (2–8天)", "中长期 (15–50天)"],
+        horizontal=True,
+        index=0,
+        key="alpha_horizon_mode",
+    )
+    horizon_key = "short_term" if "短期" in horizon_label else "mid_long_term"
+    dl_slot = c_dl.empty()
+
+    gate_open, gate_note = evaluate_market_gate(active_ticker, horizon=horizon_key, mds=mds)
     is_degraded = (not health_rep.ok) or bool(health_rep.flags) or any("降级" in flg for flg in f_rep.flags)
     ticket = build_action_ticket(
         f_rep,
         dir_rep,
         session_holdings=st.session_state.get("cockpit_holdings"),
         is_data_degraded=is_degraded,
+        horizon=horizon_key,
+        market_gate_open=gate_open,
+        market_gate_note=gate_note,
     )
 
     md_report = _build_markdown_report(
@@ -518,21 +545,10 @@ if should_render_detail:
         health_rep=health_rep,
         ticket=ticket,
     )
-
-    # 视图模式开关 + 报告导出
-    m_col1, m_col2 = st.columns([3.8, 1.2])
-    view_mode = m_col1.radio(
-        "视图模式",
-        ["⚡ 直白决策模式", "🔬 专业投研模式"],
-        horizontal=True,
-        index=0,
-        key="alpha_view_mode",
-        label_visibility="collapsed",
-    )
-    m_col2.download_button(
+    dl_slot.download_button(
         "⬇️ 导出诊断简报",
         data=md_report.encode("utf-8"),
-        file_name=f"{f_rep.ticker}_quant_report.md",
+        file_name=f"{f_rep.ticker}_{horizon_key}_quant_report.md",
         mime="text/markdown",
         width="stretch",
     )
@@ -546,7 +562,7 @@ if should_render_detail:
     with st.container(border=True):
         h_col, btn_col = st.columns([3.4, 1.2])
         src_tag = f"（已联动 {ticket.holding_source}）" if ticket.holding_source else ""
-        h_col.markdown(f"### 🎯 {ticket.ticker} · {ticket.mode}{src_tag}：{ticket.headline}")
+        h_col.markdown(f"### 🎯 {ticket.ticker} · {horizon_label} · {ticket.mode}{src_tag}：{ticket.headline}")
 
         existing_alert = get_alert(ticket.ticker)
         if existing_alert is None:
@@ -569,6 +585,11 @@ if should_render_detail:
                 st.info(f"已取消 {ticket.ticker} 的到价盯盘。")
                 st.rerun()
 
+        if gate_open:
+            st.caption(gate_note)
+        else:
+            st.error(gate_note)
+
         st.write(ticket.one_liner)
         if ticket.data_trust_warning:
             st.warning(ticket.data_trust_warning)
@@ -579,7 +600,11 @@ if should_render_detail:
         tk1.metric("理想回踩买点", f"{ticket.ideal_buy_low} ~ {ticket.ideal_buy_high}", f"现价 {ticket.last_price}")
         tk2.metric("突破追击价", f"{ticket.breakout_buy_price}", f"参考股数 {ticket.suggested_shares}")
         tk3.metric("止损价", f"{ticket.stop_loss_price}", "严守风控", delta_color="inverse")
-        tk4.metric("第一 / 第二止盈", f"{ticket.tp1_price} / {ticket.tp2_price}", f"保本位 {ticket.breakeven_trigger_price}")
+        tk4.metric(
+            "第一 / 第二止盈",
+            f"{ticket.tp1_price} / {ticket.tp2_price}",
+            f"含费保本 {ticket.net_breakeven_price} (触发 {ticket.breakeven_trigger_price})",
+        )
 
         st.caption(f"📌 **分批节奏**：{ticket.batch_plan} ｜ **止损执行**：{ticket.stop_loss_rule}")
         if ticket.track_record_note:
@@ -655,6 +680,7 @@ if should_render_detail:
                 st.plotly_chart(style_terminal_chart(fig_dim, height=340), width="stretch")
             with col_b:
                 st.markdown("#### 🛡️ 策略执行与风控提示")
+                st.write(f"- **大盘门禁**：{gate_note}")
                 st.write(f"- **翻转确认**：{flip_conf.label}")
                 st.write(f"- **翻转状态**：{f_rep.flip_status}（临界价 `{f_rep.flip_trigger_price}`，距现价 `{dir_rep.dist_to_flip_pct:+.2f}%`）")
                 st.write(f"- **动态调策**：{dir_rep.strategy_adjustment}")
@@ -682,7 +708,7 @@ if should_render_detail:
                 c_fc3.metric("5日 P10 ~ P90", f"{fc_rep.p10_5d_price} ~ {fc_rep.p90_5d_price}")
                 c_fc4.metric("Purged CV α", f"{fc_rep.selected_alpha}", f"融合权重 {fc_rep.reliability_weight}")
 
-                hist_df = MarketDataService().get_ohlcv(fc_rep.ticker, period="3mo").tail(35)
+                hist_df = mds.get_ohlcv(fc_rep.ticker, period="3mo").tail(35)
                 if not hist_df.empty:
                     ft = fc_rep.forecast_table
                     x_hist = [d.strftime("%Y-%m-%d") for d in hist_df.index]
