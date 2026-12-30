@@ -51,5 +51,20 @@
     }
   },
   "horizon_profiles": {},
-  "last_oos_audit_utc": "2026-12-30 15:10 UTC"
+  "last_oos_audit_utc": "2026-12-30 15:10 UTC",
+  "forecaster_calibration": {
+    "updated_at_utc": "2026-12-30 15:38 UTC",
+    "sigma_scale": 1.0,
+    "brier_zero_weight_cutoff": 0.235,
+    "enable_in_fusion": false,
+    "oos_directional_accuracy_pct": 52.0,
+    "avg_brier_score": 0.254,
+    "p10_p90_empirical_coverage_pct": 76.45
+  },
+  "strategy_whitelist": [
+    "MA_Cross(10/30)",
+    "Supertrend(10,3)",
+    "Bollinger_Reversion"
+  ],
+  "last_full_audit_utc": "2026-12-30 15:38 UTC"
 }
