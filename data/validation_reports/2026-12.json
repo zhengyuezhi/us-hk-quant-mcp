@@ -1,0 +1,253 @@
+{
+  "generated_at_utc": "2026-12-30 15:10 UTC",
+  "universe_count": 17,
+  "universe_tickers": [
+    "0700.HK",
+    "0981.HK",
+    "1211.HK",
+    "1810.HK",
+    "3033.HK",
+    "3690.HK",
+    "9988.HK",
+    "AAPL",
+    "AMD",
+    "AMZN",
+    "AVGO",
+    "GOOGL",
+    "META",
+    "MSFT",
+    "NVDA",
+    "QQQ",
+    "TSLA"
+  ],
+  "cost_model": {
+    "us_roundtrip_pct": 0.1,
+    "hk_roundtrip_pct": 0.4
+  },
+  "score_bucket_monotonicity_oos": [
+    {
+      "分桶": "1_强空[-100,-40]",
+      "样本数": 1404,
+      "T+3均净收益%": -0.101,
+      "T+5均净收益%": -0.009,
+      "T+5胜率%": 48.6,
+      "T+10均净收益%": -0.283,
+      "T+20均净收益%": -0.863,
+      "T+20胜率%": 39.5
+    },
+    {
+      "分桶": "2_偏空(-40,-20]",
+      "样本数": 532,
+      "T+3均净收益%": -0.492,
+      "T+5均净收益%": -0.508,
+      "T+5胜率%": 40.4,
+      "T+10均净收益%": -0.472,
+      "T+20均净收益%": 0.154,
+      "T+20胜率%": 39.7
+    },
+    {
+      "分桶": "3_震荡(-20,+20]",
+      "样本数": 968,
+      "T+3均净收益%": -0.38,
+      "T+5均净收益%": -0.535,
+      "T+5胜率%": 39.4,
+      "T+10均净收益%": -0.635,
+      "T+20均净收益%": -0.28,
+      "T+20胜率%": 38.3
+    },
+    {
+      "分桶": "4_偏多(+20,+42]",
+      "样本数": 630,
+      "T+3均净收益%": -0.465,
+      "T+5均净收益%": -0.521,
+      "T+5胜率%": 42.4,
+      "T+10均净收益%": -0.425,
+      "T+20均净收益%": -1.679,
+      "T+20胜率%": 36.0
+    },
+    {
+      "分桶": "5_强多(+42,+100]",
+      "样本数": 637,
+      "T+3均净收益%": -0.598,
+      "T+5均净收益%": -0.853,
+      "T+5胜率%": 43.2,
+      "T+10均净收益%": -1.302,
+      "T+20均净收益%": -2.808,
+      "T+20胜率%": 31.1
+    }
+  ],
+  "horizons": {
+    "short_term": {
+      "horizon": "short_term",
+      "horizon_cn": "短期快进快出 (2–8天)",
+      "train_period": "2022-03-24 ~ 2025-12-29",
+      "oos_period": "2026-01-07 ~ 2026-12-30",
+      "selected_params": {
+        "horizon": "short_term",
+        "entry_score_min": 25.0,
+        "stop_atr_mult": 2.0,
+        "tp1_r_mult": 2.0,
+        "max_hold_days": 8,
+        "use_market_gate": true,
+        "use_tiered_exit": true,
+        "require_adx_min": 15.0
+      },
+      "train_metrics": {
+        "label": "short_term",
+        "total_trades": 760,
+        "signal_days": 333,
+        "trade_win_rate_pct": 45.39,
+        "signal_day_win_rate_pct": 46.25,
+        "avg_net_ret_pct": 0.695,
+        "profit_factor": 1.31,
+        "ann_return_pct": 19.14,
+        "max_drawdown_pct": -15.37,
+        "calmar_ratio": 1.25,
+        "avg_hold_days": 6.24,
+        "avg_exposure_pct": 70.8,
+        "h1_return_pct": 37.4,
+        "h2_return_pct": 43.0
+      },
+      "oos_metrics": {
+        "label": "short_term",
+        "total_trades": 128,
+        "signal_days": 61,
+        "trade_win_rate_pct": 33.59,
+        "signal_day_win_rate_pct": 26.23,
+        "avg_net_ret_pct": -1.061,
+        "profit_factor": 0.66,
+        "ann_return_pct": -7.95,
+        "max_drawdown_pct": -16.5,
+        "calmar_ratio": -0.48,
+        "avg_hold_days": 5.88,
+        "avg_exposure_pct": 48.9,
+        "h1_return_pct": 3.57,
+        "h2_return_pct": -11.12
+      },
+      "ablation_gate_off": {
+        "label": "short_term",
+        "total_trades": 195,
+        "signal_days": 123,
+        "trade_win_rate_pct": 30.77,
+        "signal_day_win_rate_pct": 30.89,
+        "avg_net_ret_pct": -1.052,
+        "profit_factor": 0.66,
+        "ann_return_pct": -20.69,
+        "max_drawdown_pct": -22.82,
+        "calmar_ratio": -0.91,
+        "avg_hold_days": 5.55,
+        "avg_exposure_pct": 69.7,
+        "h1_return_pct": -4.89,
+        "h2_return_pct": -16.61
+      },
+      "ablation_static_2r": {
+        "label": "short_term",
+        "total_trades": 129,
+        "signal_days": 64,
+        "trade_win_rate_pct": 37.98,
+        "signal_day_win_rate_pct": 34.38,
+        "avg_net_ret_pct": -1.329,
+        "profit_factor": 0.63,
+        "ann_return_pct": -10.93,
+        "max_drawdown_pct": -17.32,
+        "calmar_ratio": -0.63,
+        "avg_hold_days": 6.14,
+        "avg_exposure_pct": 50.5,
+        "h1_return_pct": 0.3,
+        "h2_return_pct": -11.19
+      },
+      "governance_passed": false,
+      "governance_reasons": [
+        "扣费后每笔均净收益 -1.061% 未达 > +0.25% 底线",
+        "盈亏比 0.66 低于 1.25 门槛",
+        "上下半年未全部为正（H1: +3.57% / H2: -11.12%）"
+      ]
+    },
+    "mid_long_term": {
+      "horizon": "mid_long_term",
+      "horizon_cn": "中长期波段主升 (15–50天)",
+      "train_period": "2022-03-24 ~ 2025-12-29",
+      "oos_period": "2026-01-07 ~ 2026-12-30",
+      "selected_params": {
+        "horizon": "mid_long_term",
+        "entry_score_min": 35.0,
+        "stop_atr_mult": 3.0,
+        "tp1_r_mult": 2.5,
+        "max_hold_days": 50,
+        "use_market_gate": true,
+        "use_tiered_exit": true,
+        "require_adx_min": 15.0
+      },
+      "train_metrics": {
+        "label": "mid_long_term",
+        "total_trades": 357,
+        "signal_days": 211,
+        "trade_win_rate_pct": 36.69,
+        "signal_day_win_rate_pct": 41.23,
+        "avg_net_ret_pct": 2.786,
+        "profit_factor": 2.12,
+        "ann_return_pct": 31.82,
+        "max_drawdown_pct": -10.14,
+        "calmar_ratio": 3.14,
+        "avg_hold_days": 16.73,
+        "avg_exposure_pct": 77.5,
+        "h1_return_pct": 70.57,
+        "h2_return_pct": 70.15
+      },
+      "oos_metrics": {
+        "label": "mid_long_term",
+        "total_trades": 83,
+        "signal_days": 58,
+        "trade_win_rate_pct": 16.87,
+        "signal_day_win_rate_pct": 15.52,
+        "avg_net_ret_pct": -1.535,
+        "profit_factor": 0.59,
+        "ann_return_pct": -12.54,
+        "max_drawdown_pct": -16.48,
+        "calmar_ratio": -0.76,
+        "avg_hold_days": 10.93,
+        "avg_exposure_pct": 55.9,
+        "h1_return_pct": 2.7,
+        "h2_return_pct": -14.84
+      },
+      "ablation_gate_off": {
+        "label": "mid_long_term",
+        "total_trades": 110,
+        "signal_days": 81,
+        "trade_win_rate_pct": 17.27,
+        "signal_day_win_rate_pct": 17.28,
+        "avg_net_ret_pct": -1.642,
+        "profit_factor": 0.58,
+        "ann_return_pct": -21.58,
+        "max_drawdown_pct": -22.68,
+        "calmar_ratio": -0.95,
+        "avg_hold_days": 10.64,
+        "avg_exposure_pct": 70.1,
+        "h1_return_pct": -2.66,
+        "h2_return_pct": -19.44
+      },
+      "ablation_static_2r": {
+        "label": "mid_long_term",
+        "total_trades": 69,
+        "signal_days": 46,
+        "trade_win_rate_pct": 24.64,
+        "signal_day_win_rate_pct": 23.91,
+        "avg_net_ret_pct": -4.099,
+        "profit_factor": 0.44,
+        "ann_return_pct": -18.64,
+        "max_drawdown_pct": -18.64,
+        "calmar_ratio": -1.0,
+        "avg_hold_days": 22.8,
+        "avg_exposure_pct": 71.8,
+        "h1_return_pct": -7.1,
+        "h2_return_pct": -12.42
+      },
+      "governance_passed": false,
+      "governance_reasons": [
+        "扣费后每笔均净收益 -1.535% 未达 > +0.25% 底线",
+        "盈亏比 0.59 低于 1.25 门槛",
+        "上下半年未全部为正（H1: +2.70% / H2: -14.84%）"
+      ]
+    }
+  }
+}

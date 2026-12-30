@@ -49,5 +49,7 @@
       "calibrated_weight": 0.15,
       "status": "⚪ 样本不足 (0/20)，沿用先验"
     }
-  }
+  },
+  "horizon_profiles": {},
+  "last_oos_audit_utc": "2026-12-30 15:10 UTC"
 }
