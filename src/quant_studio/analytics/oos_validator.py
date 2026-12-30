@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import logging
 from typing import Any
+import zlib
 
 import numpy as np
 import pandas as pd
@@ -21,7 +22,7 @@ COST_HK_ROUNDTRIP = 0.0040   # 港股往返 0.40%
 @dataclass(frozen=True)
 class StrategyParamSet:
     horizon: str                       # "short_term" | "mid_long_term"
-    entry_score_min: float             # 入场融合/方向分门槛
+    entry_score_min: float             # 入场融合/方向分下限
     stop_atr_mult: float               # 初始止损 ATR 倍数
     tp1_r_mult: float                  # 第一止盈 R 倍数
     max_hold_days: int                 # 时间止损（最长持仓交易日）
@@ -31,6 +32,7 @@ class StrategyParamSet:
     use_pullback_filter: bool = False  # True=禁止脉冲追高（要求回踩均线区间）
     max_ema20_dist_pct: float = 3.0    # 允许偏离 EMA20 的上限(%)
     max_entry_rsi: float = 64.0        # 允许入场 RSI 上限
+    entry_score_max: float = 100.0     # 入场分数上限（如设为 45.0 过滤强多追高区）
 
 
 @dataclass
@@ -79,6 +81,7 @@ class HorizonValidationResult:
     ablation_static_2r: dict[str, Any]
     ablation_pullback_only: dict[str, Any]
     ablation_no_pullback: dict[str, Any]
+    ablation_score_capped_45: dict[str, Any]
     oos_by_market: dict[str, dict[str, Any]]
     governance_passed: bool
     governance_reasons: list[str] = field(default_factory=list)
@@ -96,7 +99,7 @@ def _strip_tz_index(df: pd.DataFrame) -> pd.DataFrame:
 def _compute_point_in_time_features(df: pd.DataFrame) -> pd.DataFrame:
     """
     纯历史逐日无前视特征计算（严格只用 <= t 日数据）。
-    针对 2026 OOS 分桶倒挂修正：加强偏离 EMA20 的分级追高扣分并收紧 RSI 超买区间。
+    加强偏离 EMA20 的分级追高扣分并收紧 RSI 超买区间。
     """
     out = _strip_tz_index(df).copy()
     if "Close" not in out.columns:
@@ -291,15 +294,16 @@ def simulate_portfolio_trades(
     max_concurrent_positions: int = 6,
 ) -> tuple[list[TradeRecord], BacktestMetrics]:
     """
-    修复后的严格 T+1 开盘成交模拟：
-    1. 含费保本位：entry_px * (1 + cost_rt + 0.001)，覆盖美股 0.10% / 港股 0.40% 往返摩擦；
-    2. 同根 K 线优先判定止损（悲观撮合），收盘达 +1R 后才上移保本位供次日生效；
-    3. 中长期轨道 EMA20 退出增加 8 个交易日冷却期，避免入场初期正常回踩被洗出；
-    4. 支持回踩低吸过滤，避免脉冲偏离均线追高。
+    严格 T+1 开盘成交模拟：
+    1. 支持入场分数区间 [entry_score_min, entry_score_max]（过滤强多过热追高区）；
+    2. 含费保本位：entry_px * (1 + cost_rt + 0.001)，覆盖美股 0.10% / 港股 0.40% 往返摩擦；
+    3. 同根 K 线优先判定止损（悲观撮合），收盘达 +1R 后才上移保本位供次日生效；
+    4. 中长期轨道 EMA20 退出增加 8 个交易日冷却期，避免入场初期正常回踩被洗出；
+    5. 组合层采用原子抢槽 + 逐日真实收盘盯市，返回实际入槽成交的交易列表与组合指标。
     """
     score_col = "signal_score" if params.horizon == "short_term" else "mid_long_score"
     min_bars_before_trend_exit = 2 if params.horizon == "short_term" else 8
-    trades: list[TradeRecord] = []
+    raw_trades: list[TradeRecord] = []
 
     all_dates = sorted(
         {
@@ -352,7 +356,12 @@ def simulate_portfolio_trades(
                 rsi_val = float(row["rsi14"])
                 pullback_ok = (-2.5 <= dist_pct <= params.max_ema20_dist_pct) and (rsi_val <= params.max_entry_rsi)
 
-            if gate_ok and pullback_ok and sc >= params.entry_score_min and adx >= params.require_adx_min:
+            if (
+                gate_ok
+                and pullback_ok
+                and (params.entry_score_min <= sc <= params.entry_score_max)
+                and adx >= params.require_adx_min
+            ):
                 entry_idx = i + 1
                 entry_dt = idx_list[entry_idx]
                 entry_px = float(sub.iloc[entry_idx]["Open"])
@@ -432,7 +441,7 @@ def simulate_portfolio_trades(
                 gross_ret = (0.5 * realized_half_ret + 0.5 * rem_ret) if half_taken else rem_ret
                 net_ret = gross_ret - cost_rt
 
-                trades.append(
+                raw_trades.append(
                     TradeRecord(
                         ticker=tk,
                         market=mkt,
@@ -451,13 +460,14 @@ def simulate_portfolio_trades(
             else:
                 i += 1
 
-    metrics = _aggregate_trade_metrics(
-        trades,
+    exec_trades, metrics = _aggregate_trade_metrics(
+        raw_trades,
         all_dates=all_dates,
         label=params.horizon,
         max_slots=max_concurrent_positions,
+        feature_map=feature_map,
     )
-    return trades, metrics
+    return exec_trades, metrics
 
 
 def _aggregate_trade_metrics(
@@ -466,48 +476,97 @@ def _aggregate_trade_metrics(
     all_dates: list[pd.Timestamp],
     label: str,
     max_slots: int = 6,
-) -> BacktestMetrics:
+    feature_map: dict[str, pd.DataFrame] | None = None,
+) -> tuple[list[TradeRecord], BacktestMetrics]:
+    """
+    真实组合净值合成（修复旧版槽位偏误与收益均摊失真）：
+    1. 原子抢槽：在 entry_date 判定可用槽位，未满则整笔成交、满槽则整笔跳过；
+    2. 公平确定性排队：同一开仓日用 zlib.crc32 散列排队（消除 0xxx.HK 字母序霸占槽位）；
+    3. 逐日真实盯市：按每日真实 Close 计算组合日收益与最大回撤，离场日精准对齐真实净收益。
+    """
+    empty_m = BacktestMetrics(
+        label=label, total_trades=0, signal_days=0,
+        trade_win_rate_pct=0.0, signal_day_win_rate_pct=0.0,
+        avg_net_ret_pct=0.0, profit_factor=0.0, ann_return_pct=0.0,
+        max_drawdown_pct=0.0, calmar_ratio=0.0, avg_hold_days=0.0,
+        avg_exposure_pct=0.0, h1_return_pct=0.0, h2_return_pct=0.0,
+    )
     if not trades or not all_dates:
-        return BacktestMetrics(
-            label=label, total_trades=0, signal_days=0,
-            trade_win_rate_pct=0.0, signal_day_win_rate_pct=0.0,
-            avg_net_ret_pct=0.0, profit_factor=0.0, ann_return_pct=0.0,
-            max_drawdown_pct=0.0, calmar_ratio=0.0, avg_hold_days=0.0,
-            avg_exposure_pct=0.0, h1_return_pct=0.0, h2_return_pct=0.0,
-        )
+        return [], empty_m
 
-    rets = np.array([t.net_ret_pct / 100.0 for t in trades], dtype=float)
+    date_index = pd.DatetimeIndex(all_dates)
+    date_strs = [d.strftime("%Y-%m-%d") for d in all_dates]
+    n_days = len(date_strs)
+    slots = max(int(max_slots), 1)
+
+    # 按 (entry_date, 确定性散列) 排序，彻底消除 0xxx.HK 按字母序长期霸占槽位
+    ordered = sorted(
+        trades,
+        key=lambda x: (x.entry_date, zlib.crc32(f"{x.entry_date}:{x.ticker}".encode("utf-8"))),
+    )
+
+    # 1. 原子槽位分配（按 entry_date 递增处理，确保整个持仓期 active_counts 均 <= slots）
+    active_counts = np.zeros(n_days, dtype=int)
+    accepted: list[tuple[TradeRecord, int, int]] = []
+    for t in ordered:
+        s_idx = bisect_left(date_strs, t.entry_date)
+        e_idx = bisect_right(date_strs, t.exit_date)
+        if s_idx >= e_idx or s_idx >= n_days:
+            continue
+        if active_counts[s_idx] < slots:
+            active_counts[s_idx:e_idx] += 1
+            accepted.append((t, s_idx, e_idx))
+
+    if not accepted:
+        return [], empty_m
+
+    # 2. 基于实际入槽成交的交易计算单笔统计，保证与组合净值 100% 同口径
+    exec_trades = [x[0] for x in accepted]
+    rets = np.array([t.net_ret_pct / 100.0 for t in exec_trades], dtype=float)
     wins = rets[rets > 0]
     losses = rets[rets < 0]
     trade_wr = float(len(wins) / len(rets) * 100.0)
     avg_net = float(rets.mean() * 100.0)
     pf = float(wins.sum() / abs(losses.sum())) if len(losses) > 0 and abs(losses.sum()) > 1e-9 else (3.0 if len(wins) > 0 else 0.0)
 
-    # 按信号日口径统计胜率（防单日扎堆假象）
     day_groups: dict[str, list[float]] = {}
-    for t in trades:
+    for t in exec_trades:
         day_groups.setdefault(t.signal_date, []).append(t.net_ret_pct)
     sig_days = len(day_groups)
     sig_day_wins = sum(1 for vals in day_groups.values() if float(np.mean(vals)) > 0)
     sig_day_wr = float(sig_day_wins / max(sig_days, 1) * 100.0)
 
-    # 按时间顺序分配槽位并合成组合逐日净值曲线（单槽位权重 1 / max_slots）
-    date_strs = [d.strftime("%Y-%m-%d") for d in all_dates]
-    n_days = len(date_strs)
-    pnl_arr = np.zeros(n_days, dtype=float)
-    active_arr = np.zeros(n_days, dtype=float)
-    slots = max(int(max_slots), 1)
+    # 预对齐入槽标的的收盘价数组（加速逐日盯市计算）
+    aligned_closes: dict[str, np.ndarray] = {}
+    if feature_map:
+        needed_tickers = {t.ticker for t in exec_trades}
+        for tk in needed_tickers:
+            df_tk = feature_map.get(tk)
+            if df_tk is not None and not df_tk.empty:
+                aligned_closes[tk] = df_tk["Close"].reindex(date_index).ffill().to_numpy(dtype=float)
 
-    for t in sorted(trades, key=lambda x: (x.entry_date, x.ticker)):
-        s_idx = bisect_left(date_strs, t.entry_date)
-        e_idx = bisect_right(date_strs, t.exit_date)
-        if s_idx >= e_idx:
-            continue
-        per_day_r = (t.net_ret_pct / 100.0) / (e_idx - s_idx)
-        for k in range(s_idx, e_idx):
-            if active_arr[k] < slots:
-                active_arr[k] += 1.0
-                pnl_arr[k] += per_day_r / slots
+    # 3. 逐日真实盯市合成组合日收益（含 TP1 锁利与摩擦成本的精确离场对齐）
+    pnl_arr = np.zeros(n_days, dtype=float)
+    for t, s_idx, e_idx in accepted:
+        true_factor = max(1e-6, 1.0 + t.net_ret_pct / 100.0)
+        close_arr = aligned_closes.get(t.ticker)
+        if close_arr is not None and (e_idx - s_idx) >= 2:
+            prev_px = t.entry_px
+            cum_factor = 1.0
+            for k in range(s_idx, e_idx - 1):
+                cur_px = float(close_arr[k])
+                if not np.isfinite(cur_px) or cur_px <= 0:
+                    cur_px = prev_px
+                day_r = cur_px / max(prev_px, 1e-6) - 1.0
+                pnl_arr[k] += day_r / slots
+                cum_factor *= (1.0 + day_r)
+                prev_px = cur_px
+            # 离场日精确对齐整笔真实净收益（包含 TP1 半仓锁利与双边扣费）
+            last_day_r = true_factor / max(cum_factor, 1e-6) - 1.0
+            pnl_arr[e_idx - 1] += last_day_r / slots
+        else:
+            # 1 日短单或无明细行情时，在离场日直接确认真实净损益
+            pnl_arr[e_idx - 1] += (t.net_ret_pct / 100.0) / slots
 
     nav = pd.Series(np.cumprod(np.maximum(1.0 + pnl_arr, 1e-6)), index=date_strs)
     tot_ret = float(nav.iloc[-1] - 1.0)
@@ -521,12 +580,12 @@ def _aggregate_trade_metrics(
     h1_ret = float((nav.iloc[mid] / nav.iloc[0] - 1.0) * 100.0) if mid > 0 else 0.0
     h2_ret = float((nav.iloc[-1] / nav.iloc[mid] - 1.0) * 100.0) if mid > 0 and nav.iloc[mid] > 0 else 0.0
 
-    avg_hold = float(np.mean([t.hold_days for t in trades]))
-    avg_exp = float((active_arr / slots).mean() * 100.0)
+    avg_hold = float(np.mean([t.hold_days for t in exec_trades]))
+    avg_exp = float((np.minimum(active_counts, slots) / slots).mean() * 100.0)
 
-    return BacktestMetrics(
+    metrics = BacktestMetrics(
         label=label,
-        total_trades=len(trades),
+        total_trades=len(exec_trades),
         signal_days=sig_days,
         trade_win_rate_pct=round(trade_wr, 2),
         signal_day_win_rate_pct=round(sig_day_wr, 2),
@@ -540,6 +599,7 @@ def _aggregate_trade_metrics(
         h1_return_pct=round(h1_ret, 2),
         h2_return_pct=round(h2_ret, 2),
     )
+    return exec_trades, metrics
 
 
 def _split_trades_by_market(trades: list[TradeRecord]) -> dict[str, dict[str, Any]]:
@@ -650,7 +710,7 @@ def _select_plateau_winner(
     参数高原选择器：
     1. 先过滤掉交易/信号日不足或均收益<=0 的样本；
     2. 给每组参数计算综合稳健分（Calmar + 胜率 + 单笔期望 + 盈亏比）；
-    3. 按同入场模式下相邻参数平滑均值打分，压制孤立过拟合尖峰。
+    3. 按同入场模式（同 pullback 与同分数上限模式）相邻参数平滑均值打分，压制孤立过拟合尖峰。
     """
     valid = [c for c in candidates if c[1].signal_days >= min_signal_days and c[1].avg_net_ret_pct > 0]
     pool = valid if valid else candidates
@@ -672,10 +732,11 @@ def _select_plateau_winner(
             if idx == jdx:
                 continue
             same_pb = p.use_pullback_filter == q.use_pullback_filter
+            same_cap = p.entry_score_max == q.entry_score_max
             close_entry = abs(p.entry_score_min - q.entry_score_min) <= 15.0
             close_hold = abs(p.max_hold_days - q.max_hold_days) <= (3 if p.horizon == "short_term" else 20)
             close_sl = abs(p.stop_atr_mult - q.stop_atr_mult) <= 0.6
-            if same_pb and close_entry and close_hold and close_sl:
+            if same_pb and same_cap and close_entry and close_hold and close_sl:
                 nbrs.append(raw_scores[jdx])
         plateau_scores.append(0.60 * float(np.mean(nbrs)) + 0.40 * raw_scores[idx])
 
@@ -743,6 +804,7 @@ def run_dual_horizon_validation(
             StrategyParamSet(
                 horizon="short_term",
                 entry_score_min=es,
+                entry_score_max=cap,
                 stop_atr_mult=sl,
                 tp1_r_mult=tp1,
                 max_hold_days=mh,
@@ -750,7 +812,8 @@ def run_dual_horizon_validation(
                 use_tiered_exit=True,
                 use_pullback_filter=pb,
             )
-            for es in (25.0, 35.0, 45.0)
+            for es in (20.0, 30.0)
+            for cap in (45.0, 100.0)
             for sl in (1.5, 2.0)
             for tp1 in (1.5, 2.0)
             for mh in (3, 5, 8)
@@ -760,6 +823,7 @@ def run_dual_horizon_validation(
             StrategyParamSet(
                 horizon="mid_long_term",
                 entry_score_min=es,
+                entry_score_max=cap,
                 stop_atr_mult=sl,
                 tp1_r_mult=tp1,
                 max_hold_days=mh,
@@ -767,7 +831,8 @@ def run_dual_horizon_validation(
                 use_tiered_exit=True,
                 use_pullback_filter=pb,
             )
-            for es in (20.0, 35.0, 50.0)
+            for es in (20.0, 30.0)
+            for cap in (45.0, 100.0)
             for sl in (2.5, 3.0)
             for tp1 in (1.5, 2.5)
             for mh in (15, 30, 50)
@@ -787,7 +852,7 @@ def run_dual_horizon_validation(
         min_tr_days = 15 if h_key == "short_term" else 10
         best_p, best_tr_m = _select_plateau_winner(train_candidates, min_signal_days=min_tr_days)
 
-        # 严格锁死参数在样本外盲测
+        # 严格锁死参数在样本外盲测（oos_trades 为实际入槽成交的交易）
         oos_trades, oos_m = simulate_portfolio_trades(feature_map, gates, best_p, oos_start, oos_end)
 
         # A/B 消融实验 1：关闭大盘弱势门禁
@@ -805,6 +870,10 @@ def run_dual_horizon_validation(
         p_no_pullback = StrategyParamSet(**{**asdict(best_p), "use_pullback_filter": False})
         _, ab_no_pullback = simulate_portfolio_trades(feature_map, gates, p_no_pullback, oos_start, oos_end)
 
+        # A/B 消融实验 4：强制过滤 >45 分强多追高区（黄金区间 [entry_score_min, 45]）
+        p_cap_45 = StrategyParamSet(**{**asdict(best_p), "entry_score_max": 45.0})
+        _, ab_cap_45 = simulate_portfolio_trades(feature_map, gates, p_cap_45, oos_start, oos_end)
+
         passed, reasons = _check_governance_gate(h_key, oos_m)
         h_res = HorizonValidationResult(
             horizon=h_key,
@@ -818,6 +887,7 @@ def run_dual_horizon_validation(
             ablation_static_2r=asdict(ab_static),
             ablation_pullback_only=asdict(ab_pullback),
             ablation_no_pullback=asdict(ab_no_pullback),
+            ablation_score_capped_45=asdict(ab_cap_45),
             oos_by_market=_split_trades_by_market(oos_trades),
             governance_passed=passed,
             governance_reasons=reasons,
