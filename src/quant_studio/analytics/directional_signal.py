@@ -6,6 +6,8 @@ import pandas as pd
 import yfinance as yf
 
 from quant_studio.config.markets import normalize_ticker
+from quant_studio.config.leveraged_etfs import get_leveraged_spec, reconcile_etf_with_underlying
+from quant_studio.data.cn_free_feeds import fetch_realtime_quote, fetch_tencent_daily_ohlcv
 
 try:
     from quant_studio.data.cache import MarketDataService
