@@ -448,7 +448,14 @@ manual_tk = d_c2.text_input("或直接输入任意美港股代码", value=picked
 diagnose_btn = d_c3.button("🔍 深度诊断", type="primary", width="stretch")
 
 active_ticker = normalize_ticker(manual_tk or picked)
-should_render_detail = diagnose_btn or (active_ticker in scan_map)
+if diagnose_btn and active_ticker:
+    st.session_state["alpha_active_detail_ticker"] = active_ticker
+
+should_render_detail = (
+    diagnose_btn
+    or (active_ticker in scan_map)
+    or (bool(active_ticker) and st.session_state.get("alpha_active_detail_ticker") == active_ticker)
+)
 
 if should_render_detail:
     bust = _bump_realtime_bust(clear_cache=force_realtime) if diagnose_btn else int(st.session_state["realtime_bust_token"])
