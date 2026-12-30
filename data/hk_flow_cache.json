@@ -1,114 +1,114 @@
 {
-  "updated_at_utc": "2026-12-30 12:43:50",
+  "updated_at_utc": "2026-12-30 17:55:56",
   "as_of_date": "2026-12-30",
   "items": {
     "0700.HK": {
       "ticker": "0700.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 1367300,
-      "short_sell_turnover_hkd_m": 482.46,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 482.46M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "9988.HK": {
       "ticker": "9988.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 10211900,
-      "short_sell_turnover_hkd_m": 831.54,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 831.54M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "3690.HK": {
       "ticker": "3690.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 5082200,
-      "short_sell_turnover_hkd_m": 353.84,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 353.84M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "1810.HK": {
       "ticker": "1810.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 16579800,
-      "short_sell_turnover_hkd_m": 399.59,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 399.59M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "9618.HK": {
       "ticker": "9618.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 1257800,
-      "short_sell_turnover_hkd_m": 132.81,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 132.81M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "9888.HK": {
       "ticker": "9888.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 840350,
-      "short_sell_turnover_hkd_m": 49.24,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 49.24M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "9999.HK": {
       "ticker": "9999.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 764800,
-      "short_sell_turnover_hkd_m": 134.75,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 134.75M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "1024.HK": {
       "ticker": "1024.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 2927900,
-      "short_sell_turnover_hkd_m": 64.96,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 64.96M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0981.HK": {
       "ticker": "0981.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 2673000,
-      "short_sell_turnover_hkd_m": 112.59,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 112.59M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "2015.HK": {
       "ticker": "2015.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 925300,
-      "short_sell_turnover_hkd_m": 44.15,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 44.15M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "9868.HK": {
       "ticker": "9868.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 1681400,
-      "short_sell_turnover_hkd_m": 62.43,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 62.43M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "9866.HK": {
       "ticker": "9866.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 866190,
-      "short_sell_turnover_hkd_m": 17.39,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 17.39M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0268.HK": {
       "ticker": "0268.HK",
@@ -122,119 +122,119 @@
     "0285.HK": {
       "ticker": "0285.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 347000,
-      "short_sell_turnover_hkd_m": 6.16,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 6.16M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "2382.HK": {
       "ticker": "2382.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 357800,
-      "short_sell_turnover_hkd_m": 23.88,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 23.88M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0005.HK": {
       "ticker": "0005.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 2967600,
-      "short_sell_turnover_hkd_m": 364.85,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 364.85M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0939.HK": {
       "ticker": "0939.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 16764000,
-      "short_sell_turnover_hkd_m": 177.78,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 177.78M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "1398.HK": {
       "ticker": "1398.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 19090000,
-      "short_sell_turnover_hkd_m": 154.04,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 154.04M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "3988.HK": {
       "ticker": "3988.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 23920000,
-      "short_sell_turnover_hkd_m": 147.25,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 147.25M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0941.HK": {
       "ticker": "0941.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 952000,
-      "short_sell_turnover_hkd_m": 76.41,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 76.41M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0883.HK": {
       "ticker": "0883.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 2563000,
-      "short_sell_turnover_hkd_m": 56.66,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 56.66M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0857.HK": {
       "ticker": "0857.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 5748000,
-      "short_sell_turnover_hkd_m": 57.6,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 57.6M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "1088.HK": {
       "ticker": "1088.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 1305500,
-      "short_sell_turnover_hkd_m": 55.9,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 55.9M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0002.HK": {
       "ticker": "0002.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 162000,
-      "short_sell_turnover_hkd_m": 12.57,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 12.57M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0006.HK": {
       "ticker": "0006.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 163500,
-      "short_sell_turnover_hkd_m": 10.65,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 10.65M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "2388.HK": {
       "ticker": "2388.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 945000,
-      "short_sell_turnover_hkd_m": 42.6,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 42.6M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0011.HK": {
       "ticker": "0011.HK",
@@ -248,38 +248,38 @@
     "0388.HK": {
       "ticker": "0388.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 125500,
-      "short_sell_turnover_hkd_m": 44.93,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 44.93M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "1299.HK": {
       "ticker": "1299.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 470000,
-      "short_sell_turnover_hkd_m": 34.73,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 34.73M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "0728.HK": {
       "ticker": "0728.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 6428000,
-      "short_sell_turnover_hkd_m": 30.2,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 30.2M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     },
     "6166.HK": {
       "ticker": "6166.HK",
       "as_of_date": "2026-12-30",
-      "short_sell_shares": 516100,
-      "short_sell_turnover_hkd_m": 24.82,
+      "short_sell_shares": null,
+      "short_sell_turnover_hkd_m": null,
       "southbound_hold_ratio_pct": null,
       "southbound_5d_chg_pct": null,
-      "signal_note": "当日沽空额 24.82M HKD"
+      "signal_note": "当日未进入港交所沽空名单或非港股通标的"
     }
   }
 }
