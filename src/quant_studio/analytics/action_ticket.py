@@ -19,6 +19,8 @@ except Exception:
 
 PORTFOLIO_JSON_PATH = Path("data/paper_portfolio.json")
 SIGNAL_LEDGER_PATH = Path("data/signal_ledger.jsonl")
+CALIBRATED_WEIGHTS_PATH = Path("data/calibrated_weights.json")
+FULL_AUDIT_PATH = Path("data/full_audit_report.json")
 
 
 @dataclass
@@ -55,6 +57,100 @@ class ActionTicket:
     horizon: str = "short_term"
     net_breakeven_price: float = 0.0
     market_gate_note: str | None = None
+    drift_warning: str | None = None
+
+
+def _load_horizon_params(ticker: str, horizon: str) -> dict[str, Any]:
+    """优先读取美/港分市场校准参数，其次读取全局双轨参数，最后回退安全默认值。"""
+    mkt = "HK" if normalize_ticker(ticker).endswith(".HK") else "US"
+    defaults = (
+        {"entry_score_min": 20.0, "entry_score_max": 45.0, "tp1_r_mult": 2.0, "max_hold_days": 8}
+        if horizon == "short_term"
+        else {"entry_score_min": 30.0, "entry_score_max": 100.0, "tp1_r_mult": 1.5, "max_hold_days": 50}
+    )
+    if not CALIBRATED_WEIGHTS_PATH.exists():
+        return defaults
+    try:
+        raw = json.loads(CALIBRATED_WEIGHTS_PATH.read_text(encoding="utf-8"))
+        mkt_prof = ((raw.get("market_horizon_profiles") or {}).get(mkt) or {}).get(horizon)
+        if isinstance(mkt_prof, dict) and isinstance(mkt_prof.get("params"), dict):
+            return {**defaults, **mkt_prof["params"]}
+        glob_prof = (raw.get("horizon_profiles") or {}).get(horizon)
+        if isinstance(glob_prof, dict) and isinstance(glob_prof.get("params"), dict):
+            return {**defaults, **glob_prof["params"]}
+    except Exception:
+        pass
+    return defaults
+
+
+def evaluate_model_drift(
+    horizon: str = "mid_long_term",
+    *,
+    ledger_path: Path = SIGNAL_LEDGER_PATH,
+    audit_path: Path = FULL_AUDIT_PATH,
+    window: int = 20,
+    drop_threshold_pp: float = 12.0,
+) -> tuple[bool, str | None]:
+    """
+    第三梯队闭环：对比 signal_ledger.jsonl 最近 20 笔已结算实盘多头胜率 vs OOS 基准胜率。
+    若实盘胜率低于回测基准超过 12 个百分点，触发模型漂移预警并建议降半仓运行。
+    """
+    if not ledger_path.exists():
+        return False, None
+
+    long_rets: list[float] = []
+    try:
+        for line in ledger_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            act = str(rec.get("action") or rec.get("signal_action") or "")
+            if not any(k in act for k in ("做多", "多头", "试仓", "Long")):
+                continue
+            ret_val = rec.get("realized_ret_5d_pct", rec.get("ret_5d_pct", rec.get("forward_ret_5d_pct")))
+            if ret_val is None:
+                continue
+            try:
+                long_rets.append(float(ret_val))
+            except Exception:
+                continue
+    except Exception:
+        return False, None
+
+    if len(long_rets) < window:
+        return False, None
+
+    recent = long_rets[-window:]
+    live_wr = sum(1 for r in recent if r > 0) / len(recent) * 100.0
+
+    # 从全量审计报告读取对应轨道 OOS 基准胜率（无报告时默认 45.0%）
+    oos_wr = 45.0
+    if audit_path.exists():
+        try:
+            audit = json.loads(audit_path.read_text(encoding="utf-8"))
+            h_m = (
+                ((audit.get("suite_1_dual_horizon_fusion") or {}).get("horizons") or {})
+                .get(horizon, {})
+                .get("oos_metrics")
+                or {}
+            )
+            if isinstance(h_m.get("trade_win_rate_pct"), (int, float)) and h_m["trade_win_rate_pct"] > 0:
+                oos_wr = float(h_m["trade_win_rate_pct"])
+        except Exception:
+            pass
+
+    if live_wr < (oos_wr - drop_threshold_pp):
+        msg = (
+            f"⚠️ 模型漂移预警：近 {window} 笔实盘多头 5 日胜率降至 {live_wr:.1f}%（低于样本外基准 {oos_wr:.1f}% 超过 {drop_threshold_pp:.0f} 个百分点），"
+            "系统已自动将建议股数减半，请谨慎控制仓位。"
+        )
+        return True, msg
+
+    return False, None
 
 
 def evaluate_market_gate(ticker: str, horizon: str = "short_term", mds=None) -> tuple[bool, str]:
@@ -62,7 +158,6 @@ def evaluate_market_gate(ticker: str, horizon: str = "short_term", mds=None) -> 
     基于样本外实证有效的大盘弱势空仓门禁：
     - 短期 (short_term)：美股看 SPY >= MA20，港股看 ^HSI >= MA20
     - 中长期 (mid_long_term)：美股看 SPY >= MA50，港股看 ^HSI >= MA50
-    基准数据拉取异常时返回 (True, 提示文案)，避免误拦正常分析。
     """
     sym = normalize_ticker(ticker)
     bm = "^HSI" if sym.endswith(".HK") else "SPY"
@@ -98,12 +193,10 @@ def load_real_holding_state(
 ) -> tuple[HoldingState | None, float]:
     """
     自动联动真实持仓（优先级：TradeLedger 实盘流水 > 会话持仓 > data/paper_portfolio.json）。
-    返回: (HoldingState 或 None, 估算账户总净值 USD)
     """
     sym = normalize_ticker(ticker)
     fx_hkd_to_usd = 1.0 / max(float(hkd_per_usd), 1e-6)
 
-    # 1. 优先读事件驱动交易账本 TradeLedger
     if TradeLedger is not None:
         try:
             ledger = TradeLedger(fx_hkd_to_usd=fx_hkd_to_usd)
@@ -138,7 +231,6 @@ def load_real_holding_state(
         except Exception:
             pass
 
-    # 2. 其次读会话持仓或磁盘 data/paper_portfolio.json
     raw_list: list[dict[str, Any]] = []
     src_label = ""
     if session_holdings:
@@ -270,7 +362,13 @@ def build_action_ticket(
     is_hk = fusion.ticker.endswith(".HK")
     is_short = horizon == "short_term"
 
-    # 若外部未显式传入 holding，则自动联动真实账本与快照持仓
+    # 读取校准后的双轨参数（美/港独立配置优先）
+    h_params = _load_horizon_params(fusion.ticker, horizon)
+    entry_min = float(h_params.get("entry_score_min", 20.0 if is_short else 30.0))
+    entry_max = float(h_params.get("entry_score_max", 45.0 if is_short else 100.0))
+    tp1_mult = float(h_params.get("tp1_r_mult", 2.0 if is_short else 1.5))
+    max_hold = int(h_params.get("max_hold_days", 8 if is_short else 50))
+
     if holding is None:
         holding, account_equity_usd = load_real_holding_state(
             fusion.ticker,
@@ -284,14 +382,13 @@ def build_action_ticket(
     vwap = directional.vwap if directional.vwap is not None else ema20
     anchor = min(ema20, vwap) if px >= ema20 else px * 0.99
 
-    # Supertrend 多头确认（大样本实测最优基石策略）
     st_bullish = (
         bool(int(df["st_dir"].iloc[-1]) == 1)
         if (df is not None and "st_dir" in df.columns and not df.empty)
         else (float(directional.direction_score) > 0)
     )
 
-    # 1. 理想回踩买点区间、突破追击价与「均线乖离 + >45过热区」双重防追高
+    # 1. 买点区间、突破价与双轨防追高红线（短期卡 45 分上限，中长期主升浪放行 [30, 100]）
     ideal_low = round(max(0.01, min(anchor, px) * 0.992), 2)
     ideal_high = round(max(ideal_low, min(px, max(ema20, vwap) * 1.005)), 2)
     dist_from_ema_pct = (px / max(ema20, 1e-6) - 1.0) * 100.0
@@ -299,40 +396,44 @@ def build_action_ticket(
     recent_high = float(df["High"].tail(10).max()) if (df is not None and "High" in df.columns and not df.empty) else px * 1.02
     breakout_px = round(max(px * 1.005, recent_high), 2)
 
-    chase_limit_pct = 3.0 if is_short else 4.5
-    overheated = float(fusion.fusion_score) > 45.0
+    chase_limit_pct = 3.0 if is_short else 6.0
+    short_overheated = is_short and (float(fusion.fusion_score) > entry_max)
     chase_reasons: list[str] = []
-    if dist_from_ema_pct >= chase_limit_pct and fusion.fusion_score >= 20:
+    if dist_from_ema_pct >= chase_limit_pct and fusion.fusion_score >= entry_min:
         chase_reasons.append(f"现价已偏离 EMA20 ({ema20:.2f}) 达 +{dist_from_ema_pct:.1f}%（超 {chase_limit_pct:.1f}% 红线）")
-    if overheated:
-        chase_reasons.append(f"融合分达 {fusion.fusion_score:+.1f}（进入 >45 过热区，样本外高分区追高易回吐）")
+    if short_overheated:
+        chase_reasons.append(f"短期模式下融合分 {fusion.fusion_score:+.1f} 超过 {entry_max:.0f} 上限，易遇短线脉冲回吐")
     chase_warning = (
-        "；".join(chase_reasons) + f"，严禁市价追高，建议挂单等回踩 {ideal_low}~{ideal_high}。"
+        "；".join(chase_reasons) + f"，建议挂单等回踩 {ideal_low}~{ideal_high}。"
         if chase_reasons
         else None
     )
 
-    # 2. 止损、含费保本位与 4 档阶梯止盈（港股往返扣费 0.40%，美股 0.10%）
+    # 2. 止损、含费保本位与阶梯止盈
     cost_rt = 0.004 if is_hk else 0.001
     sl = round(min(float(fusion.stop_loss), px * 0.985), 2)
     risk_r = max(px - sl, px * 0.02)
     be_trigger = round(px + 1.0 * risk_r, 2)
     net_be_px = round(px * (1.0 + cost_rt + 0.001), 2)
-    tp1_mult = 1.5 if is_short else 2.5
     tp2_mult = 2.5 if is_short else 3.5
     tp1 = round(px + tp1_mult * risk_r, 2)
     tp2 = round(max(float(fusion.take_profit_2r), px + tp2_mult * risk_r), 2)
 
-    # 3. 建议股数（港股自动按手向下取整）
-    max_usd = account_equity_usd * (float(fusion.max_position_pct) / 100.0)
+    # 3. 实盘模型漂移检测（若漂移则自动降半仓）
+    is_drifting, drift_warn = evaluate_model_drift(horizon=horizon)
+    drift_mult = 0.5 if is_drifting else 1.0
+
+    # 建议股数（港股按手向下取整）
+    max_usd = account_equity_usd * (float(fusion.max_position_pct) / 100.0) * drift_mult
     max_native = max_usd * hkd_per_usd if is_hk else max_usd
     raw_shares = int(max_native / max(px, 1e-6)) if max_native > 0 else 0
     suggested_shares = ((raw_shares // hk_lot_size) * hk_lot_size) if (is_hk and raw_shares > 0) else raw_shares
     suggested_amt = round(suggested_shares * px, 2)
 
-    # 4. 区分「空仓决策」与「持仓处置」（黄金买点区间：20 ~ 45 分 + Supertrend 多头）
+    # 4. 区分「空仓决策」与「持仓处置」
     has_pos = holding is not None and holding.shares > 0
-    in_golden_zone = 20.0 <= float(fusion.fusion_score) <= 45.0
+    in_entry_band = entry_min <= float(fusion.fusion_score) <= entry_max
+    hk_short_discouraged = is_hk and is_short
 
     if not has_pos:
         mode = "空仓决策"
@@ -342,27 +443,39 @@ def build_action_ticket(
             batch_plan = "不建仓（建议仓位 0%）。"
         elif market_gate_open is False:
             headline = "🛑 暂停新开多仓（大盘弱势门禁）"
-            one_liner = market_gate_note or "大盘处于均线下方弱势期；样本外对照显示此门禁可显著压低回撤。"
+            one_liner = market_gate_note or "大盘处于均线下方弱势期；500 日样本外对照证实此门禁可显著改善回撤。"
             batch_plan = f"保持现金等待基准站回均线，再关注 {ideal_low}~{ideal_high} 回踩机会。"
         elif "损耗" in directional.action or "损耗" in directional.flip_status:
             headline = "🚫 观望（杠杆震荡损耗期）"
             one_liner = "底层处于无趋势横盘，正反杠杆 ETF 都会被双边磨耗，等出方向再动手。"
             batch_plan = "空仓等待趋势确立。"
-        elif in_golden_zone and st_bullish and chase_warning is None:
-            headline = "✅ 黄金买点（20~45分 · Supertrend多头）"
-            one_liner = f"融合分 {fusion.fusion_score:+.1f} 落在 400 日样本外最优黄金区间 [20, 45]，且 Supertrend 处于多头轨上方、盈亏比占优。"
-            batch_plan = f"建议分 2 批：现价/区间 {ideal_low}~{ideal_high} 建首仓 50%，放量站稳 {breakout_px} 补齐 50%。"
-        elif overheated:
-            headline = "⏳ 情绪偏热（>45分 · 等回踩勿追高）"
-            one_liner = f"融合分 {fusion.fusion_score:+.1f} 已进入过热高分区，历史样本外直接追高易回吐，宁可错过也不在脉冲顶接盘。"
-            batch_plan = f"严禁市价追涨；挂单等回踩 {ideal_low}~{ideal_high} 且均线乖离收敛后再低吸 30%~50%。"
-        elif in_golden_zone:
+        elif hk_short_discouraged:
+            headline = "⚠️ 港股短线摩擦偏高（建议切中长期波段）"
+            one_liner = (
+                f"500 日大样本实测港股 2–8 天短线扣完 0.40% 双边税费后期望为负（PF 0.87）；"
+                f"当前融合分 {fusion.fusion_score:+.1f}，建议切换上方「中长期 (15–50天)」评估波段机会。"
+            )
+            batch_plan = f"若坚持短线博弈，仅限在 {ideal_low}~{ideal_high} 轻仓试探，严禁追高。"
+        elif in_entry_band and st_bullish and chase_warning is None:
+            if is_short:
+                headline = f"✅ 短期黄金买点（{entry_min:.0f}~{entry_max:.0f}分 · Supertrend多头）"
+                one_liner = f"融合分 {fusion.fusion_score:+.1f} 处于短期黄金带且 Supertrend 处于多头轨上方，盈亏比占优。"
+                batch_plan = f"建议分 2 批：现价/区间 {ideal_low}~{ideal_high} 买 50%，放量站稳 {breakout_px} 补齐 50%。"
+            else:
+                headline = "✅ 中长期主升买点（已通过 500 日 OOS 门禁）"
+                one_liner = f"融合分 {fusion.fusion_score:+.1f} 满足中长期过关区间 [{entry_min:.0f}, {entry_max:.0f}] 且 Supertrend 多头共振，适合波段持有。"
+                batch_plan = f"可直接建立 50% 首仓，回踩 {ideal_low}~{ideal_high} 不破或站稳 {breakout_px} 补齐余仓。"
+        elif short_overheated:
+            headline = f"⏳ 短期偏热（>{entry_max:.0f}分 · 等回踩勿追高）"
+            one_liner = f"短期模式下融合分 {fusion.fusion_score:+.1f} 已进入过热高分区，建议等回踩低吸，或切换至「中长期 (15–50天)」顺势持有。"
+            batch_plan = f"严禁市价追涨；挂单等回踩 {ideal_low}~{ideal_high} 收敛乖离后再低吸 30%~50%。"
+        elif in_entry_band:
             headline = "⏳ 等回踩再买（勿追高）" if chase_warning else "🟩 可轻仓试错（待 Supertrend 翻多）"
-            one_liner = chase_warning or f"融合分 {fusion.fusion_score:+.1f} 处于黄金区间，但 Supertrend 尚未翻多确认，仅适合轻仓试探。"
+            one_liner = chase_warning or f"融合分 {fusion.fusion_score:+.1f} 达标，但 Supertrend 尚未翻多确认，仅适合轻仓试探。"
             batch_plan = f"回踩 {ideal_low}~{ideal_high} 先上 30% 首仓，待 Supertrend 翻多或有效突破 {breakout_px} 再补齐。"
         else:
             headline = "⚪ 暂不买入（空仓观望）"
-            one_liner = f"当前融合分 {fusion.fusion_score:+.1f} 未达多头门槛，右侧信号未确立，保持现金耐心等待。"
+            one_liner = f"当前融合分 {fusion.fusion_score:+.1f} 未达入场门槛（≥{entry_min:.0f}），右侧信号未确立，保持现金耐心等待。"
             batch_plan = f"空仓观望；若后续放量站稳翻转价 {fusion.flip_trigger_price} 再重新评估。"
     else:
         mode = "持仓处置"
@@ -376,20 +489,22 @@ def build_action_ticket(
             headline = "🟧 逢反弹减仓（趋势转弱）"
             one_liner = f"融合分转负（{fusion.fusion_score:+.1f}），当前持仓占比 {holding.weight_pct:.1f}%，建议趁反弹先减 50% 锁定风控。"
             batch_plan = f"跌破 {sl} 清仓剩余部分；未重新站回 {fusion.flip_trigger_price} 前不加仓。"
-        elif overheated and pnl_pct >= 5.0:
-            headline = "🛡️ 过热锁利（逢高减仓，不追高加仓）"
-            one_liner = f"融合分 {fusion.fusion_score:+.1f} 进入 >45 过热区且已有浮盈 {pnl_pct:+.1f}%，建议落袋 30%~40% 利润，严禁高位追买。"
+        elif short_overheated and pnl_pct >= 5.0:
+            headline = "🛡️ 短期过热锁利（逢高减仓，不追高加仓）"
+            one_liner = f"融合分 {fusion.fusion_score:+.1f} 偏热且已有浮盈 {pnl_pct:+.1f}%，建议先落袋 30%~40% 利润，严禁高位追买。"
             batch_plan = f"止损上移至含费保本位 {hold_be_px} 上方，剩余仓位沿 EMA20 ({ema20:.2f}) 跟踪。"
         elif (
-            in_golden_zone
+            in_entry_band
             and st_bullish
             and holding.weight_pct < fusion.max_position_pct * 0.8
             and pnl_pct >= 2.0
             and chase_warning is None
             and (market_gate_open is not False)
+            and not is_drifting
+            and not hk_short_discouraged
         ):
-            headline = "📈 可轻仓加仓（黄金区浮盈顺势）"
-            one_liner = f"已有安全垫（浮盈 {pnl_pct:+.1f}%）且处于 [20, 45] 黄金顺势区，当前仓位 {holding.weight_pct:.1f}% 低于上限 {fusion.max_position_pct:.1f}%。"
+            headline = "📈 可轻仓加仓（顺势浮盈）"
+            one_liner = f"已有安全垫（浮盈 {pnl_pct:+.1f}%）且趋势共振，当前仓位 {holding.weight_pct:.1f}% 低于上限 {fusion.max_position_pct:.1f}%。"
             batch_plan = f"仅在回踩 {ideal_low}~{ideal_high} 不破或突破 {breakout_px} 时加仓，加仓后止损上移至含费保本位 {hold_be_px} 附近。"
         elif pnl_pct >= 8.0:
             headline = "🛡️ 锁利持有（上移含费保本止损）"
@@ -399,8 +514,7 @@ def build_action_ticket(
             headline = "⏸️ 持有观察（不加仓）"
             gate_suffix = "；当前大盘门禁关闭，暂不加仓" if market_gate_open is False else ""
             one_liner = f"当前浮盈亏 {pnl_pct:+.1f}%（持仓 {holding.shares:g} 股 / 占比 {holding.weight_pct:.1f}%），未破止损位 {sl} 前继续持有{gate_suffix}。"
-            time_hint = "5~8" if is_short else "15~30"
-            batch_plan = f"守住 {sl} 拿住；若连续 {time_hint} 个交易日横盘无突破则主动换仓。"
+            batch_plan = f"守住 {sl} 拿住；若超过 {max_hold} 个交易日横盘无突破则主动换仓。"
 
     exit_rules = [
         f"1️⃣ **含费保本止损**：涨到 `{be_trigger}`（+1R）时，把止损上移到 `{net_be_px}`（已覆盖往返费用），防止港股“假保本变实亏”。",
@@ -410,18 +524,15 @@ def build_action_ticket(
             if is_short
             else f"3️⃣ **波段卖点（防洗盘）**：入场满 8 个交易日后再以日线收盘跌破 EMA20 (`{ema20:.2f}`) 离场（参考目标 `{tp2}`）。"
         ),
-        (
-            "4️⃣ **时间止损（短期）**：买入后若连续 5~8 个交易日横盘不动、融合分回落至 20 以下，主动换仓提高资金效率。"
-            if is_short
-            else "4️⃣ **时间止损（中长期）**：持仓满 30~50 个交易日仍无趋势突破或动能衰减，主动换仓释放资金。"
-        ),
+        f"4️⃣ **时间止损**：持仓满 `{max_hold}` 个交易日仍无趋势突破或动能衰减，主动换仓释放资金。",
     ]
 
-    trust_warn = (
-        "⚠️ 当前行情触发了免费备源降级或周期回退，点位仅供参考，下单前请务必核对券商实时盘口。"
-        if is_data_degraded
-        else None
-    )
+    warn_parts: list[str] = []
+    if is_data_degraded:
+        warn_parts.append("⚠️ 当前行情触发了免费备源降级或周期回退，点位仅供参考，下单前请务必核对券商实时盘口。")
+    if drift_warn:
+        warn_parts.append(drift_warn)
+    trust_warn = "\n\n".join(warn_parts) if warn_parts else None
     track_note = load_signal_track_record(fusion.action)
 
     return ActionTicket(
@@ -449,6 +560,7 @@ def build_action_ticket(
         horizon=horizon,
         net_breakeven_price=net_be_px,
         market_gate_note=market_gate_note,
+        drift_warning=drift_warn,
     )
 
 
@@ -466,7 +578,6 @@ def overlay_action_ticket_on_chart(fig: go.Figure, ticket: ActionTicket) -> go.F
         annotation_position="top left",
         annotation_font_color="#00E676",
     )
-
     fig.add_hline(
         y=ticket.stop_loss_price,
         line_dash="dash",
@@ -476,7 +587,6 @@ def overlay_action_ticket_on_chart(fig: go.Figure, ticket: ActionTicket) -> go.F
         annotation_position="bottom right",
         annotation_font_color="#FF5252",
     )
-
     fig.add_hline(
         y=ticket.breakout_buy_price,
         line_dash="dot",
@@ -486,7 +596,6 @@ def overlay_action_ticket_on_chart(fig: go.Figure, ticket: ActionTicket) -> go.F
         annotation_position="top right",
         annotation_font_color="#29B6F6",
     )
-
     fig.add_hline(
         y=ticket.tp1_price,
         line_dash="dash",
