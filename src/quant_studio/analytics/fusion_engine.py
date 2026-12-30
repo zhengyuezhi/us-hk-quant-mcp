@@ -1,6 +1,12 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field
+import json
 import logging
 import math
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 
 from quant_studio.analytics.directional_signal import DirectionalReport, DirectionalSignalEngine
@@ -22,6 +28,7 @@ _FALLBACK_WEIGHTS: dict[str, float] = {
     "新闻舆情": 0.12,
     "港股筹码": 0.15,
 }
+_DEFAULT_CALIBRATED_PATH = Path("data/calibrated_weights.json")
 
 
 def _get_calibrated_base_weights() -> tuple[dict[str, float], bool]:
@@ -34,6 +41,29 @@ def _get_calibrated_base_weights() -> tuple[dict[str, float], bool]:
     except Exception as exc:
         logger.warning("Fallback to default fusion weights: %s", exc)
         return dict(_FALLBACK_WEIGHTS), False
+
+
+def _load_forecaster_calibration() -> dict[str, Any]:
+    """读取大样本 OOS 审计写回的 5 日预测校准配置（如 enable_in_fusion / brier_zero_weight_cutoff）。"""
+    path = _DEFAULT_CALIBRATED_PATH
+    try:
+        from quant_studio.analytics.signal_audit import CALIBRATED_WEIGHTS_PATH
+
+        path = CALIBRATED_WEIGHTS_PATH
+    except Exception:
+        pass
+
+    if not path.exists():
+        return {"enable_in_fusion": True, "brier_zero_weight_cutoff": 0.245}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        fc = raw.get("forecaster_calibration") or {}
+        return {
+            "enable_in_fusion": bool(fc.get("enable_in_fusion", True)),
+            "brier_zero_weight_cutoff": float(fc.get("brier_zero_weight_cutoff", 0.245)),
+        }
+    except Exception:
+        return {"enable_in_fusion": True, "brier_zero_weight_cutoff": 0.245}
 
 
 @dataclass
@@ -60,7 +90,7 @@ class FusedDecisionReport:
 
 
 class FusionSignalEngine:
-    """美港股多源正交融合引擎：自动加载实盘校准权重，含缺源重归一化、跨源分歧惩罚与避雷熔断。"""
+    """美港股多源正交融合引擎：自动加载实盘校准与 OOS 治理开关，含缺源重归一化、跨源分歧惩罚与避雷熔断。"""
 
     def __init__(self) -> None:
         self.dir_engine = DirectionalSignalEngine()
@@ -102,10 +132,13 @@ class FusionSignalEngine:
         sym = normalize_ticker(ticker)
         is_hk = sym.endswith(".HK")
         cal_w, using_calibrated = _get_calibrated_base_weights()
+        fc_cal = _load_forecaster_calibration()
+        fc_enabled = bool(fc_cal.get("enable_in_fusion", True))
+        brier_cutoff = float(fc_cal.get("brier_zero_weight_cutoff", 0.245))
 
         flags: list[str] = []
         if using_calibrated:
-            flags.append("🎯 已加载实盘 T+5 RankIC 自适应校准权重")
+            flags.append("🎯 已加载实盘校准与 OOS 治理配置")
 
         # 0. 宏观与地缘/政治面（支持外部批量扫描复用，避免重复请求）
         regime = regime_report if regime_report is not None else MarketRegimeAnalyzer().evaluate()
@@ -154,21 +187,36 @@ class FusionSignalEngine:
         else:
             trend_score = daily_rep.direction_score
 
-        dim_scores: dict[str, float] = {"趋势与多周期": round(float(np.clip(trend_score, -100.0, 100.0)), 1)}
-        raw_weights: dict[str, float] = {"趋势与多周期": float(cal_w.get("趋势与多周期", 0.40))}
-
-        # 2. 维度二：样本外校准 5 日概率漂移（按 Brier 可靠性动态缩放权重）
+        w_trend_base = float(cal_w.get("趋势与多周期", 0.40))
         w_fc_base = float(cal_w.get("5日概率漂移", 0.22))
+
+        # 若全局 OOS 审计判定 5 日预测不融入打分，将 65% 的原配额让渡给实测最强的趋势维度
+        if not fc_enabled:
+            w_trend_eff = w_trend_base + w_fc_base * 0.65
+            w_fc_possible = 0.0
+            flags.append("🎯 依据大样本 OOS 审计，5日概率预测已自动降权至 0，权重已倾斜至趋势维度")
+        else:
+            w_trend_eff = w_trend_base
+            w_fc_possible = w_fc_base
+
+        dim_scores: dict[str, float] = {"趋势与多周期": round(float(np.clip(trend_score, -100.0, 100.0)), 1)}
+        raw_weights: dict[str, float] = {"趋势与多周期": w_trend_eff}
+
+        # 2. 维度二：样本外校准 5 日概率漂移（受 OOS 治理开关与单票 Brier 门禁双重约束）
         try:
             fc_rep = self.forecaster.forecast(sym, period="2y")
             fc_score = float(np.clip((fc_rep.prob_up_5d_pct - 50.0) * 2.0, -100.0, 100.0))
             rel_w = max(0.0, min(1.0, float(getattr(fc_rep, "reliability_weight", 1.0))))
+            brier_val = float(getattr(fc_rep, "brier_score", 0.25))
             dim_scores["5日概率漂移"] = round(fc_score, 1)
-            if rel_w > 0.05:
+
+            if not fc_enabled:
+                raw_weights["5日概率漂移"] = 0.0
+            elif rel_w > 0.05 and brier_val < brier_cutoff:
                 raw_weights["5日概率漂移"] = w_fc_base * rel_w
             else:
                 raw_weights["5日概率漂移"] = 0.0
-                flags.append(f"5日模型样本外校准偏弱 (Brier={fc_rep.brier_score})，已自动降权至 0")
+                flags.append(f"5日模型样本外校准偏弱 (Brier={brier_val:.3f} ≥ {brier_cutoff:.3f})，已自动降权至 0")
         except Exception as exc:
             logger.info("5d forecaster skipped for %s: %s", sym, exc)
 
@@ -220,13 +268,7 @@ class FusionSignalEngine:
                 logger.info("HK sentiment skipped for %s: %s", sym, exc)
 
         # ==================== 缺源重归一化 + 跨源分歧度惩罚 ====================
-        possible_w = (
-            float(cal_w.get("趋势与多周期", 0.40))
-            + w_fc_base
-            + w_fq_base
-            + w_nw_base
-            + (w_hk_base if is_hk else 0.0)
-        )
+        possible_w = w_trend_eff + w_fc_possible + w_fq_base + w_nw_base + (w_hk_base if is_hk else 0.0)
         active_sum = sum(w for w in raw_weights.values() if w > 0)
         data_coverage_pct = round(min(100.0, (active_sum / max(possible_w, 1e-6)) * 100.0), 1)
 
@@ -259,7 +301,7 @@ class FusionSignalEngine:
 
         macro_mult = max(0.25, min(1.0, float(regime.position_multiplier) * float(geo.position_haircut)))
 
-        # ==================== 避雷熔断与最终行动指令 ====================
+        # ==================== 避雷熔断与最终行动指令（对齐 [20, 45] 黄金买点区） ====================
         if hard_veto:
             fusion_score = round(min(fusion_score, -75.0), 1)
             action = "🚫 避雷熔断 (VETO)"
@@ -268,10 +310,11 @@ class FusionSignalEngine:
                 flags.insert(0, f"🚨 避雷熔断：{vr}")
             summary = f"触发重大负面事件避雷熔断，建议仓位强制归零（参考止损 {exec_rep.stop_loss}）。"
         else:
-            if fusion_score >= 42.0:
-                action = "🟢 强共振做多 (Strong Long)"
+            if fusion_score > 45.0:
+                action = "🟡 偏热多头/勿追高 (Overheated Long)"
+                flags.append(f"融合总分 {fusion_score:+.1f} 进入 >45 过热区，建议等回踩低吸并自动收紧追高仓位")
             elif fusion_score >= 20.0:
-                action = "🟩 偏多试仓 (Mild Long)"
+                action = "🟢 黄金多头 (Golden Long)"
             elif fusion_score <= -42.0:
                 action = "🔴 强共振防御/对冲 (Strong Short)"
             elif fusion_score <= -20.0:
@@ -280,8 +323,9 @@ class FusionSignalEngine:
                 action = "⚪ 震荡观望 (Neutral)"
 
             if fusion_score >= 20.0:
-                strength = min(1.0, max(0.35, fusion_score / 65.0))
-                raw_cap = base_single_cap_pct * macro_mult * (conviction_pct / 100.0) * strength
+                strength = min(1.0, max(0.40, fusion_score / 45.0))
+                overheat_haircut = 0.75 if fusion_score > 45.0 else 1.0
+                raw_cap = base_single_cap_pct * macro_mult * (conviction_pct / 100.0) * strength * overheat_haircut
                 max_pos_pct = round(float(np.clip(raw_cap, 1.0, base_single_cap_pct)), 1)
             else:
                 max_pos_pct = 0.0
