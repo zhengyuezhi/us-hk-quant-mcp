@@ -52,12 +52,12 @@
   },
   "horizon_profiles": {
     "mid_long_term": {
-      "updated_at_utc": "2026-12-30 16:11 UTC",
+      "updated_at_utc": "2026-12-30 16:29 UTC",
       "oos_period": "2025-01-21 ~ 2026-12-30",
       "params": {
         "horizon": "mid_long_term",
         "entry_score_min": 30.0,
-        "stop_atr_mult": 3.0,
+        "stop_atr_mult": 2.5,
         "tp1_r_mult": 1.5,
         "max_hold_days": 50,
         "use_market_gate": true,
@@ -71,35 +71,74 @@
       "oos_summary": {
         "label": "mid_long_term",
         "total_trades": 144,
-        "signal_days": 95,
-        "trade_win_rate_pct": 41.67,
-        "signal_day_win_rate_pct": 42.11,
-        "avg_net_ret_pct": 1.347,
-        "profit_factor": 1.48,
-        "ann_return_pct": 16.29,
-        "max_drawdown_pct": -21.59,
-        "calmar_ratio": 0.75,
-        "avg_hold_days": 16.19,
-        "avg_exposure_pct": 84.9,
-        "h1_return_pct": 0.91,
-        "h2_return_pct": 33.7
+        "signal_days": 96,
+        "trade_win_rate_pct": 44.44,
+        "signal_day_win_rate_pct": 42.71,
+        "avg_net_ret_pct": 1.575,
+        "profit_factor": 1.57,
+        "ann_return_pct": 19.62,
+        "max_drawdown_pct": -21.75,
+        "calmar_ratio": 0.9,
+        "avg_hold_days": 16.02,
+        "avg_exposure_pct": 84.2,
+        "h1_return_pct": 15.47,
+        "h2_return_pct": 23.57
       }
     }
   },
   "last_oos_audit_utc": "2026-12-30 15:10 UTC",
   "forecaster_calibration": {
-    "updated_at_utc": "2026-12-30 16:11 UTC",
+    "updated_at_utc": "2026-12-30 16:29 UTC",
     "sigma_scale": 1.0,
     "brier_zero_weight_cutoff": 0.235,
     "enable_in_fusion": false,
-    "oos_directional_accuracy_pct": 50.6,
-    "avg_brier_score": 0.2594,
-    "p10_p90_empirical_coverage_pct": 73.8
+    "oos_directional_accuracy_pct": 51.0,
+    "avg_brier_score": 0.2591,
+    "p10_p90_empirical_coverage_pct": 73.64
   },
   "strategy_whitelist": [
     "MA_Cross(10/30)",
     "Supertrend(10,3)",
     "Donchian_Breakout(20)"
   ],
-  "last_full_audit_utc": "2026-12-30 16:11 UTC"
+  "last_full_audit_utc": "2026-12-30 16:29 UTC",
+  "market_horizon_profiles": {
+    "US": {
+      "mid_long_term": {
+        "updated_at_utc": "2026-12-30 16:38 UTC",
+        "oos_period": "2025-01-02 ~ 2026-12-30",
+        "params": {
+          "horizon": "mid_long_term",
+          "entry_score_min": 30.0,
+          "stop_atr_mult": 2.5,
+          "tp1_r_mult": 2.5,
+          "max_hold_days": 50,
+          "use_market_gate": true,
+          "use_tiered_exit": true,
+          "require_adx_min": 15.0,
+          "use_pullback_filter": false,
+          "max_ema20_dist_pct": 3.0,
+          "max_entry_rsi": 64.0,
+          "entry_score_max": 100.0
+        },
+        "oos_summary": {
+          "label": "mid_long_term",
+          "total_trades": 138,
+          "signal_days": 80,
+          "trade_win_rate_pct": 39.86,
+          "signal_day_win_rate_pct": 36.25,
+          "avg_net_ret_pct": 1.218,
+          "profit_factor": 1.42,
+          "ann_return_pct": 12.29,
+          "max_drawdown_pct": -14.03,
+          "calmar_ratio": 0.88,
+          "avg_hold_days": 15.43,
+          "avg_exposure_pct": 75.6,
+          "h1_return_pct": 17.08,
+          "h2_return_pct": 7.48
+        }
+      }
+    },
+    "HK": {}
+  }
 }
