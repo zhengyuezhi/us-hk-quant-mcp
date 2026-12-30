@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -13,11 +16,56 @@ from quant_studio.ui.shared_cache import (
 )
 from quant_studio.ui.theme import inject_terminal_theme, render_page_header, style_terminal_chart
 
+try:
+    from quant_studio.data.cn_free_feeds import fetch_jin10_macro_flash
+except Exception:
+    fetch_jin10_macro_flash = None  # type: ignore
+
 st.set_page_config(page_title="Quant Studio Pro · 宏观指挥舱", page_icon="🏛️", layout="wide")
 inject_terminal_theme()
 
 # 强门禁校验：放在数据拉取之前，未通过密码直接拦截，不消耗上游行情/宏观配额
 render_admin_gate(sidebar_key="home_admin_pwd", require_login=True)
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def _cached_jin10_flashes(limit: int = 8) -> list[dict]:
+    if fetch_jin10_macro_flash is None:
+        return []
+    try:
+        items = fetch_jin10_macro_flash(limit=limit, only_macro_relevant=True)
+        return [{"time": x.time, "content": x.content, "important": x.important} for x in items]
+    except Exception:
+        return []
+
+
+def _load_active_price_alerts() -> list[dict]:
+    path = Path("data/price_alerts.json")
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return []
+        rows = []
+        for sym, item in raw.items():
+            if not isinstance(item, dict) or not item.get("active", True):
+                continue
+            rows.append(
+                {
+                    "代码": sym,
+                    "模式": item.get("mode", ""),
+                    "理想买点区": f"{item.get('ideal_buy_low')} ~ {item.get('ideal_buy_high')}",
+                    "突破买点": item.get("breakout_buy_price"),
+                    "止损价": item.get("stop_loss_price"),
+                    "TP1 / TP2": f"{item.get('tp1_price')} / {item.get('tp2_price')}",
+                    "订阅时间": item.get("created_at", ""),
+                }
+            )
+        return rows
+    except Exception:
+        return []
+
 
 with st.spinner("正在加载全站共享宏观、无前视 HMM 与政策面缓存..."):
     regime = cached_market_regime()
@@ -80,9 +128,39 @@ r5.metric(
     delta_color="inverse",
 )
 
-st.info(f"**宏观融合研判**：{regime.summary}  |  {geo.summary}")
+# 直白操作基调 + 宏观融合研判
+if final_mult >= 0.80:
+    tone_msg = f"🟢 **今日直白基调（偏进攻 · 总仓位上限 {int(final_mult * 100)}%）**：大盘环境友好，可按终端交易执行单积极布局强共振多头标的。"
+elif final_mult >= 0.55:
+    tone_msg = f"🟡 **今日直白基调（均衡精选 · 总仓位上限 {int(final_mult * 100)}%）**：市场分化或波动抬头，只做回踩买点不追高，严守止损线。"
+else:
+    tone_msg = f"🔴 **今日直白基调（防御降仓 · 总仓位上限 {int(final_mult * 100)}%）**：宏观/波动风险偏高，优先减仓锁利或对冲，少开新仓。"
 
-# 2. 宽基指数表 + HMM 概率演化双栏布局
+st.info(f"{tone_msg}\n\n**宏观融合研判**：{regime.summary}  |  {geo.summary}")
+
+# 2. 金十宏观快讯 + 已订阅到价盯盘速览
+flashes = _cached_jin10_flashes(limit=8)
+alert_rows = _load_active_price_alerts()
+
+f_col, a_col = st.columns([1.25, 1.0])
+with f_col:
+    with st.expander(f"📰 实时宏观与美港股快讯（金十 · {len(flashes)} 条）", expanded=False):
+        if flashes:
+            for item in flashes:
+                prefix = "🔥 " if item["important"] else "• "
+                t_str = str(item["time"])[-8:] if item["time"] else ""
+                st.markdown(f"{prefix}`{t_str}` {item['content']}")
+        else:
+            st.caption("当前暂无可用宏观快讯（接口限流冷却或非活跃时段）。")
+
+with a_col:
+    with st.expander(f"🔔 已订阅飞书到价盯盘（{len(alert_rows)} 只标的）", expanded=False):
+        if alert_rows:
+            st.dataframe(pd.DataFrame(alert_rows), width="stretch", hide_index=True)
+        else:
+            st.caption("暂无订阅标的；前往「1 · Alpha Terminal」点击「🔔 订阅买卖点到飞书」即可开启自动盯盘。")
+
+# 3. 宽基指数表 + HMM 概率演化双栏布局
 left, right = st.columns([1.05, 1.35])
 
 with left:
@@ -142,7 +220,7 @@ with right:
 st.markdown("---")
 st.markdown("### 🧭 精简投研工作台导航（左侧边栏切换）")
 workbenches = [
-    ("1 · Alpha Terminal（统一投研终端）", "准实时融合排行 + 抱团聚类预警 + 双态多空翻转 K 线 + 5日概率锥 + 分桶归因与自动停机。"),
+    ("1 · Alpha Terminal（直白决策与融合终端）", "置顶交易执行单（空仓买点/持仓加减仓/4档止盈）+ 买卖点 K 线画线 + 一键飞书到价订阅 + 多源专业研报。"),
     ("2 · Strategy & Model Lab（策略与模型室）", "单票事件回测、Walk-Forward 防过拟合寻优、HRP 分层风险平价轮动与因子 RankIC 检验。"),
     ("3 · Portfolio & Alerts（持仓与风控）", "事件驱动净值账本、事前增量 VaR 模拟、极端危机压力测试、2×ATR 止损告警与飞书风控日报。"),
 ]
