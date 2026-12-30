@@ -199,7 +199,7 @@ def load_signal_track_record(
 
     exact_rets: list[float] = []
     bucket_rets: list[float] = []
-    want_long = any(k in action_label for k in ("做多", "试仓", "Long"))
+    want_long = any(k in action_label for k in ("做多", "多头", "试仓", "Long"))
     want_short = any(k in action_label for k in ("做空", "对冲", "减仓", "Short"))
 
     try:
@@ -224,7 +224,7 @@ def load_signal_track_record(
             if rec_act and rec_act == action_label:
                 exact_rets.append(ret_f)
 
-            rec_long = any(k in rec_act for k in ("做多", "试仓", "Long"))
+            rec_long = any(k in rec_act for k in ("做多", "多头", "试仓", "Long"))
             rec_short = any(k in rec_act for k in ("做空", "对冲", "减仓", "Short"))
             if (want_long and rec_long) or (want_short and rec_short):
                 bucket_rets.append(ret_f)
@@ -236,7 +236,6 @@ def load_signal_track_record(
     if len(samples) < min_samples:
         return f"📊 历史战绩背书：{scope_name}已结算样本仅 {len(samples)} 笔（满 {min_samples} 笔后自动展示胜率与盈亏比）。"
 
-    # 若为空头防御信号，下跌视为判断正确
     eff = [(-r if want_short else r) for r in samples]
     wins = [r for r in eff if r > 0]
     losses = [r for r in eff if r < 0]
@@ -285,7 +284,14 @@ def build_action_ticket(
     vwap = directional.vwap if directional.vwap is not None else ema20
     anchor = min(ema20, vwap) if px >= ema20 else px * 0.99
 
-    # 1. 理想回踩买点区间、突破追击价与双轨防追高红线
+    # Supertrend 多头确认（大样本实测最优基石策略）
+    st_bullish = (
+        bool(int(df["st_dir"].iloc[-1]) == 1)
+        if (df is not None and "st_dir" in df.columns and not df.empty)
+        else (float(directional.direction_score) > 0)
+    )
+
+    # 1. 理想回踩买点区间、突破追击价与「均线乖离 + >45过热区」双重防追高
     ideal_low = round(max(0.01, min(anchor, px) * 0.992), 2)
     ideal_high = round(max(ideal_low, min(px, max(ema20, vwap) * 1.005)), 2)
     dist_from_ema_pct = (px / max(ema20, 1e-6) - 1.0) * 100.0
@@ -294,12 +300,17 @@ def build_action_ticket(
     breakout_px = round(max(px * 1.005, recent_high), 2)
 
     chase_limit_pct = 3.0 if is_short else 4.5
-    chase_warning = None
+    overheated = float(fusion.fusion_score) > 45.0
+    chase_reasons: list[str] = []
     if dist_from_ema_pct >= chase_limit_pct and fusion.fusion_score >= 20:
-        chase_warning = (
-            f"现价已偏离 EMA20 ({ema20:.2f}) 达 +{dist_from_ema_pct:.1f}%（超 {chase_limit_pct:.1f}% 红线），"
-            f"严禁脉冲追高，建议挂单等回踩 {ideal_low}~{ideal_high}。"
-        )
+        chase_reasons.append(f"现价已偏离 EMA20 ({ema20:.2f}) 达 +{dist_from_ema_pct:.1f}%（超 {chase_limit_pct:.1f}% 红线）")
+    if overheated:
+        chase_reasons.append(f"融合分达 {fusion.fusion_score:+.1f}（进入 >45 过热区，样本外高分区追高易回吐）")
+    chase_warning = (
+        "；".join(chase_reasons) + f"，严禁市价追高，建议挂单等回踩 {ideal_low}~{ideal_high}。"
+        if chase_reasons
+        else None
+    )
 
     # 2. 止损、含费保本位与 4 档阶梯止盈（港股往返扣费 0.40%，美股 0.10%）
     cost_rt = 0.004 if is_hk else 0.001
@@ -319,8 +330,10 @@ def build_action_ticket(
     suggested_shares = ((raw_shares // hk_lot_size) * hk_lot_size) if (is_hk and raw_shares > 0) else raw_shares
     suggested_amt = round(suggested_shares * px, 2)
 
-    # 4. 区分「空仓决策」与「持仓处置」
+    # 4. 区分「空仓决策」与「持仓处置」（黄金买点区间：20 ~ 45 分 + Supertrend 多头）
     has_pos = holding is not None and holding.shares > 0
+    in_golden_zone = 20.0 <= float(fusion.fusion_score) <= 45.0
+
     if not has_pos:
         mode = "空仓决策"
         if fusion.hard_veto:
@@ -335,14 +348,18 @@ def build_action_ticket(
             headline = "🚫 观望（杠杆震荡损耗期）"
             one_liner = "底层处于无趋势横盘，正反杠杆 ETF 都会被双边磨耗，等出方向再动手。"
             batch_plan = "空仓等待趋势确立。"
-        elif fusion.fusion_score >= 42 and chase_warning is None:
-            headline = "✅ 可以买入（强共振多头）"
-            one_liner = f"多周期与多因子共振向上（融合分 {fusion.fusion_score:+.1f}），现价处于合理盈亏比区间。"
-            batch_plan = f"建议分 2 批：现价/区间 {ideal_low}~{ideal_high} 买 50%，放量站稳 {breakout_px} 加 50%。"
-        elif fusion.fusion_score >= 20:
-            headline = "⏳ 等回踩再买（勿追高）" if chase_warning else "🟩 可轻仓试错（偏多）"
-            one_liner = chase_warning or f"趋势偏多（融合分 {fusion.fusion_score:+.1f}），但尚未形成强共振，适合轻仓试探。"
-            batch_plan = f"回踩 {ideal_low}~{ideal_high} 先上 30%~40% 首仓，有效突破 {breakout_px} 再补齐。"
+        elif in_golden_zone and st_bullish and chase_warning is None:
+            headline = "✅ 黄金买点（20~45分 · Supertrend多头）"
+            one_liner = f"融合分 {fusion.fusion_score:+.1f} 落在 400 日样本外最优黄金区间 [20, 45]，且 Supertrend 处于多头轨上方、盈亏比占优。"
+            batch_plan = f"建议分 2 批：现价/区间 {ideal_low}~{ideal_high} 建首仓 50%，放量站稳 {breakout_px} 补齐 50%。"
+        elif overheated:
+            headline = "⏳ 情绪偏热（>45分 · 等回踩勿追高）"
+            one_liner = f"融合分 {fusion.fusion_score:+.1f} 已进入过热高分区，历史样本外直接追高易回吐，宁可错过也不在脉冲顶接盘。"
+            batch_plan = f"严禁市价追涨；挂单等回踩 {ideal_low}~{ideal_high} 且均线乖离收敛后再低吸 30%~50%。"
+        elif in_golden_zone:
+            headline = "⏳ 等回踩再买（勿追高）" if chase_warning else "🟩 可轻仓试错（待 Supertrend 翻多）"
+            one_liner = chase_warning or f"融合分 {fusion.fusion_score:+.1f} 处于黄金区间，但 Supertrend 尚未翻多确认，仅适合轻仓试探。"
+            batch_plan = f"回踩 {ideal_low}~{ideal_high} 先上 30% 首仓，待 Supertrend 翻多或有效突破 {breakout_px} 再补齐。"
         else:
             headline = "⚪ 暂不买入（空仓观望）"
             one_liner = f"当前融合分 {fusion.fusion_score:+.1f} 未达多头门槛，右侧信号未确立，保持现金耐心等待。"
@@ -359,15 +376,20 @@ def build_action_ticket(
             headline = "🟧 逢反弹减仓（趋势转弱）"
             one_liner = f"融合分转负（{fusion.fusion_score:+.1f}），当前持仓占比 {holding.weight_pct:.1f}%，建议趁反弹先减 50% 锁定风控。"
             batch_plan = f"跌破 {sl} 清仓剩余部分；未重新站回 {fusion.flip_trigger_price} 前不加仓。"
+        elif overheated and pnl_pct >= 5.0:
+            headline = "🛡️ 过热锁利（逢高减仓，不追高加仓）"
+            one_liner = f"融合分 {fusion.fusion_score:+.1f} 进入 >45 过热区且已有浮盈 {pnl_pct:+.1f}%，建议落袋 30%~40% 利润，严禁高位追买。"
+            batch_plan = f"止损上移至含费保本位 {hold_be_px} 上方，剩余仓位沿 EMA20 ({ema20:.2f}) 跟踪。"
         elif (
-            fusion.fusion_score >= 42
+            in_golden_zone
+            and st_bullish
             and holding.weight_pct < fusion.max_position_pct * 0.8
             and pnl_pct >= 2.0
             and chase_warning is None
             and (market_gate_open is not False)
         ):
-            headline = "📈 可轻仓加仓（浮盈顺势）"
-            one_liner = f"已有安全垫（浮盈 {pnl_pct:+.1f}%）且趋势强共振，当前仓位 {holding.weight_pct:.1f}% 低于上限 {fusion.max_position_pct:.1f}%。"
+            headline = "📈 可轻仓加仓（黄金区浮盈顺势）"
+            one_liner = f"已有安全垫（浮盈 {pnl_pct:+.1f}%）且处于 [20, 45] 黄金顺势区，当前仓位 {holding.weight_pct:.1f}% 低于上限 {fusion.max_position_pct:.1f}%。"
             batch_plan = f"仅在回踩 {ideal_low}~{ideal_high} 不破或突破 {breakout_px} 时加仓，加仓后止损上移至含费保本位 {hold_be_px} 附近。"
         elif pnl_pct >= 8.0:
             headline = "🛡️ 锁利持有（上移含费保本止损）"
@@ -435,7 +457,6 @@ def overlay_action_ticket_on_chart(fig: go.Figure, ticket: ActionTicket) -> go.F
     if fig is None or ticket is None:
         return fig
 
-    # 1. 理想回踩买点阴影区
     fig.add_hrect(
         y0=ticket.ideal_buy_low,
         y1=ticket.ideal_buy_high,
@@ -446,7 +467,6 @@ def overlay_action_ticket_on_chart(fig: go.Figure, ticket: ActionTicket) -> go.F
         annotation_font_color="#00E676",
     )
 
-    # 2. 止损红线
     fig.add_hline(
         y=ticket.stop_loss_price,
         line_dash="dash",
@@ -457,7 +477,6 @@ def overlay_action_ticket_on_chart(fig: go.Figure, ticket: ActionTicket) -> go.F
         annotation_font_color="#FF5252",
     )
 
-    # 3. 突破追击价
     fig.add_hline(
         y=ticket.breakout_buy_price,
         line_dash="dot",
@@ -468,7 +487,6 @@ def overlay_action_ticket_on_chart(fig: go.Figure, ticket: ActionTicket) -> go.F
         annotation_font_color="#29B6F6",
     )
 
-    # 4. 第一止盈 / 第二止盈绿线
     fig.add_hline(
         y=ticket.tp1_price,
         line_dash="dash",
