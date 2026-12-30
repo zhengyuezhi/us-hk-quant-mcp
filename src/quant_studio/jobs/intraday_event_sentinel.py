@@ -19,6 +19,7 @@ from quant_studio.config.market_calendar import MarketCalendar
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.data.watchlist import load_hk_watchlist
 from quant_studio.portfolio.trade_ledger import TradeLedger
+from quant_studio.ops.price_alerts import check_and_dispatch_price_alerts
 
 COOLDOWN_PATH = Path("data/alert_cooldown.json")
 COOLDOWN_SECONDS = int(os.getenv("QS_ALERT_COOLDOWN_SEC", str(4 * 3600)))
@@ -164,3 +165,4 @@ def run_intraday_sentinel(interval: str = "1h", force_run: bool = False) -> list
 
 if __name__ == "__main__":
     run_intraday_sentinel(interval=os.getenv("QS_SENTINEL_INTERVAL", "1h"))
+    check_and_dispatch_price_alerts()
