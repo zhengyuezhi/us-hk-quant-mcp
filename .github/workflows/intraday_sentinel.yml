@@ -5,18 +5,35 @@ on:
     # 工作日 30 分钟巡检（私有库若想省额度可改为 "0 2-8,14-21 * * 1-5"）
     - cron: "0,30 1-8,13-21 * * 1-5"
   workflow_dispatch:
+    inputs:
+      force_run:
+        description: "休市时是否强制执行一次巡检与到价测试"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 permissions:
   contents: write
 
+concurrency:
+  group: intraday-sentinel
+  cancel-in-progress: false
+
 jobs:
   sentinel:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -24,22 +41,15 @@ jobs:
             pip install -r requirements.txt
           fi
           pip install -e .
+
       - name: Run intraday sentinel
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
           QS_SENTINEL_INTERVAL: "1h"
+          QS_FORCE_RUN: ${{ inputs.force_run || 'false' }}
         run: python -m quant_studio.jobs.intraday_event_sentinel
-      - name: Commit cooldown state if changed
-        run: |
-          if [ -n "$(git status --porcelain data/alert_cooldown.json)" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add data/alert_cooldown.json
-            git commit -m "chore: update intraday alert cooldown state"
-            git pull --rebase --autostash origin main
-            git push
-          fi
+
       - name: Commit sentinel & price alert state if changed
         run: |
           FILES=""
