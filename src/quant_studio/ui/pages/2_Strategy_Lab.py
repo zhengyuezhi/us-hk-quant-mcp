@@ -1,3 +1,7 @@
+import json
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -21,11 +25,35 @@ render_admin_gate(sidebar_key="lab_admin_pwd", require_login=True)
 
 render_page_header(
     title="Strategy & Model Lab · 策略回测与模型验证室",
-    subtitle="美港股真实摩擦税费回测 · PSR/DSR 防过拟合审计 · HRP 分层风险平价轮动 · 截面因子 RankIC",
-    badge_text="含港股 0.1% 印花税 + DSR 验真",
+    subtitle="美港股真实摩擦税费回测 · OOS 策略白名单 · PSR/DSR 防过拟合审计 · HRP 轮动 · 全系统样本外展板",
+    badge_text="含港股 0.1% 印花税 + OOS 审计闭环",
     badge_level="green",
 )
 st.caption(f"🕒 **市场时段**：{MarketCalendar.format_dual_session_banner()}")
+
+CALIBRATED_PATH = Path("data/calibrated_weights.json")
+FULL_AUDIT_PATH = Path("data/full_audit_report.json")
+
+_STRAT_TO_AUDIT_KEY = {
+    "Supertrend 趋势跟踪": "Supertrend(10,3)",
+    "双均线趋势 (MA Cross)": "MA_Cross(10/30)",
+    "布林带均值回归": "Bollinger_Reversion",
+    "海龟唐奇安突破 (Donchian)": "Donchian_Breakout(20)",
+}
+
+
+def _load_json_safe(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fmt_pct(val: Any) -> str:
+    return f"{float(val):+.2f}%" if isinstance(val, (int, float)) else "N/A"
 
 
 def _one_way_friction(symbol: str, slippage_bps: float = 5.0) -> float:
@@ -95,26 +123,53 @@ def _generate_single_signal(df: pd.DataFrame, strategy: str, p1: int, p2: int) -
     return pd.Series(pos, index=df.index)
 
 
+cal_cfg = _load_json_safe(CALIBRATED_PATH)
+strategy_whitelist: set[str] = set(cal_cfg.get("strategy_whitelist") or [])
+full_audit = _load_json_safe(FULL_AUDIT_PATH)
+
 data_svc = MarketDataService()
-tab1, tab2, tab3, tab4 = st.tabs(
-    ["📈 单票事件回测（含真实税费）", "🛡️ Walk-Forward 寻优与蒙特卡洛", "🧩 多标的 HRP 轮动回测", "🔬 截面因子 RankIC 检验"]
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    [
+        "📈 单票事件回测（含真实税费）",
+        "🛡️ Walk-Forward 寻优与蒙特卡洛",
+        "🧩 多标的 HRP 轮动回测",
+        "🔬 截面因子 RankIC 检验",
+        "🧪 全系统样本外审计展板",
+    ]
 )
 
 # ==================== Tab 1: 单票真实摩擦回测 + PSR 统计验真 ====================
 with tab1:
-    c1, c2, c3, c4 = st.columns([2, 2, 1, 1])
+    if strategy_whitelist:
+        wl_str = " / ".join(sorted(strategy_whitelist))
+        st.success(f"🏆 **大样本 OOS 策略白名单**（来自 `calibrated_weights.json`）：`{wl_str}`（未入白名单策略历史扣费期望偏弱，慎用）。")
+
+    strat_options = [
+        "Supertrend 趋势跟踪",
+        "双均线趋势 (MA Cross)",
+        "布林带均值回归",
+        "海龟唐奇安突破 (Donchian)",
+    ]
+
+    def _fmt_strat(name: str) -> str:
+        if not strategy_whitelist:
+            return name
+        key = _STRAT_TO_AUDIT_KEY.get(name, "")
+        return f"🟢 [白名单] {name}" if key in strategy_whitelist else f"⚪ [观察] {name}"
+
+    c1, c2, c3, c4 = st.columns([2, 2.2, 1, 1])
     bt_ticker = c1.text_input("回测标的（美股/港股）", value="0700.HK")
-    bt_strat = c2.selectbox(
-        "策略模型",
-        ["双均线趋势 (MA Cross)", "Supertrend 趋势跟踪", "海龟唐奇安突破 (Donchian)", "布林带均值回归"],
-    )
+    bt_strat = c2.selectbox("策略模型", strat_options, index=0, format_func=_fmt_strat)
     bt_period = c3.selectbox("回测区间", ["1y", "2y", "3y", "5y"], index=2)
     slip_bps = c4.number_input("单边滑点 (bps)", min_value=0.0, max_value=30.0, value=5.0, step=1.0)
+
+    if strategy_whitelist and _STRAT_TO_AUDIT_KEY.get(bt_strat) not in strategy_whitelist:
+        st.warning(f"⚠️ 当前所选 `{bt_strat}` 未进入最近一期全池大样本 OOS 白名单，建议优先对照白名单策略使用。")
 
     p_col1, p_col2, _ = st.columns([1, 1, 2])
     if bt_strat == "双均线趋势 (MA Cross)":
         p1 = p_col1.slider("快线周期", 5, 40, 10)
-        p2 = p_col2.slider("慢线周期", 20, 120, 40)
+        p2 = p_col2.slider("慢线周期", 20, 120, 30)
     elif bt_strat == "Supertrend 趋势跟踪":
         p1 = p_col1.slider("ATR 周期", 7, 21, 10)
         p2 = p_col2.slider("ATR 倍数 (×10)", 15, 45, 30)
@@ -306,7 +361,6 @@ with tab3:
         if len(close_map) < max(3, top_k):
             st.error(f"有效标的不足（当前仅 {len(close_map)} 只），无法执行 Top-{top_k} 轮动。")
         else:
-            # 统一去时区对齐并用 ffill 兼容美港股各自休市日
             prices = pd.DataFrame(close_map).sort_index().ffill().dropna()
             if len(prices) < 90:
                 st.error(f"对齐后公共交易日不足 90 天（当前 {len(prices)} 天），请检查标的历史长度。")
@@ -448,6 +502,137 @@ with tab4:
                     fig_ic.add_trace(go.Scatter(x=cum_ic_df.index, y=cum_ic_df[col], name=col))
                 fig_ic.update_layout(title=f"各因子累计 RankIC 走势（前瞻 {fwd_days} 交易日）")
                 st.plotly_chart(style_terminal_chart(fig_ic, height=380), width="stretch")
+
+# ==================== Tab 5: 全系统大样本样本外审计展板 ====================
+with tab5:
+    if not full_audit:
+        st.info("暂无全系统样本外审计报告（`data/full_audit_report.json`）。请前往 GitHub Actions 运行一次 **Full System OOS Audit & Auto-Calibration**。")
+    else:
+        ds = full_audit.get("dataset_summary") or {}
+        dual = full_audit.get("suite_1_dual_horizon_fusion") or {}
+        fc = full_audit.get("suite_2_forecaster_calibration") or {}
+        lev = full_audit.get("suite_3_leveraged_etf_ablation") or {}
+        st_tour = full_audit.get("suite_4_classic_strategy_tournament") or {}
+        bm = dual.get("benchmarks_oos") or {}
+
+        st.caption(
+            f"🕒 最近全量审计：`{full_audit.get('generated_at_utc', 'N/A')}` ｜ "
+            f"标的规模：`{ds.get('total_loaded_tickers', 'N/A')} 只`（核心融合池 `{ds.get('core_stocks_for_fusion', 'N/A')} 只`）｜ "
+            f"盲测窗口：最近 `{ds.get('oos_days', 'N/A')}` 交易日"
+        )
+
+        # 1. 同期买入持有基准对照
+        if bm:
+            b1, b2, b3, b4, b5 = st.columns(5)
+            b1.metric("SPY 买入持有", _fmt_pct(bm.get("SPY_buy_hold_pct")))
+            b2.metric("恒指 ^HSI 买入持有", _fmt_pct(bm.get("HSI_buy_hold_pct")))
+            b3.metric("全池等权基准", _fmt_pct(bm.get("universe_equal_weight_pct")))
+            b4.metric("美股池等权", _fmt_pct(bm.get("us_equal_weight_pct")))
+            b5.metric("港股池等权", _fmt_pct(bm.get("hk_equal_weight_pct")))
+
+        # 2. 双轨样本外核心成绩 + A/B 消融表
+        st.markdown("#### 1️⃣ 双轨融合与执行单（样本外真实盯市 + A/B 消融对照）")
+        horizons = dual.get("horizons") or {}
+        ab_rows = []
+        mkt_rows = []
+
+        for h_key in ("short_term", "mid_long_term"):
+            h = horizons.get(h_key)
+            if not h:
+                continue
+            h_cn = h.get("horizon_cn", h_key)
+            passed = "🟢 过门禁" if h.get("governance_passed") else "🟡 观察"
+            variants = [
+                ("默认参数高原", h.get("oos_metrics")),
+                ("关闭大盘门禁", h.get("ablation_gate_off")),
+                ("改静态 2R 退出", h.get("ablation_static_2r")),
+                ("截断 >45 追高区", h.get("ablation_score_capped_45")),
+                ("强制回踩过滤", h.get("ablation_pullback_only")),
+            ]
+            for v_name, m in variants:
+                if not m:
+                    continue
+                ab_rows.append(
+                    {
+                        "轨道": f"{h_cn} ({passed})" if v_name == "默认参数高原" else h_cn,
+                        "实验组": v_name,
+                        "年化%": m.get("ann_return_pct"),
+                        "最大回撤%": m.get("max_drawdown_pct"),
+                        "Calmar": m.get("calmar_ratio"),
+                        "交易笔数": m.get("total_trades"),
+                        "信号日胜率%": m.get("signal_day_win_rate_pct"),
+                        "均笔净收益%": m.get("avg_net_ret_pct"),
+                        "盈亏比": m.get("profit_factor"),
+                        "H1 / H2": f"{m.get('h1_return_pct', 0):+.1f}% / {m.get('h2_return_pct', 0):+.1f}%",
+                    }
+                )
+
+            by_mkt = h.get("oos_by_market") or {}
+            for mkt_k in ("US", "HK"):
+                mm = by_mkt.get(mkt_k)
+                if mm:
+                    mkt_rows.append(
+                        {
+                            "轨道": h_cn,
+                            "市场": "🇺🇸 美股 (0.10%摩擦)" if mkt_k == "US" else "🇭🇰 港股 (0.40%摩擦)",
+                            "成交笔数": mm.get("total_trades"),
+                            "胜率%": mm.get("win_rate_pct"),
+                            "均笔净收益%": mm.get("avg_net_ret_pct"),
+                            "盈亏比": mm.get("profit_factor"),
+                        }
+                    )
+
+        if ab_rows:
+            st.dataframe(pd.DataFrame(ab_rows), width="stretch", hide_index=True)
+        if mkt_rows:
+            st.markdown("##### 美股 vs 港股分拆表现")
+            st.dataframe(pd.DataFrame(mkt_rows), width="stretch", hide_index=True)
+
+        # 3. 5 档分桶单调性可视化
+        buckets = dual.get("score_bucket_monotonicity_oos") or []
+        if buckets:
+            st.markdown("#### 2️⃣ 融合总分 5 档分桶单调性（检验黄金区间与追高陷阱）")
+            bdf = pd.DataFrame(buckets)
+            bc1, bc2 = st.columns([1.2, 1.0])
+            with bc1:
+                fig_b = go.Figure()
+                fig_b.add_trace(go.Bar(x=bdf["分桶"], y=bdf["T+5均净收益%"], name="T+5 均净收益%", marker_color="#29B6F6"))
+                fig_b.add_trace(go.Bar(x=bdf["分桶"], y=bdf["T+20均净收益%"], name="T+20 均净收益%", marker_color="#00E676"))
+                fig_b.update_layout(barmode="group", title="各分桶样本外 T+5 / T+20 平均净收益 (%)", yaxis_title="均净收益 (%)")
+                st.plotly_chart(style_terminal_chart(fig_b, height=340), width="stretch")
+            with bc2:
+                st.dataframe(bdf, width="stretch", hide_index=True)
+
+        # 4. 5 日预测校准 + 杠杆 ETF 映射消融
+        st.markdown("#### 3️⃣ 5 日概率预测校准 & 杠杆 ETF 底层映射验证")
+        m_left, m_right = st.columns(2)
+        with m_left:
+            if fc.get("ok"):
+                fc_rec = fc.get("recommended_calibration") or {}
+                fc_status = "✅ 已启用融入" if fc_rec.get("enable_in_fusion") else "⏸️ 已自动降权至 0（仅画波动锥）"
+                st.info(
+                    f"**5日预测 OOS 体检**（{fc.get('tickers_tested')} 只 / {fc.get('total_independent_blocks')} 独立块）：\n\n"
+                    f"- 方向胜率：**`{fc.get('oos_directional_accuracy_pct')}%`** ｜ Brier 分数：**`{fc.get('avg_brier_score')}`**（<0.25 有效）\n"
+                    f"- P10~P90 真实覆盖率：**`{fc.get('p10_p90_empirical_coverage_pct')}%`**（目标 70%~88%）\n"
+                    f"- 治理结论：{fc_status} ｜ {fc.get('verdict', '')}"
+                )
+            else:
+                st.caption(f"5日预测审计：{fc.get('reason', '暂无数据')}")
+        with m_right:
+            if lev.get("ok"):
+                st.info(
+                    f"**杠杆 / 反向 ETF 映射消融**（测试 `{lev.get('pairs_tested')}` 对）：\n\n"
+                    f"- 独立打分 5 日均净收益：`{lev.get('naive_mean_5d_net_ret_pct'):+.3f}%`\n"
+                    f"- 底层映射 + 损耗空仓：**`{lev.get('mapped_mean_5d_net_ret_pct'):+.3f}%`**（净提升 **`{lev.get('improvement_pct'):+.3f}%`**）"
+                )
+            else:
+                st.caption(f"杠杆 ETF 审计：{lev.get('reason', '暂无数据')}")
+
+        # 5. 6 大经典策略全池 OOS 淘汰赛
+        lb = st_tour.get("leaderboard") or []
+        if lb:
+            st.markdown("#### 4️⃣ 6 大经典策略全池 OOS 淘汰赛榜单")
+            st.dataframe(pd.DataFrame(lb), width="stretch", hide_index=True)
 
 st.markdown("---")
 render_glossary_and_disclaimer()
