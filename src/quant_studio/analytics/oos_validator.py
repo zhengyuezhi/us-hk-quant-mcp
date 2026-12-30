@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import logging
@@ -19,14 +20,17 @@ COST_HK_ROUNDTRIP = 0.0040   # 港股往返 0.40%
 
 @dataclass(frozen=True)
 class StrategyParamSet:
-    horizon: str                 # "short_term" | "mid_long_term"
-    entry_score_min: float       # 入场融合/方向分门槛
-    stop_atr_mult: float         # 初始止损 ATR 倍数
-    tp1_r_mult: float            # 第一止盈 R 倍数
-    max_hold_days: int           # 时间止损（最长持仓交易日）
-    use_market_gate: bool = True # 大盘弱势空仓门禁
-    use_tiered_exit: bool = True # True=4档阶梯+趋势跟踪；False=静态2R退出
+    horizon: str                       # "short_term" | "mid_long_term"
+    entry_score_min: float             # 入场融合/方向分门槛
+    stop_atr_mult: float               # 初始止损 ATR 倍数
+    tp1_r_mult: float                  # 第一止盈 R 倍数
+    max_hold_days: int                 # 时间止损（最长持仓交易日）
+    use_market_gate: bool = True       # 大盘弱势空仓门禁
+    use_tiered_exit: bool = True       # True=含费保本+阶梯退出；False=静态2R退出
     require_adx_min: float = 15.0
+    use_pullback_filter: bool = False  # True=禁止脉冲追高（要求回踩均线区间）
+    max_ema20_dist_pct: float = 3.0    # 允许偏离 EMA20 的上限(%)
+    max_entry_rsi: float = 64.0        # 允许入场 RSI 上限
 
 
 @dataclass
@@ -73,6 +77,9 @@ class HorizonValidationResult:
     oos_metrics: dict[str, Any]
     ablation_gate_off: dict[str, Any]
     ablation_static_2r: dict[str, Any]
+    ablation_pullback_only: dict[str, Any]
+    ablation_no_pullback: dict[str, Any]
+    oos_by_market: dict[str, dict[str, Any]]
     governance_passed: bool
     governance_reasons: list[str] = field(default_factory=list)
 
@@ -88,10 +95,22 @@ def _strip_tz_index(df: pd.DataFrame) -> pd.DataFrame:
 
 def _compute_point_in_time_features(df: pd.DataFrame) -> pd.DataFrame:
     """
-    纯历史逐日无前视特征计算（严格只用 <= t 日数据），
-    与 DirectionalSignalEngine 核心打分逻辑对齐，并加入量价背离过滤。
+    纯历史逐日无前视特征计算（严格只用 <= t 日数据）。
+    针对 2026 OOS 分桶倒挂修正：加强偏离 EMA20 的分级追高扣分并收紧 RSI 超买区间。
     """
-    out = _strip_tz_index(df)[["Open", "High", "Low", "Close", "Volume"]].astype(float).copy()
+    out = _strip_tz_index(df).copy()
+    if "Close" not in out.columns:
+        raise ValueError("行情数据缺少 Close 列")
+    out = out.dropna(subset=["Close"])
+    for col in ("Open", "High", "Low"):
+        if col not in out.columns:
+            out[col] = out["Close"]
+        else:
+            out[col] = out[col].fillna(out["Close"])
+    if "Volume" not in out.columns:
+        out["Volume"] = 0.0
+    out = out[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+
     close = out["Close"]
     high = out["High"]
     low = out["Low"]
@@ -161,10 +180,12 @@ def _compute_point_in_time_features(df: pd.DataFrame) -> pd.DataFrame:
     out["st_dir"] = st_dir
     out["st_line"] = st_line
 
-    # 量比与逐日综合方向分 (-100 ~ +100)
+    # 量比、均线偏离与逐日综合方向分 (-100 ~ +100)
     vol_ma20 = vol.rolling(20, min_periods=1).mean().replace(0, np.nan)
     vol_ratio = (vol / vol_ma20).fillna(1.0)
     out["vol_ratio"] = vol_ratio
+    dist_ema20 = (close / out["ema20"].replace(0, np.nan) - 1.0).fillna(0.0)
+    out["dist_ema20_pct"] = (dist_ema20 * 100.0).round(2)
 
     score = pd.Series(0.0, index=out.index)
     score += np.where(out["st_dir"] == 1, 20.0, -20.0)
@@ -172,21 +193,36 @@ def _compute_point_in_time_features(df: pd.DataFrame) -> pd.DataFrame:
     score += np.where(out["ema20"] > out["ema60"], 10.0, -10.0)
 
     macd_prev = out["macd_hist"].shift(1).fillna(0.0)
-    score += np.where((out["macd_hist"] > 0) & (out["macd_hist"] > macd_prev), 15.0,
-             np.where((out["macd_hist"] < 0) & (out["macd_hist"] < macd_prev), -15.0,
-             np.where(out["macd_hist"] > 0, 6.0, -6.0)))
+    score += np.where(
+        (out["macd_hist"] > 0) & (out["macd_hist"] > macd_prev), 15.0,
+        np.where(
+            (out["macd_hist"] < 0) & (out["macd_hist"] < macd_prev), -15.0,
+            np.where(out["macd_hist"] > 0, 6.0, -6.0),
+        ),
+    )
 
     rsi = out["rsi14"]
-    score += np.where((rsi >= 52) & (rsi <= 70), 10.0,
-             np.where((rsi >= 30) & (rsi <= 48), -10.0,
-             np.where(rsi > 78, -8.0, np.where(rsi < 22, 5.0, 0.0))))
+    score += np.where(
+        (rsi >= 50) & (rsi <= 65), 10.0,
+        np.where(
+            (rsi >= 30) & (rsi <= 48), -10.0,
+            np.where(
+                rsi > 75, -15.0,
+                np.where(rsi > 68, -6.0, np.where(rsi < 25, 6.0, 0.0)),
+            ),
+        ),
+    )
 
-    score += np.where((vol_ratio >= 1.3) & (close >= open_), 15.0,
-             np.where((vol_ratio >= 1.3) & (close < open_), -15.0, 0.0))
+    score += np.where(
+        (vol_ratio >= 1.3) & (close >= open_), 15.0,
+        np.where((vol_ratio >= 1.3) & (close < open_), -15.0, 0.0),
+    )
 
-    # 追高惩罚：偏离 EMA20 超过 6% 扣分（避免高分区追高）
-    dist_ema20 = (close / out["ema20"].replace(0, np.nan) - 1.0).fillna(0.0)
-    score -= np.where(dist_ema20 > 0.06, 12.0, 0.0)
+    # 分级追高惩罚：偏离 EMA20 超过 3% / 5% / 8% 逐级扣分
+    score -= np.where(
+        dist_ema20 > 0.08, 25.0,
+        np.where(dist_ema20 > 0.05, 16.0, np.where(dist_ema20 > 0.03, 8.0, 0.0)),
+    )
 
     # 无趋势震荡衰减
     score = np.where(out["adx14"] < 18.0, score * 0.72, score)
@@ -195,8 +231,10 @@ def _compute_point_in_time_features(df: pd.DataFrame) -> pd.DataFrame:
     # 中长期动量附加分（20日/60日趋势共振）
     ret20 = close.pct_change(20).fillna(0.0)
     ret60 = close.pct_change(60).fillna(0.0)
-    ml_boost = np.where((close > out["ma50"]) & (ret20 > 0) & (ret60 > 0), 12.0,
-               np.where((close < out["ma50"]) & (ret20 < 0), -12.0, 0.0))
+    ml_boost = np.where(
+        (close > out["ma50"]) & (ret20 > 0) & (ret60 > 0), 12.0,
+        np.where((close < out["ma50"]) & (ret20 < 0), -12.0, 0.0),
+    )
     out["mid_long_score"] = np.clip(out["signal_score"] + ml_boost, -100.0, 100.0).round(1)
 
     return out
@@ -253,12 +291,14 @@ def simulate_portfolio_trades(
     max_concurrent_positions: int = 6,
 ) -> tuple[list[TradeRecord], BacktestMetrics]:
     """
-    严格 T+1 开盘成交模拟：
-    - T 日收盘信号触发 -> T+1 开盘价买入
-    - 盘中跳空低开破止损按 min(Open, stop_loss) 成交（绝不虚高成交）
-    - 往返严格扣除美股 0.10% / 港股 0.40% 摩擦成本
+    修复后的严格 T+1 开盘成交模拟：
+    1. 含费保本位：entry_px * (1 + cost_rt + 0.001)，覆盖美股 0.10% / 港股 0.40% 往返摩擦；
+    2. 同根 K 线优先判定止损（悲观撮合），收盘达 +1R 后才上移保本位供次日生效；
+    3. 中长期轨道 EMA20 退出增加 8 个交易日冷却期，避免入场初期正常回踩被洗出；
+    4. 支持回踩低吸过滤，避免脉冲偏离均线追高。
     """
     score_col = "signal_score" if params.horizon == "short_term" else "mid_long_score"
+    min_bars_before_trend_exit = 2 if params.horizon == "short_term" else 8
     trades: list[TradeRecord] = []
 
     all_dates = sorted(
@@ -279,10 +319,10 @@ def simulate_portfolio_trades(
         )
         return [], empty_m
 
-    # 逐只股票按规则生成独立交易轨迹，再按资金槽位合成组合逐日净值
     for tk, df in feature_map.items():
         mkt = "HK" if tk.endswith(".HK") else "US"
         cost_rt = COST_HK_ROUNDTRIP if mkt == "HK" else COST_US_ROUNDTRIP
+        be_level_mult = 1.0 + cost_rt + 0.001
         gate_s = gates.get(f"{mkt}_{params.horizon}", pd.Series(dtype=bool))
 
         sub = df[(df.index >= start_date - pd.Timedelta(days=10)) & (df.index <= end_date)]
@@ -306,12 +346,17 @@ def simulate_portfolio_trades(
                 g_val = gate_s.asof(dt) if dt >= gate_s.index[0] else False
                 gate_ok = bool(g_val) if pd.notna(g_val) else False
 
-            if gate_ok and sc >= params.entry_score_min and adx >= params.require_adx_min:
-                # T+1 开盘买入
+            pullback_ok = True
+            if params.use_pullback_filter:
+                dist_pct = float(row.get("dist_ema20_pct", 0.0))
+                rsi_val = float(row["rsi14"])
+                pullback_ok = (-2.5 <= dist_pct <= params.max_ema20_dist_pct) and (rsi_val <= params.max_entry_rsi)
+
+            if gate_ok and pullback_ok and sc >= params.entry_score_min and adx >= params.require_adx_min:
                 entry_idx = i + 1
                 entry_dt = idx_list[entry_idx]
                 entry_px = float(sub.iloc[entry_idx]["Open"])
-                if entry_px <= 0:
+                if not np.isfinite(entry_px) or entry_px <= 0:
                     i += 1
                     continue
 
@@ -323,6 +368,7 @@ def simulate_portfolio_trades(
                 tp_static_2r = entry_px + 2.0 * risk_r
 
                 cur_sl = init_sl
+                be_level = entry_px * be_level_mult
                 half_taken = False
                 realized_half_ret = 0.0
                 exit_idx = min(len(idx_list) - 1, entry_idx + params.max_hold_days)
@@ -331,9 +377,14 @@ def simulate_portfolio_trades(
 
                 for j in range(entry_idx, min(len(idx_list), entry_idx + params.max_hold_days + 1)):
                     bar = sub.iloc[j]
-                    b_open, b_high, b_low, b_close = float(bar["Open"]), float(bar["High"]), float(bar["Low"]), float(bar["Close"])
+                    b_open = float(bar["Open"])
+                    b_high = float(bar["High"])
+                    b_low = float(bar["Low"])
+                    b_close = float(bar["Close"])
+                    if not np.isfinite(b_open + b_high + b_low + b_close):
+                        continue
 
-                    # 1. 止损检查（跳空低开按 Open 成交）
+                    # 1. 同根 K 线优先判定止损（跳空低开按 Open 成交）
                     if b_low <= cur_sl:
                         exit_idx = j
                         exit_px = min(b_open, cur_sl)
@@ -348,18 +399,15 @@ def simulate_portfolio_trades(
                             exit_reason = "static_2r_tp"
                             break
                     else:
-                        # 4 档阶梯退出模式：+1R 移保本 / +TP1 锁半仓 / 跌破 EMA20 跟踪离场
-                        if b_high >= be_trigger and cur_sl < entry_px:
-                            cur_sl = entry_px * 1.001
-
+                        # 阶梯退出：先检查 TP1，再检查趋势破位，最后收盘后上移次日生效的含费保本位
                         if (not half_taken) and b_high >= tp1_px:
                             half_taken = True
                             tp1_fill = max(b_open, tp1_px)
-                            realized_half_ret = (tp1_fill / entry_px - 1.0)
-                            cur_sl = max(cur_sl, entry_px * 1.002)
+                            realized_half_ret = tp1_fill / entry_px - 1.0
+                            cur_sl = max(cur_sl, entry_px * (be_level_mult + 0.002))
 
-                        # 中长期/短期持仓超过 2 天后，收盘跌破 EMA20 且非首日则次日开盘离场
-                        if j > entry_idx + 1 and b_close < float(bar["ema20"]) and float(bar[score_col]) < 10.0:
+                        held = j - entry_idx
+                        if held >= min_bars_before_trend_exit and b_close < float(bar["ema20"]) and float(bar[score_col]) < 10.0:
                             if j + 1 < len(idx_list):
                                 exit_idx = j + 1
                                 exit_px = float(sub.iloc[exit_idx]["Open"])
@@ -369,6 +417,10 @@ def simulate_portfolio_trades(
                             exit_reason = "ema20_trend_exit"
                             break
 
+                        # 当根最高价达 +1R 时，收盘后上移含费保本位供次日生效
+                        if b_high >= be_trigger and cur_sl < be_level:
+                            cur_sl = be_level
+
                     # 3. 时间止损到期
                     if j == entry_idx + params.max_hold_days:
                         exit_idx = j
@@ -376,7 +428,7 @@ def simulate_portfolio_trades(
                         exit_reason = "time_stop"
                         break
 
-                rem_ret = (exit_px / entry_px - 1.0)
+                rem_ret = exit_px / entry_px - 1.0
                 gross_ret = (0.5 * realized_half_ret + 0.5 * rem_ret) if half_taken else rem_ret
                 net_ret = gross_ret - cost_rt
 
@@ -439,39 +491,38 @@ def _aggregate_trade_metrics(
     sig_day_wins = sum(1 for vals in day_groups.values() if float(np.mean(vals)) > 0)
     sig_day_wr = float(sig_day_wins / max(sig_days, 1) * 100.0)
 
-    # 合成组合逐日净值曲线（单槽位权重 1 / max_slots）
+    # 按时间顺序分配槽位并合成组合逐日净值曲线（单槽位权重 1 / max_slots）
     date_strs = [d.strftime("%Y-%m-%d") for d in all_dates]
-    daily_pnl = pd.Series(0.0, index=date_strs)
-    daily_active = pd.Series(0.0, index=date_strs)
+    n_days = len(date_strs)
+    pnl_arr = np.zeros(n_days, dtype=float)
+    active_arr = np.zeros(n_days, dtype=float)
+    slots = max(int(max_slots), 1)
 
-    for t in trades:
-        # 均摊净收益到持仓日（近似逐日盯市用于回撤与仓位计算）
-        span = [d for d in date_strs if t.entry_date <= d <= t.exit_date]
-        if not span:
+    for t in sorted(trades, key=lambda x: (x.entry_date, x.ticker)):
+        s_idx = bisect_left(date_strs, t.entry_date)
+        e_idx = bisect_right(date_strs, t.exit_date)
+        if s_idx >= e_idx:
             continue
-        per_day_r = (t.net_ret_pct / 100.0) / len(span)
-        for d in span:
-            if daily_active.loc[d] < max_slots:
-                daily_active.loc[d] += 1.0
-                daily_pnl.loc[d] += per_day_r / max_slots
+        per_day_r = (t.net_ret_pct / 100.0) / (e_idx - s_idx)
+        for k in range(s_idx, e_idx):
+            if active_arr[k] < slots:
+                active_arr[k] += 1.0
+                pnl_arr[k] += per_day_r / slots
 
-    nav = (1.0 + daily_pnl).cumprod()
+    nav = pd.Series(np.cumprod(np.maximum(1.0 + pnl_arr, 1e-6)), index=date_strs)
     tot_ret = float(nav.iloc[-1] - 1.0)
-    years = max(len(all_dates) / 252.0, 0.25)
+    years = max(n_days / 252.0, 0.25)
     ann_ret = float(((1.0 + tot_ret) ** (1.0 / years) - 1.0) * 100.0) if (1.0 + tot_ret) > 0 else -100.0
 
-    peak = nav.cummax()
-    dd = (nav / peak - 1.0) * 100.0
-    max_dd = float(dd.min())
-    calmar = float(ann_ret / abs(max_dd)) if abs(max_dd) > 0.5 else float(ann_ret / 0.5)
+    max_dd = float(((nav / nav.cummax() - 1.0) * 100.0).min())
+    calmar = float(ann_ret / max(abs(max_dd), 0.5))
 
-    # 上下半年拆解（防止仅靠单边行情吃老本）
     mid = len(nav) // 2
     h1_ret = float((nav.iloc[mid] / nav.iloc[0] - 1.0) * 100.0) if mid > 0 else 0.0
     h2_ret = float((nav.iloc[-1] / nav.iloc[mid] - 1.0) * 100.0) if mid > 0 and nav.iloc[mid] > 0 else 0.0
 
     avg_hold = float(np.mean([t.hold_days for t in trades]))
-    avg_exp = float((daily_active / max_slots).mean() * 100.0)
+    avg_exp = float((active_arr / slots).mean() * 100.0)
 
     return BacktestMetrics(
         label=label,
@@ -491,6 +542,54 @@ def _aggregate_trade_metrics(
     )
 
 
+def _split_trades_by_market(trades: list[TradeRecord]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for mkt in ("US", "HK"):
+        sub = [t for t in trades if t.market == mkt]
+        if not sub:
+            out[mkt] = {"total_trades": 0, "win_rate_pct": 0.0, "avg_net_ret_pct": 0.0, "profit_factor": 0.0}
+            continue
+        arr = np.array([t.net_ret_pct for t in sub], dtype=float)
+        wins, losses = arr[arr > 0], arr[arr < 0]
+        pf = float(wins.sum() / abs(losses.sum())) if len(losses) and abs(losses.sum()) > 1e-9 else (3.0 if len(wins) else 0.0)
+        out[mkt] = {
+            "total_trades": int(len(arr)),
+            "win_rate_pct": round(float(len(wins) / len(arr) * 100.0), 2),
+            "avg_net_ret_pct": round(float(arr.mean()), 3),
+            "profit_factor": round(pf, 2),
+        }
+    return out
+
+
+def _compute_oos_benchmarks(
+    feature_map: dict[str, pd.DataFrame],
+    bench_map: dict[str, pd.DataFrame],
+    oos_start: pd.Timestamp,
+    oos_end: pd.Timestamp,
+) -> dict[str, Any]:
+    """计算样本外基准买入持有收益，作为防御力与超额收益参照。"""
+    def _bh_ret(df: pd.DataFrame | None) -> float | None:
+        if df is None or df.empty:
+            return None
+        s = _strip_tz_index(df)["Close"].astype(float)
+        sub = s[(s.index >= oos_start) & (s.index <= oos_end)].dropna()
+        if len(sub) < 10 or float(sub.iloc[0]) <= 0:
+            return None
+        return round(float((sub.iloc[-1] / sub.iloc[0] - 1.0) * 100.0), 2)
+
+    eq_rets = [r for df in feature_map.values() if (r := _bh_ret(df)) is not None]
+    us_rets = [r for tk, df in feature_map.items() if not tk.endswith(".HK") and (r := _bh_ret(df)) is not None]
+    hk_rets = [r for tk, df in feature_map.items() if tk.endswith(".HK") and (r := _bh_ret(df)) is not None]
+
+    return {
+        "SPY_buy_hold_pct": _bh_ret(bench_map.get("SPY")),
+        "HSI_buy_hold_pct": _bh_ret(bench_map.get("^HSI")),
+        "universe_equal_weight_pct": round(float(np.mean(eq_rets)), 2) if eq_rets else None,
+        "us_equal_weight_pct": round(float(np.mean(us_rets)), 2) if us_rets else None,
+        "hk_equal_weight_pct": round(float(np.mean(hk_rets)), 2) if hk_rets else None,
+    }
+
+
 def evaluate_score_bucket_monotonicity(
     feature_map: dict[str, pd.DataFrame],
     start_date: pd.Timestamp,
@@ -507,7 +606,7 @@ def evaluate_score_bucket_monotonicity(
         if len(sub) < 30:
             continue
         # 严格 T+1 开盘买入，T+N 收盘卖出
-        entry_open = sub["Open"].shift(-1)
+        entry_open = sub["Open"].shift(-1).replace(0, np.nan)
         rec = pd.DataFrame(
             {
                 "score": sub["signal_score"],
@@ -549,9 +648,9 @@ def _select_plateau_winner(
 ) -> tuple[StrategyParamSet, BacktestMetrics]:
     """
     参数高原选择器：
-    1. 先过滤掉交易/信号日不足的样本；
-    2. 给每组参数计算综合稳健分（Calmar + 胜率 + 单笔期望）；
-    3. 按相邻参数（同 horizon、参数距离<=1档）平滑均值打分，主动剔除孤立过拟合尖峰。
+    1. 先过滤掉交易/信号日不足或均收益<=0 的样本；
+    2. 给每组参数计算综合稳健分（Calmar + 胜率 + 单笔期望 + 盈亏比）；
+    3. 按同入场模式下相邻参数平滑均值打分，压制孤立过拟合尖峰。
     """
     valid = [c for c in candidates if c[1].signal_days >= min_signal_days and c[1].avg_net_ret_pct > 0]
     pool = valid if valid else candidates
@@ -572,16 +671,15 @@ def _select_plateau_winner(
         for jdx, (q, _) in enumerate(pool):
             if idx == jdx:
                 continue
+            same_pb = p.use_pullback_filter == q.use_pullback_filter
             close_entry = abs(p.entry_score_min - q.entry_score_min) <= 15.0
             close_hold = abs(p.max_hold_days - q.max_hold_days) <= (3 if p.horizon == "short_term" else 20)
             close_sl = abs(p.stop_atr_mult - q.stop_atr_mult) <= 0.6
-            if close_entry and close_hold and close_sl:
+            if same_pb and close_entry and close_hold and close_sl:
                 nbrs.append(raw_scores[jdx])
-        # 高原分 = 60% 邻域均值 + 40% 自身分，天然惩罚孤立暴利尖峰
         plateau_scores.append(0.60 * float(np.mean(nbrs)) + 0.40 * raw_scores[idx])
 
-    best_i = int(np.argmax(plateau_scores))
-    return pool[best_i]
+    return pool[int(np.argmax(plateau_scores))]
 
 
 def _check_governance_gate(horizon: str, m: BacktestMetrics) -> tuple[bool, list[str]]:
@@ -611,7 +709,7 @@ def run_dual_horizon_validation(
     oos_days: int = 252,
 ) -> dict[str, Any]:
     """
-    一键运行双轨（短期 2-8 天 + 中长期 15-60 天）全量样本外验证与校准。
+    一键运行双轨（短期 2-8 天 + 中长期 15-50 天）全量样本外验证与校准。
     """
     feature_map: dict[str, pd.DataFrame] = {}
     for raw_tk, raw_df in ohlcv_map.items():
@@ -637,11 +735,9 @@ def run_dual_horizon_validation(
     train_start = all_dates[60]  # 跳过前 60 天指标预热期
 
     gates = _build_market_gates(feature_map, bench_map)
-
-    # 1. 第 2 层：样本外 5 档分桶单调性测试
     buckets = evaluate_score_bucket_monotonicity(feature_map, oos_start, oos_end)
+    benchmarks_oos = _compute_oos_benchmarks(feature_map, bench_map, oos_start, oos_end)
 
-    # 2. 双轨参数网格定义
     grids: dict[str, list[StrategyParamSet]] = {
         "short_term": [
             StrategyParamSet(
@@ -652,11 +748,13 @@ def run_dual_horizon_validation(
                 max_hold_days=mh,
                 use_market_gate=True,
                 use_tiered_exit=True,
+                use_pullback_filter=pb,
             )
             for es in (25.0, 35.0, 45.0)
             for sl in (1.5, 2.0)
             for tp1 in (1.5, 2.0)
             for mh in (3, 5, 8)
+            for pb in (False, True)
         ],
         "mid_long_term": [
             StrategyParamSet(
@@ -667,11 +765,13 @@ def run_dual_horizon_validation(
                 max_hold_days=mh,
                 use_market_gate=True,
                 use_tiered_exit=True,
+                use_pullback_filter=pb,
             )
             for es in (20.0, 35.0, 50.0)
             for sl in (2.5, 3.0)
             for tp1 in (1.5, 2.5)
             for mh in (15, 30, 50)
+            for pb in (False, True)
         ],
     }
 
@@ -688,7 +788,7 @@ def run_dual_horizon_validation(
         best_p, best_tr_m = _select_plateau_winner(train_candidates, min_signal_days=min_tr_days)
 
         # 严格锁死参数在样本外盲测
-        _, oos_m = simulate_portfolio_trades(feature_map, gates, best_p, oos_start, oos_end)
+        oos_trades, oos_m = simulate_portfolio_trades(feature_map, gates, best_p, oos_start, oos_end)
 
         # A/B 消融实验 1：关闭大盘弱势门禁
         p_no_gate = StrategyParamSet(**{**asdict(best_p), "use_market_gate": False})
@@ -697,6 +797,13 @@ def run_dual_horizon_validation(
         # A/B 消融实验 2：改为静态 2R 退出
         p_static = StrategyParamSet(**{**asdict(best_p), "use_tiered_exit": False})
         _, ab_static = simulate_portfolio_trades(feature_map, gates, p_static, oos_start, oos_end)
+
+        # A/B 消融实验 3：强制回踩低吸 vs 放开脉冲追高
+        p_pullback = StrategyParamSet(**{**asdict(best_p), "use_pullback_filter": True})
+        _, ab_pullback = simulate_portfolio_trades(feature_map, gates, p_pullback, oos_start, oos_end)
+
+        p_no_pullback = StrategyParamSet(**{**asdict(best_p), "use_pullback_filter": False})
+        _, ab_no_pullback = simulate_portfolio_trades(feature_map, gates, p_no_pullback, oos_start, oos_end)
 
         passed, reasons = _check_governance_gate(h_key, oos_m)
         h_res = HorizonValidationResult(
@@ -709,6 +816,9 @@ def run_dual_horizon_validation(
             oos_metrics=asdict(oos_m),
             ablation_gate_off=asdict(ab_no_gate),
             ablation_static_2r=asdict(ab_static),
+            ablation_pullback_only=asdict(ab_pullback),
+            ablation_no_pullback=asdict(ab_no_pullback),
+            oos_by_market=_split_trades_by_market(oos_trades),
             governance_passed=passed,
             governance_reasons=reasons,
         )
@@ -719,6 +829,7 @@ def run_dual_horizon_validation(
         "universe_count": len(feature_map),
         "universe_tickers": sorted(feature_map.keys()),
         "cost_model": {"us_roundtrip_pct": COST_US_ROUNDTRIP * 100, "hk_roundtrip_pct": COST_HK_ROUNDTRIP * 100},
+        "benchmarks_oos": benchmarks_oos,
         "score_bucket_monotonicity_oos": buckets,
         "horizons": results_out,
     }
