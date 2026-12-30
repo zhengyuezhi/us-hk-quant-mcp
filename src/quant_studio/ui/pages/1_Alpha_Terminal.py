@@ -7,12 +7,18 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from quant_studio.analytics.action_ticket import (
+    ActionTicket,
+    build_action_ticket,
+    overlay_action_ticket_on_chart,
+)
 from quant_studio.analytics.flip_confirm import evaluate_flip_confirmation
 from quant_studio.analytics.fusion_engine import FusedDecisionReport
 from quant_studio.analytics.signal_audit import evaluate_signal_ledger
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.data.cache import MarketDataService
 from quant_studio.data.watchlist import add_hk_watchlist, load_hk_watchlist, remove_hk_watchlist
+from quant_studio.ops.price_alerts import get_alert, remove_alert, upsert_alert_from_ticket
 from quant_studio.screener.universe import UniverseManager
 from quant_studio.ui.shared_cache import (
     cached_directional,
@@ -31,7 +37,7 @@ inject_terminal_theme()
 
 render_page_header(
     title="Alpha Terminal · 多源信号融合投研终端",
-    subtitle="多周期共振 × 样本外校准 5日概率 × SEC/港股筹码 × 财报排雷 × 防误报舆情熔断",
+    subtitle="直白交易执行单 × 多周期共振 × 样本外校准 5日概率 × SEC/港股筹码 × 财报排雷 × 防误报舆情熔断",
     badge_text="准实时分层缓存 · 生产版",
     badge_level="green",
 )
@@ -59,6 +65,52 @@ def _is_flip_event(status: str) -> bool:
     return any(k in text for k in ("转多", "转空", "flip", "reversal", "多转空", "空转多"))
 
 
+def _build_candlestick_fig(
+    dir_rep,
+    intra_iv: str,
+    ticket: ActionTicket | None = None,
+    show_ticket_levels: bool = True,
+) -> go.Figure:
+    df_plot = dir_rep.df.tail(85)
+    fig_k = go.Figure()
+    fig_k.add_trace(
+        go.Candlestick(
+            x=df_plot.index,
+            open=df_plot["Open"],
+            high=df_plot["High"],
+            low=df_plot["Low"],
+            close=df_plot["Close"],
+            name="K线",
+        )
+    )
+    fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["ema20"], name="EMA20", line=dict(color="#2962FF", width=1.5)))
+    if dir_rep.vwap is not None:
+        fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["vwap"], name="VWAP", line=dict(color="#AB47BC", dash="dot")))
+    fig_k.add_trace(
+        go.Scatter(
+            x=df_plot.index,
+            y=df_plot["st_line"].where(df_plot["st_dir"] == 1),
+            name="多头防守轨",
+            line=dict(color="#00E676", width=2),
+        )
+    )
+    fig_k.add_trace(
+        go.Scatter(
+            x=df_plot.index,
+            y=df_plot["st_line"].where(df_plot["st_dir"] == -1),
+            name="空头压制轨",
+            line=dict(color="#FF5252", width=2),
+        )
+    )
+    fig_k.update_layout(
+        title=f"{dir_rep.ticker} ({intra_iv}) · {dir_rep.flip_status} · 临界价 {dir_rep.flip_trigger_price}",
+        xaxis_rangeslider_visible=False,
+    )
+    if show_ticket_levels and ticket is not None:
+        fig_k = overlay_action_ticket_on_chart(fig_k, ticket)
+    return fig_k
+
+
 def _build_markdown_report(
     f_rep: FusedDecisionReport,
     dir_rep,
@@ -67,6 +119,7 @@ def _build_markdown_report(
     nw_rep,
     flip_conf=None,
     health_rep=None,
+    ticket: ActionTicket | None = None,
 ) -> str:
     lines = [
         f"# {f_rep.ticker} 量化融合诊断简报（{f_rep.as_of_time}）",
@@ -76,6 +129,18 @@ def _build_markdown_report(
         f"- **统一建议**：{f_rep.action}（单票仓位上限 `{f_rep.max_position_pct}%`）",
         f"- **翻转状态**：{f_rep.flip_status}｜临界翻转价 `{f_rep.flip_trigger_price}`｜2×ATR 止损 `{f_rep.stop_loss}`｜2R 目标 `{f_rep.take_profit_2r}`",
     ]
+    if ticket is not None:
+        lines.extend(
+            [
+                "",
+                f"## 直白交易执行单（{ticket.mode}）",
+                f"- **核心结论**：{ticket.headline}",
+                f"- **人话解读**：{ticket.one_liner}",
+                f"- **理想买点区间**：`{ticket.ideal_buy_low} ~ {ticket.ideal_buy_high}`｜**突破追击价**：`{ticket.breakout_buy_price}`",
+                f"- **止损价**：`{ticket.stop_loss_price}`｜**保本位**：`{ticket.breakeven_trigger_price}`｜**TP1/TP2**：`{ticket.tp1_price} / {ticket.tp2_price}`",
+                f"- **分批节奏**：{ticket.batch_plan}",
+            ]
+        )
     if flip_conf is not None:
         lines.append(f"- **翻转确认等级**：{flip_conf.label}")
     if health_rep is not None:
@@ -371,8 +436,8 @@ if scan_map:
 
 st.markdown("---")
 
-# ==================== 下半区：单票全维度融合诊断 ====================
-st.subheader("🔬 单票全维度融合诊断")
+# ==================== 下半区：单票直白执行单 & 全维度融合诊断 ====================
+st.subheader("🔬 单票直白交易决策与全维度诊断")
 d_c1, d_c2, d_c3 = st.columns([2, 2, 1])
 default_tk = next(iter(scan_map.keys()), "NVDA")
 picked = d_c1.selectbox("从扫描结果快速切换", list(scan_map.keys())) if scan_map else default_tk
@@ -435,27 +500,115 @@ if should_render_detail:
         "as_of_time": f_rep.as_of_time,
     }
 
+    is_degraded = (not health_rep.ok) or bool(health_rep.flags) or any("降级" in flg for flg in f_rep.flags)
+    ticket = build_action_ticket(
+        f_rep,
+        dir_rep,
+        session_holdings=st.session_state.get("cockpit_holdings"),
+        is_data_degraded=is_degraded,
+    )
+
+    md_report = _build_markdown_report(
+        f_rep,
+        dir_rep,
+        fc_rep,
+        fq_rep,
+        nw_rep,
+        flip_conf=flip_conf,
+        health_rep=health_rep,
+        ticket=ticket,
+    )
+
+    # 视图模式开关 + 报告导出
+    m_col1, m_col2 = st.columns([3.8, 1.2])
+    view_mode = m_col1.radio(
+        "视图模式",
+        ["⚡ 直白决策模式", "🔬 专业投研模式"],
+        horizontal=True,
+        index=0,
+        key="alpha_view_mode",
+        label_visibility="collapsed",
+    )
+    m_col2.download_button(
+        "⬇️ 导出诊断简报",
+        data=md_report.encode("utf-8"),
+        file_name=f"{f_rep.ticker}_quant_report.md",
+        mime="text/markdown",
+        width="stretch",
+    )
+
     st.caption(
         f"🕒 诊断截面：`{f_rep.as_of_time}` · 拉取时间戳：`{current_utc_stamp()}`"
         f" · 模式：`{'实时直连' if force_realtime else '分层缓存'}`{delta_hint}"
     )
 
-    # 双态翻转确认 + 数据质量哨兵横幅
-    if flip_conf.is_confirmed:
-        st.success(f"**翻转确认等级**：{flip_conf.label}")
-    elif flip_conf.stage == "intrabar_preview":
-        st.warning(f"**翻转确认等级**：{flip_conf.label}")
+    # ==================== 置顶：一屏直白交易执行单 (Action Ticket) ====================
+    with st.container(border=True):
+        h_col, btn_col = st.columns([3.4, 1.2])
+        src_tag = f"（已联动 {ticket.holding_source}）" if ticket.holding_source else ""
+        h_col.markdown(f"### 🎯 {ticket.ticker} · {ticket.mode}{src_tag}：{ticket.headline}")
+
+        existing_alert = get_alert(ticket.ticker)
+        if existing_alert is None:
+            if btn_col.button(
+                "🔔 订阅买卖点到飞书",
+                type="primary",
+                width="stretch",
+                key=f"sub_alert_{ticket.ticker}",
+            ):
+                upsert_alert_from_ticket(ticket)
+                st.success(f"已订阅 {ticket.ticker} 关键点位，盘中触及将自动推送飞书！")
+                st.rerun()
+        else:
+            if btn_col.button(
+                "🔕 取消点位订阅",
+                width="stretch",
+                key=f"unsub_alert_{ticket.ticker}",
+            ):
+                remove_alert(ticket.ticker)
+                st.info(f"已取消 {ticket.ticker} 的到价盯盘。")
+                st.rerun()
+
+        st.write(ticket.one_liner)
+        if ticket.data_trust_warning:
+            st.warning(ticket.data_trust_warning)
+        if ticket.chase_warning:
+            st.warning(f"⚠️ {ticket.chase_warning}")
+
+        tk1, tk2, tk3, tk4 = st.columns(4)
+        tk1.metric("理想回踩买点", f"{ticket.ideal_buy_low} ~ {ticket.ideal_buy_high}", f"现价 {ticket.last_price}")
+        tk2.metric("突破追击价", f"{ticket.breakout_buy_price}", f"参考股数 {ticket.suggested_shares}")
+        tk3.metric("止损价", f"{ticket.stop_loss_price}", "严守风控", delta_color="inverse")
+        tk4.metric("第一 / 第二止盈", f"{ticket.tp1_price} / {ticket.tp2_price}", f"保本位 {ticket.breakeven_trigger_price}")
+
+        st.caption(f"📌 **分批节奏**：{ticket.batch_plan} ｜ **止损执行**：{ticket.stop_loss_rule}")
+        if ticket.track_record_note:
+            st.caption(ticket.track_record_note)
+
+        with st.expander("📤 什么时候卖？查看 4 档阶梯退出计划", expanded=(view_mode == "⚡ 直白决策模式")):
+            for rule in ticket.exit_rules:
+                st.markdown(f"- {rule}")
+
+    # ==================== 分支渲染：极简直白模式 vs 专业投研模式 ====================
+    if view_mode == "⚡ 直白决策模式":
+        fig_simple = _build_candlestick_fig(dir_rep, intra_iv, ticket=ticket, show_ticket_levels=True)
+        st.plotly_chart(style_terminal_chart(fig_simple, height=460), width="stretch")
+        st.caption("已隐藏多因子归因、厚尾概率锥与财报/筹码明细；切换上方「🔬 专业投研模式」可查看完整投研视图。")
     else:
-        st.caption(f"**翻转确认等级**：{flip_conf.label} · **数据哨兵**：来源 `{health_rep.source}` · 尾K `{health_rep.last_bar_time}`")
+        # 双态翻转确认 + 数据质量哨兵横幅
+        if flip_conf.is_confirmed:
+            st.success(f"**翻转确认等级**：{flip_conf.label}")
+        elif flip_conf.stage == "intrabar_preview":
+            st.warning(f"**翻转确认等级**：{flip_conf.label}")
+        else:
+            st.caption(f"**翻转确认等级**：{flip_conf.label} · **数据哨兵**：来源 `{health_rep.source}` · 尾K `{health_rep.last_bar_time}`")
 
-    if not health_rep.ok or health_rep.flags:
-        st.warning(
-            f"⚠️ **数据质量哨兵提示**（来源 `{health_rep.source}` · 尾K `{health_rep.last_bar_time}`）："
-            f"{'；'.join(health_rep.flags)}"
-        )
+        if not health_rep.ok or health_rep.flags:
+            st.warning(
+                f"⚠️ **数据质量哨兵提示**（来源 `{health_rep.source}` · 尾K `{health_rep.last_bar_time}`）："
+                f"{'；'.join(health_rep.flags)}"
+            )
 
-    top_l, top_r = st.columns([4.2, 1])
-    with top_l:
         if f_rep.hard_veto:
             st.error(f"🚨 **{f_rep.ticker} 触发重大事件避雷熔断，建议仓位已归零**：{f_rep.summary}")
         elif f_rep.fusion_score >= 35:
@@ -464,170 +617,136 @@ if should_render_detail:
             st.warning(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
         else:
             st.info(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
-    with top_r:
-        md_report = _build_markdown_report(
-            f_rep,
-            dir_rep,
-            fc_rep,
-            fq_rep,
-            nw_rep,
-            flip_conf=flip_conf,
-            health_rep=health_rep,
-        )
-        st.download_button(
-            "⬇️ 导出诊断简报",
-            data=md_report.encode("utf-8"),
-            file_name=f"{f_rep.ticker}_quant_report.md",
-            mime="text/markdown",
-            width="stretch",
+
+        k1, k2, k3, k4, k5, k6 = st.columns(6)
+        k1.metric("融合总分", f"{f_rep.fusion_score:+.1f}", f"置信 {f_rep.conviction_pct}%")
+        k2.metric("最终建议", f_rep.action.split(" ")[-1], f"单票上限 {f_rep.max_position_pct}%")
+        k3.metric("跨源分歧 / 覆盖", f"{f_rep.conflict_pct}%", f"覆盖率 {f_rep.data_coverage_pct}%", delta_color="inverse")
+        k4.metric("翻转 / 临界价", f"{f_rep.flip_trigger_price}", f"{f_rep.flip_status} ({dir_rep.dist_to_flip_pct:+.2f}%)")
+        k5.metric("2×ATR 参考止损", f"{f_rep.stop_loss}", f"2R 目标 {f_rep.take_profit_2r}")
+        k6.metric("5日上涨概率", f"{fc_rep.prob_up_5d_pct}%" if fc_rep else "N/A", f"可靠性 {fc_rep.reliability_weight}" if fc_rep else "")
+
+        t1, t2, t3, t4, t5 = st.tabs(
+            ["📊 融合归因与风控", "⚡ 多空翻转 K 线", "🔮 5日厚尾概率锥", "🏛️ 财报 · 筹码 · 舆情", "📜 历史信号实盘追踪"]
         )
 
-    k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("融合总分", f"{f_rep.fusion_score:+.1f}", f"置信 {f_rep.conviction_pct}%")
-    k2.metric("最终建议", f_rep.action.split(" ")[-1], f"单票上限 {f_rep.max_position_pct}%")
-    k3.metric("跨源分歧 / 覆盖", f"{f_rep.conflict_pct}%", f"覆盖率 {f_rep.data_coverage_pct}%", delta_color="inverse")
-    k4.metric("翻转 / 临界价", f"{f_rep.flip_trigger_price}", f"{f_rep.flip_status} ({dir_rep.dist_to_flip_pct:+.2f}%)")
-    k5.metric("2×ATR 参考止损", f"{f_rep.stop_loss}", f"2R 目标 {f_rep.take_profit_2r}")
-    k6.metric("5日上涨概率", f"{fc_rep.prob_up_5d_pct}%" if fc_rep else "N/A", f"可靠性 {fc_rep.reliability_weight}" if fc_rep else "")
-
-    t1, t2, t3, t4, t5 = st.tabs(
-        ["📊 融合归因与风控", "⚡ 多空翻转 K 线", "🔮 5日厚尾概率锥", "🏛️ 财报 · 筹码 · 舆情", "📜 历史信号实盘追踪"]
-    )
-
-    with t1:
-        col_a, col_b = st.columns([1.2, 1])
-        with col_a:
-            dim_df = pd.DataFrame(
-                {
-                    "维度": list(f_rep.dimension_scores.keys()),
-                    "标准化得分": list(f_rep.dimension_scores.values()),
-                    "生效权重%": [f_rep.active_weights.get(k, 0.0) for k in f_rep.dimension_scores.keys()],
-                }
-            )
-            fig_dim = px.bar(
-                dim_df,
-                x="标准化得分",
-                y="维度",
-                orientation="h",
-                text="生效权重%",
-                color="标准化得分",
-                color_continuous_scale=["#FF5252", "#848E9C", "#00E676"],
-                range_color=[-100, 100],
-                title="各正交维度得分与动态重归一化权重",
-            )
-            fig_dim.update_traces(texttemplate="权重 %{text:.1f}%", textposition="outside")
-            st.plotly_chart(style_terminal_chart(fig_dim, height=340), width="stretch")
-        with col_b:
-            st.markdown("#### 🛡️ 策略执行与风控提示")
-            st.write(f"- **翻转确认**：{flip_conf.label}")
-            st.write(f"- **翻转状态**：{f_rep.flip_status}（临界价 `{f_rep.flip_trigger_price}`，距现价 `{dir_rep.dist_to_flip_pct:+.2f}%`）")
-            st.write(f"- **动态调策**：{dir_rep.strategy_adjustment}")
-            st.write(f"- **多周期共振**：{'🟢 日线与盘中方向一致' if f_rep.mtf_aligned else '🟡 大小周期存在分歧（已自动降权）'}")
-            st.write(f"- **数据健康**：{'🟢 正常' if (health_rep.ok and not health_rep.flags) else '⚠️ ' + '；'.join(health_rep.flags)}（尾K `{health_rep.last_bar_time}`）")
-            if f_rep.flags:
-                st.markdown("**触发风控/校准标签：**")
-                for fl in f_rep.flags:
-                    st.write(f"- {fl}")
-            else:
-                st.write("- 当前无异常风控警示。")
-
-    with t2:
-        df_plot = dir_rep.df.tail(85)
-        fig_k = go.Figure()
-        fig_k.add_trace(
-            go.Candlestick(
-                x=df_plot.index,
-                open=df_plot["Open"],
-                high=df_plot["High"],
-                low=df_plot["Low"],
-                close=df_plot["Close"],
-                name="K线",
-            )
-        )
-        fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["ema20"], name="EMA20", line=dict(color="#2962FF", width=1.5)))
-        if dir_rep.vwap is not None:
-            fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["vwap"], name="VWAP", line=dict(color="#AB47BC", dash="dot")))
-        fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["st_line"].where(df_plot["st_dir"] == 1), name="多头防守轨", line=dict(color="#00E676", width=2)))
-        fig_k.add_trace(go.Scatter(x=df_plot.index, y=df_plot["st_line"].where(df_plot["st_dir"] == -1), name="空头压制轨", line=dict(color="#FF5252", width=2)))
-        fig_k.update_layout(title=f"{dir_rep.ticker} ({intra_iv}) · {dir_rep.flip_status} · 临界价 {dir_rep.flip_trigger_price}", xaxis_rangeslider_visible=False)
-        st.plotly_chart(style_terminal_chart(fig_k, height=440), width="stretch")
-
-    with t3:
-        if fc_rep is None:
-            st.warning("该标的样本不足，跳过 5 日厚尾概率预测。")
-        else:
-            st.info(fc_rep.signal_summary)
-            c_fc1, c_fc2, c_fc3, c_fc4 = st.columns(4)
-            c_fc1.metric("样本外胜率", f"{fc_rep.oos_directional_accuracy_pct}%", f"独立块≈{fc_rep.effective_oos_blocks}")
-            c_fc2.metric("Brier 校准分", f"{fc_rep.brier_score}", "越低于 0.25 越准", delta_color="inverse")
-            c_fc3.metric("5日 P10 ~ P90", f"{fc_rep.p10_5d_price} ~ {fc_rep.p90_5d_price}")
-            c_fc4.metric("Purged CV α", f"{fc_rep.selected_alpha}", f"融合权重 {fc_rep.reliability_weight}")
-
-            hist_df = MarketDataService().get_ohlcv(fc_rep.ticker, period="3mo").tail(35)
-            if not hist_df.empty:
-                ft = fc_rep.forecast_table
-                x_hist = [d.strftime("%Y-%m-%d") for d in hist_df.index]
-                y_hist = hist_df["Close"].tolist()
-                x_fut = [x_hist[-1]] + ft["预测交易日"].tolist()
-
-                fig_fc = go.Figure()
-                fig_fc.add_trace(go.Scatter(x=x_hist, y=y_hist, name="历史收盘", line=dict(color="#2962FF", width=2)))
-                fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P90乐观上沿"].tolist(), name="P90 上沿", line=dict(color="#00E676", dash="dot")))
-                fig_fc.add_trace(
-                    go.Scatter(
-                        x=x_fut,
-                        y=[y_hist[-1]] + ft["P10悲观下沿"].tolist(),
-                        name="P10 下沿",
-                        fill="tonexty",
-                        fillcolor="rgba(41, 98, 255, 0.14)",
-                        line=dict(color="#FF5252", dash="dot"),
-                    )
+        with t1:
+            col_a, col_b = st.columns([1.2, 1])
+            with col_a:
+                dim_df = pd.DataFrame(
+                    {
+                        "维度": list(f_rep.dimension_scores.keys()),
+                        "标准化得分": list(f_rep.dimension_scores.values()),
+                        "生效权重%": [f_rep.active_weights.get(k, 0.0) for k in f_rep.dimension_scores.keys()],
+                    }
                 )
-                fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P50中性中枢"].tolist(), name="P50 中枢", line=dict(color="#FFD740", width=2.5, dash="dash")))
-                fig_fc.update_layout(title=f"{fc_rep.ticker} 未来 5 日残差 Bootstrap 厚尾概率锥")
-                st.plotly_chart(style_terminal_chart(fig_fc, height=390), width="stretch")
+                fig_dim = px.bar(
+                    dim_df,
+                    x="标准化得分",
+                    y="维度",
+                    orientation="h",
+                    text="生效权重%",
+                    color="标准化得分",
+                    color_continuous_scale=["#FF5252", "#848E9C", "#00E676"],
+                    range_color=[-100, 100],
+                    title="各正交维度得分与动态重归一化权重",
+                )
+                fig_dim.update_traces(texttemplate="权重 %{text:.1f}%", textposition="outside")
+                st.plotly_chart(style_terminal_chart(fig_dim, height=340), width="stretch")
+            with col_b:
+                st.markdown("#### 🛡️ 策略执行与风控提示")
+                st.write(f"- **翻转确认**：{flip_conf.label}")
+                st.write(f"- **翻转状态**：{f_rep.flip_status}（临界价 `{f_rep.flip_trigger_price}`，距现价 `{dir_rep.dist_to_flip_pct:+.2f}%`）")
+                st.write(f"- **动态调策**：{dir_rep.strategy_adjustment}")
+                st.write(f"- **多周期共振**：{'🟢 日线与盘中方向一致' if f_rep.mtf_aligned else '🟡 大小周期存在分歧（已自动降权）'}")
+                st.write(f"- **数据健康**：{'🟢 正常' if (health_rep.ok and not health_rep.flags) else '⚠️ ' + '；'.join(health_rep.flags)}（尾K `{health_rep.last_bar_time}`）")
+                if f_rep.flags:
+                    st.markdown("**触发风控/校准标签：**")
+                    for fl in f_rep.flags:
+                        st.write(f"- {fl}")
+                else:
+                    st.write("- 当前无异常风控警示。")
+
+        with t2:
+            fig_k = _build_candlestick_fig(dir_rep, intra_iv, ticket=ticket, show_ticket_levels=True)
+            st.plotly_chart(style_terminal_chart(fig_k, height=440), width="stretch")
+
+        with t3:
+            if fc_rep is None:
+                st.warning("该标的样本不足，跳过 5 日厚尾概率预测。")
             else:
-                st.warning("历史行情拉取为空，暂无法绘制概率锥曲线。")
+                st.info(fc_rep.signal_summary)
+                c_fc1, c_fc2, c_fc3, c_fc4 = st.columns(4)
+                c_fc1.metric("样本外胜率", f"{fc_rep.oos_directional_accuracy_pct}%", f"独立块≈{fc_rep.effective_oos_blocks}")
+                c_fc2.metric("Brier 校准分", f"{fc_rep.brier_score}", "越低于 0.25 越准", delta_color="inverse")
+                c_fc3.metric("5日 P10 ~ P90", f"{fc_rep.p10_5d_price} ~ {fc_rep.p90_5d_price}")
+                c_fc4.metric("Purged CV α", f"{fc_rep.selected_alpha}", f"融合权重 {fc_rep.reliability_weight}")
 
-    with t4:
-        m_left, m_right = st.columns(2)
-        with m_left:
-            st.markdown(f"#### 🏛️ 基本面质量：{fq_rep.grade}（{fq_rep.quality_score} 分）")
-            if sec_rep:
-                st.write(f"- **SEC CIK**：`{sec_rep.cik}` | 最新报告：`{sec_rep.latest_filing_form}` ({sec_rep.latest_filing_date})")
-                st.write(f"- **营收 / 增速**：`{sec_rep.revenue_b}B` (`{sec_rep.revenue_yoy_pct}%`) | **净利润**：`{sec_rep.net_income_b}B` | **ROE**：`{sec_rep.roe_pct}%`")
-                st.write(f"- **近 30 天高管 Form 4 申报**：`{sec_rep.form4_count_30d}` 份")
-            if hk_rep:
-                st.markdown("#### 🇭🇰 港股筹码面（HKEX 沽空 + 南向资金）")
-                st.write(f"- **数据日期**：`{hk_rep.as_of_date}` | **当日沽空额**：`{hk_rep.short_sell_turnover_hkd_m}M HKD`")
-                st.write(f"- **南向持股比例**：`{hk_rep.southbound_hold_ratio_pct}%` | **近 5 日变动**：`{hk_rep.southbound_5d_chg_pct}%`")
-            for hl in fq_rep.highlights:
-                st.success(f"✅ {hl}")
-            for rf in fq_rep.red_flags:
-                st.warning(f"⚠️ {rf}")
+                hist_df = MarketDataService().get_ohlcv(fc_rep.ticker, period="3mo").tail(35)
+                if not hist_df.empty:
+                    ft = fc_rep.forecast_table
+                    x_hist = [d.strftime("%Y-%m-%d") for d in hist_df.index]
+                    y_hist = hist_df["Close"].tolist()
+                    x_fut = [x_hist[-1]] + ft["预测交易日"].tolist()
 
-        with m_right:
-            st.markdown(f"#### 📰 舆情与事件避雷：{nw_rep.sentiment_label}（{nw_rep.sentiment_score} 分 · 有效新闻 {nw_rep.matched_count} 条）")
-            for vr in nw_rep.veto_reasons:
-                st.error(vr)
-            if nw_rep.headlines:
-                for h in nw_rep.headlines:
-                    st.write(f"- {h}")
+                    fig_fc = go.Figure()
+                    fig_fc.add_trace(go.Scatter(x=x_hist, y=y_hist, name="历史收盘", line=dict(color="#2962FF", width=2)))
+                    fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P90乐观上沿"].tolist(), name="P90 上沿", line=dict(color="#00E676", dash="dot")))
+                    fig_fc.add_trace(
+                        go.Scatter(
+                            x=x_fut,
+                            y=[y_hist[-1]] + ft["P10悲观下沿"].tolist(),
+                            name="P10 下沿",
+                            fill="tonexty",
+                            fillcolor="rgba(41, 98, 255, 0.14)",
+                            line=dict(color="#FF5252", dash="dot"),
+                        )
+                    )
+                    fig_fc.add_trace(go.Scatter(x=x_fut, y=[y_hist[-1]] + ft["P50中性中枢"].tolist(), name="P50 中枢", line=dict(color="#FFD740", width=2.5, dash="dash")))
+                    fig_fc.update_layout(title=f"{fc_rep.ticker} 未来 5 日残差 Bootstrap 厚尾概率锥")
+                    st.plotly_chart(style_terminal_chart(fig_fc, height=390), width="stretch")
+                else:
+                    st.warning("历史行情拉取为空，暂无法绘制概率锥曲线。")
+
+        with t4:
+            m_left, m_right = st.columns(2)
+            with m_left:
+                st.markdown(f"#### 🏛️ 基本面质量：{fq_rep.grade}（{fq_rep.quality_score} 分）")
+                if sec_rep:
+                    st.write(f"- **SEC CIK**：`{sec_rep.cik}` | 最新报告：`{sec_rep.latest_filing_form}` ({sec_rep.latest_filing_date})")
+                    st.write(f"- **营收 / 增速**：`{sec_rep.revenue_b}B` (`{sec_rep.revenue_yoy_pct}%`) | **净利润**：`{sec_rep.net_income_b}B` | **ROE**：`{sec_rep.roe_pct}%`")
+                    st.write(f"- **近 30 天高管 Form 4 申报**：`{sec_rep.form4_count_30d}` 份")
+                if hk_rep:
+                    st.markdown("#### 🇭🇰 港股筹码面（HKEX 沽空 + 南向资金）")
+                    st.write(f"- **数据日期**：`{hk_rep.as_of_date}` | **当日沽空额**：`{hk_rep.short_sell_turnover_hkd_m}M HKD`")
+                    st.write(f"- **南向持股比例**：`{hk_rep.southbound_hold_ratio_pct}%` | **近 5 日变动**：`{hk_rep.southbound_5d_chg_pct}%`")
+                for hl in fq_rep.highlights:
+                    st.success(f"✅ {hl}")
+                for rf in fq_rep.red_flags:
+                    st.warning(f"⚠️ {rf}")
+
+            with m_right:
+                st.markdown(f"#### 📰 舆情与事件避雷：{nw_rep.sentiment_label}（{nw_rep.sentiment_score} 分 · 有效新闻 {nw_rep.matched_count} 条）")
+                for vr in nw_rep.veto_reasons:
+                    st.error(vr)
+                if nw_rep.headlines:
+                    for h in nw_rep.headlines:
+                        st.write(f"- {h}")
+                else:
+                    st.caption("近期未检索到高相关公司新闻。")
+
+        with t5:
+            st.caption("由每日盘后定时任务自动落盘至 `data/signal_ledger.jsonl`，满 5 个交易日后自动回验真实涨跌幅。")
+            stats, audit_df = evaluate_signal_ledger()
+            if stats["total"] == 0:
+                st.info("暂无历史信号台账记录；等每日飞书日报任务跑过 1 次后，这里会自动累计真实胜率与回验明细。")
             else:
-                st.caption("近期未检索到高相关公司新闻。")
-
-    with t5:
-        st.caption("由每日盘后定时任务自动落盘至 `data/signal_ledger.jsonl`，满 5 个交易日后自动回验真实涨跌幅。")
-        stats, audit_df = evaluate_signal_ledger()
-        if stats["total"] == 0:
-            st.info("暂无历史信号台账记录；等每日飞书日报任务跑过 1 次后，这里会自动累计真实胜率与回验明细。")
-        else:
-            a1, a2, a3, a4 = st.columns(4)
-            a1.metric("累计记录信号", f"{stats['total']} 条")
-            a2.metric("已满 5 日可验样本", f"{stats['matured']} 条")
-            a3.metric("实盘方向胜率", f"{stats['win_rate_pct']}%")
-            a4.metric("看多信号 5 日均收益", f"{stats['avg_long_ret_pct']:+.2f}%")
-            st.dataframe(audit_df, width="stretch", hide_index=True)
+                a1, a2, a3, a4 = st.columns(4)
+                a1.metric("累计记录信号", f"{stats['total']} 条")
+                a2.metric("已满 5 日可验样本", f"{stats['matured']} 条")
+                a3.metric("实盘方向胜率", f"{stats['win_rate_pct']}%")
+                a4.metric("看多信号 5 日均收益", f"{stats['avg_long_ret_pct']:+.2f}%")
+                st.dataframe(audit_df, width="stretch", hide_index=True)
 
 st.markdown("---")
 render_glossary_and_disclaimer()
