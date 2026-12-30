@@ -18,10 +18,11 @@ from quant_studio.analytics.fusion_engine import FusionSignalEngine
 from quant_studio.config.market_calendar import MarketCalendar
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.data.watchlist import load_hk_watchlist
-from quant_studio.portfolio.trade_ledger import TradeLedger
 from quant_studio.ops.price_alerts import check_and_dispatch_price_alerts
+from quant_studio.portfolio.trade_ledger import TradeLedger
 
 COOLDOWN_PATH = Path("data/alert_cooldown.json")
+PORTFOLIO_PATH = Path("data/paper_portfolio.json")
 COOLDOWN_SECONDS = int(os.getenv("QS_ALERT_COOLDOWN_SEC", str(4 * 3600)))
 DEFAULT_US_CORE = ["NVDA", "TSLA", "AAPL", "MSFT"]
 
@@ -45,6 +46,34 @@ def _save_cooldown(state: dict[str, float]) -> None:
 def _can_emit(cooldown: dict[str, float], event_key: str) -> bool:
     last_ts = float(cooldown.get(event_key, 0.0))
     return (time.time() - last_ts) >= COOLDOWN_SECONDS
+
+
+def _load_merged_positions() -> dict[str, dict[str, float]]:
+    """合并 TradeLedger 与 data/paper_portfolio.json 持仓（优先 TradeLedger）。"""
+    merged: dict[str, dict[str, float]] = {}
+
+    if PORTFOLIO_PATH.exists():
+        try:
+            raw = json.loads(PORTFOLIO_PATH.read_text(encoding="utf-8"))
+            for h in raw.get("holdings", []) or []:
+                tk = normalize_ticker(str(h.get("ticker", "")))
+                sh = float(h.get("shares", 0.0) or 0.0)
+                cost = float(h.get("avg_cost", 0.0) or 0.0)
+                if tk and sh > 0:
+                    merged[tk] = {"shares": sh, "avg_cost": cost}
+        except Exception:
+            pass
+
+    try:
+        ledger = TradeLedger()
+        for tk, pos in ledger.get_open_positions().items():
+            norm_tk = normalize_ticker(tk)
+            if norm_tk and pos.shares > 0:
+                merged[norm_tk] = {"shares": float(pos.shares), "avg_cost": float(pos.avg_cost)}
+    except Exception:
+        pass
+
+    return merged
 
 
 def send_feishu_alert(title: str, lines: list[str]) -> bool:
@@ -79,13 +108,31 @@ def send_feishu_alert(title: str, lines: list[str]) -> bool:
 
 
 def run_intraday_sentinel(interval: str = "1h", force_run: bool = False) -> list[dict[str, str]]:
-    """仅在目标市场开盘时运行；检测收盘确认换挡、黑天鹅熔断与持仓破止损。"""
+    """仅在目标市场开盘（或 force_run=True）时运行：检测换挡、避雷熔断、持仓破止损与订阅点位到价。"""
     hk_open = MarketCalendar.get_session_status("HK").is_open
     us_open = MarketCalendar.get_session_status("US").is_open
 
-    ledger = TradeLedger()
-    open_positions = ledger.get_open_positions()
-    candidates = list(dict.fromkeys([normalize_ticker(t) for t in (DEFAULT_US_CORE + load_hk_watchlist() + list(open_positions.keys()))]))
+    if not force_run and not hk_open and not us_open:
+        print(f"[Sentinel] 当前美港股均未开盘，跳过轮询。{MarketCalendar.format_dual_session_banner()}")
+        return []
+
+    # 1. 优先执行用户订阅的「买卖点 / 止损 / 止盈」到价盯盘
+    try:
+        price_hits = check_and_dispatch_price_alerts()
+        if price_hits:
+            print(f"[Sentinel] 触发订阅到价告警 {len(price_hits)} 条: {', '.join(price_hits)}")
+        else:
+            print("[Sentinel] 订阅到价盯盘巡检完成，暂无触发。")
+    except Exception as exc:
+        print(f"[Sentinel] 订阅到价盯盘异常（已跳过不影响主哨兵）: {exc}")
+
+    # 2. 主哨兵：扫描核心池 + 港股自选 + 合并持仓
+    open_positions = _load_merged_positions()
+    candidates = list(
+        dict.fromkeys(
+            [normalize_ticker(t) for t in (DEFAULT_US_CORE + load_hk_watchlist() + list(open_positions.keys()))]
+        )
+    )
 
     active_tickers = []
     for tk in candidates:
@@ -94,7 +141,6 @@ def run_intraday_sentinel(interval: str = "1h", force_run: bool = False) -> list
             active_tickers.append(tk)
 
     if not active_tickers:
-        print(f"[Sentinel] 当前美港股均未开盘，跳过轮询。{MarketCalendar.format_dual_session_banner()}")
         return []
 
     cooldown = _load_cooldown()
@@ -137,17 +183,17 @@ def run_intraday_sentinel(interval: str = "1h", force_run: bool = False) -> list
                 )
                 cooldown[key] = time.time()
 
-        # 事件 3：现有多头持仓跌破参考止损位
+        # 事件 3：现有多头持仓跌破参考止损位（兼容 TradeLedger 与 paper_portfolio.json）
         pos = open_positions.get(tk)
-        if pos and pos.shares > 0 and f_rep.stop_loss > 0:
-            if float(f_rep.last_price) <= float(f_rep.stop_loss) and float(f_rep.stop_loss) < float(pos.avg_cost) * 1.15:
+        if pos and pos["shares"] > 0 and f_rep.stop_loss > 0:
+            if float(f_rep.last_price) <= float(f_rep.stop_loss) and float(f_rep.stop_loss) < float(pos["avg_cost"]) * 1.15:
                 key = f"{tk}:stop_breach"
                 if _can_emit(cooldown, key):
                     triggered.append(
                         {
                             "ticker": tk,
                             "type": "持仓破止损",
-                            "detail": f"现价 {f_rep.last_price} <= 参考止损 {f_rep.stop_loss}（持仓均价 {pos.avg_cost:.2f}，数量 {pos.shares}）",
+                            "detail": f"现价 {f_rep.last_price} <= 参考止损 {f_rep.stop_loss}（持仓均价 {pos['avg_cost']:.2f}，数量 {pos['shares']:g}）",
                         }
                     )
                     cooldown[key] = time.time()
@@ -164,5 +210,8 @@ def run_intraday_sentinel(interval: str = "1h", force_run: bool = False) -> list
 
 
 if __name__ == "__main__":
-    run_intraday_sentinel(interval=os.getenv("QS_SENTINEL_INTERVAL", "1h"))
-    check_and_dispatch_price_alerts()
+    force_flag = os.getenv("QS_FORCE_RUN", "").strip().lower() in {"1", "true", "yes"}
+    run_intraday_sentinel(
+        interval=os.getenv("QS_SENTINEL_INTERVAL", "1h"),
+        force_run=force_flag,
+    )
