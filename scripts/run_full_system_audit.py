@@ -242,6 +242,10 @@ def main() -> None:
 
     audit = run_full_system_audit(ohlcv_map, bench_map, oos_days=args.oos_days)
     cal_notes = _apply_governed_calibration(audit)
+    from quant_studio.analytics.market_split_calibrator import run_market_split_calibration
+    split_cal = run_market_split_calibration(ohlcv_map, bench_map, oos_days=args.oos_days, calibrated_path=CALIBRATED_PATH)
+    cal_notes.extend(split_cal.get("notes") or [])
+    
     md = _render_markdown(audit, cal_notes)
 
     FULL_REPORT_JSON.parent.mkdir(parents=True, exist_ok=True)
