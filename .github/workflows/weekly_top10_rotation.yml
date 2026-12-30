@@ -11,6 +11,19 @@ on:
         required: false
         default: "10"
         type: string
+      run_backtest:
+        description: "是否附带运行 V2 轮动样本外回测验真"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      oos_days:
+        description: "样本外回测交易日数（默认 500）"
+        required: false
+        default: "500"
+        type: string
       force_download:
         description: "是否忽略缓存强制拉取最新行情"
         required: false
@@ -30,7 +43,7 @@ concurrency:
 jobs:
   weekly-rotation:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,8 +72,11 @@ jobs:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
         run: |
-          ARGS="--top-n ${{ inputs.top_n || '10' }}"
-          if [ "${{ inputs.force_download }}" = "true" ]; then
+          ARGS="--top-n ${{ inputs.top_n || '10' }} --oos-days ${{ inputs.oos_days || '500' }}"
+          if [ "${{ inputs.run_backtest || 'true' }}" = "true" ]; then
+            ARGS="$ARGS --backtest"
+          fi
+          if [ "${{ inputs.force_download || 'false' }}" = "true" ]; then
             ARGS="$ARGS --force-download"
           fi
           python scripts/run_weekly_top10_rotation.py $ARGS
