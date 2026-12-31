@@ -24,6 +24,7 @@ from quant_studio.analytics.daily_review_engine import (
 from quant_studio.analytics.metrics import compute_performance_metrics
 from quant_studio.analytics.oos_validator import _strip_tz_index
 from quant_studio.data.cache import MarketDataService
+from quant_studio.data.geo_politics import fetch_geopolitical_report
 from quant_studio.execution_oms.forward_tracker import ForwardPaperTracker
 from quant_studio.screener.universe import UniverseManager
 
@@ -138,6 +139,19 @@ def main() -> None:
     review_payload = build_daily_market_review(review_ohlcv, review_idx)
     rev_path = save_daily_review_snapshot(review_payload, "data/daily_market_review.json")
     print(f"Wrote {rev_path} ({rev_path.stat().st_size} bytes)")
+
+    # 同步生成《实时宏观/非农/特朗普/黑天鹅监控雷达》快照 data/geo_macro_radar.json
+    try:
+        geo_rep = fetch_geopolitical_report(force_refresh=True)
+        radar_payload = {
+            "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            **geo_rep.model_dump(),
+        }
+        radar_path = Path("data/geo_macro_radar.json")
+        radar_path.write_text(json.dumps(radar_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Wrote {radar_path} ({radar_path.stat().st_size} bytes)")
+    except Exception as exc:
+        print("Geo macro radar snapshot warning:", exc)
 
 
 if __name__ == "__main__":
