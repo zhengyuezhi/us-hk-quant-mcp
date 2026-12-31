@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 _EVENT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _EVENT_TTL_SEC = 60.0  # 1 分钟准实时单股事件监测
-_STOCK_EVENTS_REV = 5
+_STOCK_EVENTS_REV = 6
 
 _BLOWUP_CRITICAL_KW = (
     "财务造假", "造假", "审计辞任", "核数师辞任", "退市", "停牌", "证监会调查", "立案调查",
@@ -189,7 +189,7 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
             tk_obj = None
 
         if tk_obj is not None:
-            # 1) 独立获取除权除息日（受全局 Crumb 熔断保护，避免 401 刷屏或中断后续 IPO 解禁日计算）
+            # 1) 独立获取除权除息日（Yahoo 401 熔断或缺失时，美股自动切 Nasdaq 官方 API 互补）
             if not is_yf_crumb_blocked():
                 try:
                     cal = getattr(tk_obj, "calendar", None)
@@ -200,6 +200,10 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
                 except Exception as exc:
                     if is_crumb_error(exc):
                         trip_yf_crumb_breaker(900.0)
+            if ex_div_date is None and not sym.endswith(".HK"):
+                from quant_studio.data.alt_fundamentals import fetch_nasdaq_ex_dividend
+
+                ex_div_date = fetch_nasdaq_ex_dividend(sym)
 
             # 2) 独立获取上市首日：优先直连 Yahoo v8 chart meta.firstTradeDate（150ms、免版本差异与404），兜底 history_metadata / info
             first_trade_raw = None
