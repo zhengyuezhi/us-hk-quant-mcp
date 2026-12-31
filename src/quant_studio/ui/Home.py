@@ -118,10 +118,29 @@ else:
 
 render_page_header(
     title="美港股智能投研主页 · Quant Studio",
-    subtitle=f"每天自动刷新 4 次（最近更新：{updated_at}）· 10 秒看懂今天能不能买、重点看哪几只、怎么操作",
+    subtitle=f"盘中行情与快讯每 60 秒自动直拉 · 10 秒看懂今天能不能买、核心异动与精选清单",
     badge_text=f"今日天气：{weather_tag}",
     badge_level=badge_lvl,
 )
+
+# 置顶 Tier-0 重大异动实时播报条（原油/黄金/期指共振 + 南向百亿资金 + 高危黑天鹅，0 延迟第一时间提醒）
+_top_ca = _cached_cross_asset_pulse() if "_cached_cross_asset_pulse" in globals() else {}
+_top_sb = None
+try:
+    import quant_studio.data.cn_free_feeds as _cn_top
+    if hasattr(_cn_top, "fetch_cross_asset_pulse"):
+        _top_ca = _cn_top.fetch_cross_asset_pulse(timeout=4)
+    if hasattr(_cn_top, "fetch_hk_southbound_flow"):
+        _top_sb = _cn_top.fetch_hk_southbound_flow(timeout=4)
+except Exception:
+    pass
+
+_urgent_msgs: list[str] = list(_top_ca.get("resonance_alerts") or [])
+if _top_sb and abs(float(_top_sb.get("total_net_buy_yi", 0.0))) >= 80.0:
+    _v = float(_top_sb["total_net_buy_yi"])
+    _urgent_msgs.append(f"港股通南向资金今日{'大幅净流入' if _v > 0 else '大幅净流出'} {_v:+.2f} 亿元")
+if _urgent_msgs:
+    st.error("**🚨 实时核心异动提醒（最影响当前走势）**：" + "  ｜  ".join(_urgent_msgs))
 
 # ==================== 第一屏：今天大盘能买吗？ ====================
 summary_line = rev_snap.get("one_line_summary") or "当前市场数据已同步，可先查看下方三大指数涨跌与精选关注清单。"
