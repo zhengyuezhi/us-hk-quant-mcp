@@ -19,8 +19,14 @@ from quant_studio.screener.universe import get_ticker_name
 logger = logging.getLogger(__name__)
 
 _EVENT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-_EVENT_TTL_SEC = 600.0
+_EVENT_TTL_SEC = 60.0  # 1 分钟准实时单股事件监测
 
+_BLOWUP_CRITICAL_KW = (
+    "财务造假", "造假", "审计辞任", "核数师辞任", "退市", "停牌", "证监会调查", "立案调查",
+    "债务违约", "破产", "清盘", "做空报告", "沽空报告", "集体诉讼", "实控人被查", "暴雷",
+    "fraud", "sec probe", "sec investigation", "delisting", "trading halt", "halted",
+    "bankruptcy", "auditor resign", "short seller report", "class action", "accounting irregularities",
+)
 _RISK_EVENT_KW = (
     "解禁", "减持", "配股", "增发", "供股", "折价配售", "大股东出售", "业绩预警", "盈警",
     "lock-up", "lockup", "insider selling", "secondary offering", "dilution", "profit warning", "downgrade",
@@ -81,19 +87,20 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         except Exception:
             pass
 
-    # 定向拉取个股动态（解禁/减持/配股/回购/财报）
+    # 定向拉取个股动态（解禁/减持/配股/回购/财报/暴雷）
     news_items: list[dict[str, str]] = []
     if sym.endswith(".HK"):
-        q_cn = f'"{cn_name}" OR "{sym.replace(".HK", "")}" 解禁 OR 减持 OR 配股 OR 回购 OR 财报 OR 业绩'
-        news_items.extend(_fetch_stock_rss(q_cn, hl="zh-CN", gl="CN", ceid="CN:zh-Hans", limit=6))
+        q_cn = f'"{cn_name}" OR "{sym.replace(".HK", "")}" 解禁 OR 减持 OR 配股 OR 回购 OR 财报 OR 停牌 OR 暴雷 OR 调查'
+        news_items.extend(_fetch_stock_rss(q_cn, hl="zh-CN", gl="CN", ceid="CN:zh-Hans", limit=8))
     else:
-        q_en = f'"{sym}" earnings OR lockup OR "insider selling" OR offering OR buyback OR guidance'
-        news_items.extend(_fetch_stock_rss(q_en, hl="en-US", gl="US", ceid="US:en", limit=6))
+        q_en = f'"{sym}" earnings OR lockup OR offering OR buyback OR fraud OR SEC OR delisting OR halt'
+        news_items.extend(_fetch_stock_rss(q_en, hl="en-US", gl="US", ceid="US:en", limit=8))
         if cn_name != sym:
-            news_items.extend(_fetch_stock_rss(f'"{cn_name}" 财报 OR 减持 OR 回购 OR 业绩', limit=4))
+            news_items.extend(_fetch_stock_rss(f'"{cn_name}" 财报 OR 减持 OR 回购 OR 调查 OR 暴雷', limit=4))
 
     seen: set[str] = set()
     dedup_news: list[dict[str, str]] = []
+    critical_flags: list[str] = []
     risk_flags: list[str] = []
     pos_flags: list[str] = []
 
@@ -104,7 +111,9 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         seen.add(t[:35])
         dedup_news.append(it)
         low = t.lower()
-        if any(k in low for k in _RISK_EVENT_KW):
+        if any(k in low for k in _BLOWUP_CRITICAL_KW):
+            critical_flags.append(f"🚨 {t}")
+        elif any(k in low for k in _RISK_EVENT_KW):
             risk_flags.append(f"⚠️ {t}")
         elif any(k in low for k in _POSITIVE_EVENT_KW):
             pos_flags.append(f"🟢 {t}")
@@ -115,9 +124,10 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         "earnings_days": earnings_days,
         "earnings_date": earnings_date,
         "ex_dividend_date": ex_div_date,
+        "critical_blowup_flags": critical_flags[:4],
         "risk_flags": risk_flags[:4],
         "positive_flags": pos_flags[:3],
-        "recent_news": dedup_news[:5],
+        "recent_news": dedup_news[:6],
         "checked_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }
     _EVENT_CACHE[sym] = (now, res)
