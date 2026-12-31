@@ -24,7 +24,7 @@ from quant_studio.execution_oms import (
     PreTradeRiskGate,
 )
 from quant_studio.portfolio.reconciliation import ExecutionRecord, reconcile_executions
-from quant_studio.screener.universe import UniverseManager
+from quant_studio.screener.universe import UniverseManager, format_ticker_label, get_ticker_name
 from quant_studio.ui.shared_cache import render_admin_gate
 from quant_studio.ui.theme import (
     inject_terminal_theme,
@@ -102,6 +102,7 @@ with tab_fc:
                 buy_rows = [
                     {
                         "股票代码": tk,
+                        "公司名称": get_ticker_name(tk),
                         "市场": "港股" if tk.endswith(".HK") else "美股",
                         "建议资金占比 (%)": w,
                         "操作提示": "核心配置候选，点击下方一键诊断买点",
@@ -113,8 +114,10 @@ with tab_fc:
             pass
 
     render_section_title("🔮", "查单只股票：能不能买/加仓？买几股？何时卖？", "BEGINNER-FIRST UX")
-    f1, f2, f3, f4 = st.columns([1.3, 1.3, 1.2, 1.0])
-    picked = f1.selectbox("从今日精选清单快选", ["（自定义输入）"] + _quick_picks, index=1 if _quick_picks else 0)
+    f1, f2, f3, f4 = st.columns([1.4, 1.2, 1.2, 1.0])
+    quick_options = ["（自定义输入）"] + [format_ticker_label(t) for t in _quick_picks]
+    picked_lbl = f1.selectbox("从今日精选清单快选", quick_options, index=1 if _quick_picks else 0)
+    picked = picked_lbl.split(" · ")[0] if picked_lbl != "（自定义输入）" else "（自定义输入）"
     custom_tk = f2.text_input(
         "或输入任意代码",
         value=picked if picked != "（自定义输入）" else "NVDA",
@@ -170,7 +173,7 @@ with tab_fc:
         st.caption(plan["volatility_warning"])
 
         render_beginner_4q_card(
-            ticker=rep.ticker,
+            ticker=format_ticker_label(rep.ticker),
             last_price=rep.last_price,
             win_prob_pct=rep.win_prob_pct,
             expected_value_r=rep.expected_value_r,
