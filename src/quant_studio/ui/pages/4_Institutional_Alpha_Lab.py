@@ -86,23 +86,25 @@ def _load_universe_ohlcv(universe_key: str, period: str = "3y") -> dict[str, pd.
 
 with tab_fc:
     # 0. 小白最关心问题之一：「今天可以买哪些股票？」（秒读预计算 60/40 精选清单）
+    _quick_picks: list[str] = ["NVDA", "AAPL", "0700.HK", "MSFT", "0002.HK"]
     _snap_p = Path("data/institutional_snapshot.json")
     if _snap_p.exists():
         try:
             _snap = json.loads(_snap_p.read_text(encoding="utf-8"))
             _tw = _snap.get("combined_target_weights_pct") or {}
             if _tw:
+                _quick_picks = list(_tw.keys())[:10]
                 render_section_title("🛒", "今天可以买哪些股票？（60% 美股 + 40% 港股 · 防抱团精选清单）", "INSTANT BUY LIST")
                 st.caption(
                     f"以下为系统基于 10 年实证双因子 + 防抱团配权自动筛出的当前强势候选（更新于 `{_snap.get('generated_at_utc', '')}`），"
-                    "数字代表建议资金配比，你可以在下方输入任意代码查「具体什么时候买 / 什么时候卖」。"
+                    "单票已强制封顶 ≤ 15%。你可以直接在下方一键选中任意候选股查看「买几股 / 何时买 / 何时卖」。"
                 )
                 buy_rows = [
                     {
                         "股票代码": tk,
                         "市场": "港股" if tk.endswith(".HK") else "美股",
                         "建议资金占比 (%)": w,
-                        "操作提示": "核心配置候选，可结合下方单票预测确认买点",
+                        "操作提示": "核心配置候选，点击下方一键诊断买点",
                     }
                     for tk, w in list(_tw.items())[:10]
                 ]
@@ -110,20 +112,30 @@ with tab_fc:
         except Exception:
             pass
 
-    render_section_title("🔮", "查单只股票：能不能买/加仓？买几股？何时卖？", "CAUSAL 252D ROLLING")
-    f1, f2, f3, f4 = st.columns([1.6, 1.2, 1.0, 1.0])
-    raw_ticker = f1.text_input("目标代码（美股/港股）", value="NVDA", placeholder="如 NVDA / AAPL / 0700.HK")
-    user_budget = f2.number_input("计划投入本金（对应币种）", min_value=1000.0, max_value=10_000_000.0, value=20_000.0, step=1000.0)
-    max_loss_pct = f3.slider("单笔最多愿亏 (%)", min_value=1, max_value=5, value=2) / 100.0
-    horizon_d = f4.selectbox("打算持有周期 (交易日)", [10, 20, 40], index=1)
+    render_section_title("🔮", "查单只股票：能不能买/加仓？买几股？何时卖？", "BEGINNER-FIRST UX")
+    f1, f2, f3, f4 = st.columns([1.3, 1.3, 1.2, 1.0])
+    picked = f1.selectbox("从今日精选清单快选", ["（自定义输入）"] + _quick_picks, index=1 if _quick_picks else 0)
+    custom_tk = f2.text_input(
+        "或输入任意代码",
+        value=picked if picked != "（自定义输入）" else "NVDA",
+        placeholder="如 NVDA / AAPL / 0700.HK",
+    )
+    raw_ticker = custom_tk.strip() or (picked if picked != "（自定义输入）" else "NVDA")
+    user_budget = f3.number_input("计划投入本金（对应币种）", min_value=1000.0, max_value=10_000_000.0, value=20_000.0, step=1000.0)
+    max_loss_pct = f4.slider("单笔最多愿亏 (%)", min_value=1, max_value=5, value=2) / 100.0
 
-    h_c1, h_c2, h_c3, h_c4 = st.columns([1.3, 1.3, 1.0, 1.0])
-    already_holding = h_c1.checkbox("我手里已经持有这只股（开启持仓诊股）", value=False)
+    h_c1, h_c2 = st.columns([1.4, 1.2])
+    already_holding = h_c1.checkbox("我手里已经持有这只股（开启持仓诊股：判断能否加仓/移动止损）", value=False)
     avg_cost = h_c2.number_input(
         "我的持仓成本价", min_value=0.01, max_value=100_000.0, value=120.0, step=1.0, disabled=not already_holding
     )
-    tp_atr = h_c3.number_input("止盈倍数 (ATR)", min_value=1.0, max_value=4.0, value=2.0, step=0.25)
-    sl_atr = h_c4.number_input("止损倍数 (ATR)", min_value=0.5, max_value=3.0, value=1.5, step=0.25)
+
+    # 将 ATR 倍数等专业参数收进折叠区，避免干扰小白决策
+    with st.expander("⚙️ 专业参数微调（默认已按 10 年实证设为最优，小白无需修改）", expanded=False):
+        adv1, adv2, adv3 = st.columns(3)
+        horizon_d = adv1.selectbox("打算持有周期 (交易日)", [10, 20, 40], index=1)
+        tp_atr = adv2.number_input("止盈倍数 (ATR)", min_value=1.0, max_value=4.0, value=2.0, step=0.25)
+        sl_atr = adv3.number_input("止损倍数 (ATR)", min_value=0.5, max_value=3.0, value=1.5, step=0.25)
 
     if st.button("一键诊断：能不能买/加仓 + 算好买几股", type="primary"):
         sym = normalize_ticker(raw_ticker)
@@ -148,7 +160,7 @@ with tab_fc:
                 avg_cost=avg_cost if already_holding else None,
             )
 
-        # 傻瓜式算仓与持仓诊股直答区
+        # 黄金三段式输出（信息零重复）：1) 傻瓜算仓 4 KPI -> 2) 小白 4 问直答 -> 3) 仪表盘与价格锥图
         st.success(f"**{plan['headline']}** — {plan['coach_advice']}")
         p1, p2, p3, p4 = st.columns(4)
         p1.metric("建议买入股数", f"{plan['recommended_shares']} 股", f"每手 {plan['lot_size']} 股")
@@ -157,7 +169,6 @@ with tab_fc:
         p4.metric("涨到主目标预计赚", f"+{plan['tp2_profit_cash']:,.0f} {plan['currency']}", f"TP1 {plan['tp1_price']:.2f} / TP2 {plan['tp2_price']:.2f}")
         st.caption(plan["volatility_warning"])
 
-        # 小白一眼看懂的 4 问直答卡片（能不能加仓 / 何时买 / 何时卖 / 为什么）
         render_beginner_4q_card(
             ticker=rep.ticker,
             last_price=rep.last_price,
@@ -169,17 +180,6 @@ with tab_fc:
             horizon_days=rep.horizon_days,
             top_reason=rep.supporting_evidence[0].label_cn if rep.supporting_evidence else "",
             top_risk=rep.risk_evidence[0].label_cn if rep.risk_evidence else "",
-        )
-
-        render_quant_ticket_card(
-            ticker=rep.ticker,
-            action=rep.action,
-            entry_price=rep.last_price,
-            stop_loss=rep.stop_loss_price,
-            take_profit=rep.take_profit_price,
-            expected_value_r=rep.expected_value_r,
-            risk_scale=rep.suggested_risk_scale,
-            summary=rep.summary,
         )
 
         g_col, cone_col = st.columns([1, 1.5])
