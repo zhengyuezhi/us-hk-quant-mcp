@@ -21,6 +21,43 @@ PRESET_UNIVERSES: dict[str, list[str]] = {
     ],
 }
 
+TICKER_NAMES: dict[str, str] = {
+    # 美股核心科技
+    "AAPL": "苹果", "MSFT": "微软", "NVDA": "英伟达", "GOOGL": "谷歌", "AMZN": "亚马逊",
+    "META": "Meta", "TSLA": "特斯拉", "AVGO": "博通", "ORCL": "甲骨文", "CRM": "赛富时",
+    "ADBE": "Adobe", "NFLX": "奈飞", "PLTR": "Palantir", "NOW": "ServiceNow", "UBER": "优步",
+    # 美国半导体 / AI 算力
+    "TSM": "台积电", "AMD": "超威半导体", "QCOM": "高通", "TXN": "德州仪器", "INTC": "英特尔",
+    "AMAT": "应用材料", "LRCX": "泛林集团", "KLAC": "科磊", "MU": "美光科技", "MRVL": "迈威尔科技",
+    "ARM": "Arm控股", "ASML": "阿斯麦", "SMCI": "超微电脑",
+    # 港股恒生科技
+    "0700.HK": "腾讯控股", "9988.HK": "阿里巴巴", "3690.HK": "美团", "1810.HK": "小米集团",
+    "9618.HK": "京东集团", "9888.HK": "百度集团", "9999.HK": "网易", "1024.HK": "快手",
+    "0981.HK": "中芯国际", "2015.HK": "理想汽车", "9868.HK": "小鹏汽车", "9866.HK": "蔚来",
+    "0268.HK": "金蝶国际", "0285.HK": "比亚迪电子", "2382.HK": "舜宇光学",
+    # 港股高股息防御
+    "0005.HK": "汇丰控股", "0939.HK": "建设银行", "1398.HK": "工商银行", "3988.HK": "中国银行",
+    "0941.HK": "中国移动", "0883.HK": "中国海油", "0857.HK": "中国石油", "1088.HK": "中国神华",
+    "0002.HK": "中电控股", "0006.HK": "电能实业", "2388.HK": "中银香港", "0012.HK": "恒基地产",
+    "0388.HK": "香港交易所", "1299.HK": "友邦保险", "0728.HK": "中国电信",
+    # 常见美港蓝筹与指数
+    "1211.HK": "比亚迪股份", "2318.HK": "中国平安", "0016.HK": "新鸿基地产", "0001.HK": "长和",
+    "SPY": "标普500 ETF", "QQQ": "纳指100 ETF", "^HSI": "恒生指数",
+}
+
+
+def get_ticker_name(ticker: str) -> str:
+    """零延迟返回美港股中文简称，未收录则返回规范化代码本身。"""
+    sym = normalize_ticker(ticker)
+    return TICKER_NAMES.get(sym, sym)
+
+
+def format_ticker_label(ticker: str) -> str:
+    """格式化为「代码 · 中文简称」（如 0941.HK · 中国移动），便于小白一眼识别。"""
+    sym = normalize_ticker(ticker)
+    cn = TICKER_NAMES.get(sym)
+    return f"{sym} · {cn}" if cn else sym
+
 
 class UniverseManager:
     """股票池管理器：支持内置核心池、组合池及自定义代码列表的去重与规范化。"""
