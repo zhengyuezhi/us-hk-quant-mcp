@@ -111,27 +111,52 @@ def _load_or_build_review(force_refresh: bool = False) -> dict | None:
     return payload
 
 
-top_l, top_r = st.columns([5, 1])
-refresh_clicked = top_r.button("🔄 刷新实时复盘", type="primary", use_container_width=True)
-review = _load_or_build_review(force_refresh=refresh_clicked)
+def _svg_sparkline(vals: list[float], color: str, width: int = 86, height: int = 24) -> str:
+    """纯内联 SVG 20日迷你走势图（零 Plotly 开销，秒级渲染）。"""
+    if not vals or len(vals) < 2:
+        return ""
+    lo, hi = min(vals), max(vals)
+    span = max(hi - lo, 1e-6)
+    step_x = width / max(len(vals) - 1, 1)
+    pts = [
+        f"{i * step_x:.1f},{height - 2 - ((v - lo) / span) * (height - 4):.1f}"
+        for i, v in enumerate(vals)
+    ]
+    return (
+        f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" style="vertical-align:middle;">'
+        f'<polyline fill="none" stroke="{color}" stroke-width="1.8" stroke-linecap="round" '
+        f'stroke-linejoin="round" points="{" ".join(pts)}" /></svg>'
+    )
+
+
+review = _load_or_build_review(force_refresh=st.session_state.pop("_force_refresh_review", False))
 
 if review is None:
     render_page_header(
         title="美港股正式收复盘 · AI 复盘系统",
-        subtitle="尚未找到预计算快照 data/daily_market_review.json，请点击右上角「刷新实时复盘」生成。",
+        subtitle="尚未找到预计算快照 data/daily_market_review.json，请点击下方「刷新实时复盘」生成。",
         badge_text="WAITING DATA",
         badge_level="amber",
     )
+    if st.button("🔄 立即生成实时复盘", type="primary"):
+        st.session_state["_force_refresh_review"] = True
+        st.rerun()
     st.stop()
 
 risk_lvl = review.get("risk_level", "中")
 badge_lvl = "green" if risk_lvl == "低" else ("amber" if risk_lvl == "中" else "red")
 render_page_header(
     title=f"{review.get('as_of_date', '')} 美港股正式收复盘 · AI 复盘系统",
-    subtitle=f"盘型：{review.get('regime_title', '')} ｜ 更新于 {review.get('generated_at_utc', '')} ｜ 零延迟预计算快照",
+    subtitle=f"盘型：{review.get('regime_title', '')} ｜ 零延迟预计算快照（美港交易时段每 2 小时自动刷新，延迟 ≤ 2h）",
     badge_text=f"风险等级：{risk_lvl}",
     badge_level=badge_lvl,
 )
+
+bar_l, bar_r = st.columns([4.5, 1.1])
+bar_l.caption(f"🕒 快照更新时间：`{review.get('generated_at_utc', 'N/A')}` ｜ 配色标准：🟢 国际绿涨 / 🔴 国际红跌")
+if bar_r.button("🔄 刷新实时复盘", use_container_width=True):
+    st.session_state["_force_refresh_review"] = True
+    st.rerun()
 
 # ==================== ROW 1: 一句话总收口 + 盘型/市场广度圆环 ====================
 r1_l, r1_r = st.columns([1.15, 1.85])
@@ -153,15 +178,17 @@ with r1_r:
     indices = review.get("indices", [])
     ic1, ic2, ic3 = st.columns([1.2, 1.0, 1.0])
     with ic1:
-        st.markdown('<div class="rv-card-title">2. 核心指数盘型</div>', unsafe_allow_html=True)
+        st.markdown('<div class="rv-card-title">2. 核心指数盘型（含 20日趋势）</div>', unsafe_allow_html=True)
         for idx_item in indices:
             c_pct = idx_item["chg_1d_pct"]
             col = "#34D399" if c_pct >= 0 else "#FB7185"
+            spark_svg = _svg_sparkline(idx_item.get("sparkline", []), color=col)
             st.markdown(
                 f"""
-                <div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid rgba(148,163,184,0.10);">
-                    <span style="color:#CBD5E1;font-size:0.86rem;">{idx_item['label']}</span>
-                    <span class="qs-mono" style="color:{col};font-weight:700;">{idx_item['last_price']} ({c_pct:+.2f}%)</span>
+                <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid rgba(148,163,184,0.10);">
+                    <span style="color:#CBD5E1;font-size:0.84rem;min-width:110px;">{idx_item['label']}</span>
+                    <span>{spark_svg}</span>
+                    <span class="qs-mono" style="color:{col};font-weight:700;font-size:0.84rem;text-align:right;">{idx_item['last_price']} ({c_pct:+.2f}%)</span>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -249,10 +276,13 @@ if t_cards:
             <div class="rv-card">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
                     <span class="rv-pill {pill_cls}">{tc['role']}</span>
-                    <span class="qs-mono" style="font-size:0.80rem;color:#94A3B8;">5日 {tc['avg_5d_pct']:+.1f}%</span>
+                    <span class="qs-mono" style="font-size:0.75rem;color:#94A3B8;">综合分 {tc.get('theme_score', 0):+.1f}</span>
                 </div>
-                <div style="font-size:1.08rem;font-weight:700;color:#F8FAFC;margin-bottom:6px;">{tc['icon']} {tc['theme_cn']}</div>
-                <div style="font-size:0.80rem;color:#94A3B8;margin-bottom:8px;">
+                <div style="font-size:1.05rem;font-weight:700;color:#F8FAFC;margin-bottom:6px;">{tc['icon']} {tc['theme_cn']}</div>
+                <div class="qs-mono" style="font-size:0.76rem;color:#CBD5E1;margin-bottom:6px;">
+                    当日 {tc['avg_1d_pct']:+.1f}% ｜ 5日 {tc['avg_5d_pct']:+.1f}% ｜ 20日 {tc.get('avg_20d_pct', 0):+.1f}%
+                </div>
+                <div style="font-size:0.78rem;color:#94A3B8;margin-bottom:8px;">
                     宽度：<b>{tc['up_count']}/{tc['count']}</b> 上涨 ｜ <b>{tc['above_ma20_count']}/{tc['count']}</b> 站稳MA20
                 </div>
                 <div style="margin-bottom:10px;">{chips}</div>
