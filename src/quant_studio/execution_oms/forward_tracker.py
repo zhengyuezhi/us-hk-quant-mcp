@@ -78,14 +78,24 @@ class ForwardPaperTracker:
         return rec
 
     def load_records(self) -> list[ForwardSnapshotRecord]:
-        if not self.ledger_path.exists():
+        raw_rows: list[dict[str, Any]] = []
+        if self.ledger_path == Path("data/forward_oos_ledger.jsonl"):
+            try:
+                from quant_studio.data.snapshot_loader import load_jsonl_snapshot
+
+                raw_rows = load_jsonl_snapshot("forward_oos_ledger.jsonl", local_path=self.ledger_path)
+            except Exception:
+                raw_rows = []
+        if not raw_rows and self.ledger_path.exists():
+            for line in self.ledger_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                raw_rows.append(json.loads(line))
+        if not raw_rows:
             return []
         by_date: dict[str, ForwardSnapshotRecord] = {}
-        for line in self.ledger_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            raw = json.loads(line)
+        for raw in raw_rows:
             rec = ForwardSnapshotRecord(
                 date=str(raw["date"])[:10],
                 nav=float(raw["nav"]),
