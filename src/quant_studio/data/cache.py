@@ -103,7 +103,19 @@ class MarketDataService:
     @staticmethod
     def _period_to_days(period: str) -> int:
         p = (period or "1y").lower().strip()
-        mapping = {"5d": 10, "1mo": 35, "3mo": 100, "60d": 65, "6mo": 190, "1y": 370, "2y": 740, "5y": 1850}
+        mapping = {
+            "5d": 10,
+            "1mo": 35,
+            "3mo": 100,
+            "60d": 65,
+            "6mo": 190,
+            "1y": 370,
+            "2y": 740,
+            "3y": 1105,
+            "5y": 1850,
+            "10y": 3660,
+            "max": 5000,
+        }
         return mapping.get(p, 370)
 
     @staticmethod
@@ -186,6 +198,76 @@ class MarketDataService:
                     return self._patch_latest_realtime_quote(df, ticker)
         except Exception as exc:
             logger.debug("Tencent 日线热备失败 %s: %s", ticker, exc)
+        return pd.DataFrame()
+
+    def _download_eastmoney_daily(self, ticker: str, period: str) -> pd.DataFrame:
+        """
+        东方财富免 Key 直连前复权日线爬虫（fqt=1，纯 requests 零重依赖）：
+        - 港股自动映射 secid = 116.{5位代码}（如 0700.HK -> 116.00700）
+        - 美股自动探测 105(纳斯达克) / 106(纽交所) / 107(美股ETF)
+        """
+        sym = ticker.strip().upper()
+        if sym.startswith("^"):
+            return pd.DataFrame()
+
+        if sym.endswith(".HK"):
+            secids = [f"116.{sym[:-3].zfill(5)}"]
+        else:
+            secids = [f"105.{sym}", f"106.{sym}", f"107.{sym}"]
+
+        days = self._period_to_days(period)
+        lmt = min(1500, max(120, days))
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Referer": "https://quote.eastmoney.com/",
+        }
+        t0 = time.perf_counter()
+
+        for secid in secids:
+            try:
+                url = (
+                    "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+                    f"?secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
+                    "&fields2=f51,f52,f53,f54,f55,f56,f57,f58"
+                    f"&klt=101&fqt=1&end=20500101&lmt={lmt}"
+                )
+                resp = requests.get(url, timeout=6.0, headers=headers)
+                resp.raise_for_status()
+                data = resp.json().get("data") or {}
+                klines = data.get("klines") or []
+                if len(klines) < 5:
+                    continue
+                rows = []
+                for line in klines:
+                    parts = str(line).split(",")
+                    if len(parts) < 6:
+                        continue
+                    rows.append(
+                        {
+                            "Date": parts[0],
+                            "Open": float(parts[1]),
+                            "Close": float(parts[2]),
+                            "High": float(parts[3]),
+                            "Low": float(parts[4]),
+                            "Volume": float(parts[5]),
+                        }
+                    )
+                if not rows:
+                    continue
+                raw = pd.DataFrame(rows)
+                raw["Date"] = pd.to_datetime(raw["Date"])
+                df = self._normalize_df(raw.set_index("Date"))
+                if not df.empty:
+                    cutoff = pd.Timestamp.now() - pd.Timedelta(days=days)
+                    df = df[df.index >= cutoff]
+                    if not df.empty:
+                        ProviderHealthMonitor.record("eastmoney", ok=True, latency_ms=(time.perf_counter() - t0) * 1000)
+                        return self._patch_latest_realtime_quote(df, ticker)
+            except Exception as exc:
+                logger.debug("Eastmoney secid=%s 失败: %s", secid, exc)
+                continue
+
+        ProviderHealthMonitor.record("eastmoney", ok=False, latency_ms=(time.perf_counter() - t0) * 1000, error="no klines")
         return pd.DataFrame()
 
     def _download_stooq_daily(self, ticker: str, period: str) -> pd.DataFrame:
@@ -273,7 +355,22 @@ class MarketDataService:
             if (now - ts) <= ttl_sec and not cached_df.empty:
                 return cached_df.copy(), "mem_cache"
 
-        # 主源：Yahoo Finance
+        # 主源 0（可选机构付费源）：若环境配置了 POLYGON_API_KEY 或 TIINGO_API_KEY 则优先使用
+        if interval not in _INTRADAY_INTERVALS and (
+            os.getenv("POLYGON_API_KEY", "").strip() or os.getenv("TIINGO_API_KEY", "").strip()
+        ):
+            try:
+                from quant_studio.data.provider_registry import MarketDataProviderRouter
+
+                inst_df = self._normalize_df(MarketDataProviderRouter().fetch_ohlcv(ticker, period=period))
+                if not inst_df.empty:
+                    self._mem_cache[key] = (now, inst_df)
+                    self._save_disk(ticker, period, interval, inst_df)
+                    return inst_df.copy(), "live_institutional"
+            except Exception as exc:
+                logger.debug("机构主源跳过 (%s): %s", ticker, exc)
+
+        # 主源 1：Yahoo Finance
         try:
             fresh_df = self._download_yfinance(ticker, period=period, interval=interval)
             if not fresh_df.empty:
@@ -291,7 +388,15 @@ class MarketDataService:
                 self._save_disk(ticker, period, interval, tx_df)
                 return tx_df.copy(), "fallback_tencent"
 
-        # 热备 2：港股 AkShare（支持盘中与日线）
+        # 热备 2：东方财富免 Key 直连前复权日线爬虫（覆盖港股与美股）
+        if interval not in _INTRADAY_INTERVALS:
+            em_df = self._download_eastmoney_daily(ticker, period=period)
+            if not em_df.empty:
+                self._mem_cache[key] = (now, em_df)
+                self._save_disk(ticker, period, interval, em_df)
+                return em_df.copy(), "fallback_eastmoney"
+
+        # 热备 3：港股 AkShare（支持盘中与日线）
         if ticker.upper().endswith(".HK"):
             ak_df = self._download_akshare_hk(ticker, period=period, interval=interval)
             if not ak_df.empty:
