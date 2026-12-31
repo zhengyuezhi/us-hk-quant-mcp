@@ -268,7 +268,7 @@ with tab_fc:
                     },
                 )
             )
-            st.plotly_chart(style_terminal_chart(gauge, height=300), use_container_width=True)
+            st.plotly_chart(style_terminal_chart(gauge, height=300), width="stretch")
 
         with cone_col:
             cone = go.Figure()
@@ -292,7 +292,7 @@ with tab_fc:
                 )
             )
             cone.update_layout(title=f"{format_ticker_label(rep.ticker)} 未来 {horizon_d} 日 Conformal 价格区间与策略防线", yaxis_title=rule.currency)
-            st.plotly_chart(style_terminal_chart(cone, height=300), use_container_width=True)
+            st.plotly_chart(style_terminal_chart(cone, height=300), width="stretch")
 
         # 证据归因水平柱状图
         all_ev = rep.supporting_evidence + rep.risk_evidence
@@ -309,7 +309,7 @@ with tab_fc:
                 )
             )
             ev_fig.update_layout(title="可解释证据归因（各因子对胜率的边际贡献 %）", xaxis_title="胜率边际影响 (%)")
-            st.plotly_chart(style_terminal_chart(ev_fig, height=290), use_container_width=True)
+            st.plotly_chart(style_terminal_chart(ev_fig, height=290), width="stretch")
 
         # 个股事件日历与风险动态（财报日 · 除息日 · 解禁/减持/配股/回购监测）
         try:
@@ -351,7 +351,7 @@ with tab_fc:
             {"股票代码": "0941.HK", "持仓成本价": 72.0},
         ]
     )
-    hold_df = st.data_editor(default_holdings, num_rows="dynamic", use_container_width=True, key="beginner_holdings_editor")
+    hold_df = st.data_editor(default_holdings, num_rows="dynamic", width="stretch", key="beginner_holdings_editor")
     if st.button("一键批量巡检我的持仓", key="btn_patrol_holdings"):
         input_tks = [str(r.get("股票代码", "")).strip() for r in hold_df.dropna().to_dict(orient="records")]
         conflicts = detect_conflicting_etf_pairs(input_tks)
@@ -414,7 +414,7 @@ with tab_fc:
                 except Exception:
                     continue
         if patrol_rows:
-            st.dataframe(pd.DataFrame(patrol_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(patrol_rows), width="stretch", hide_index=True)
         else:
             st.warning("请至少填写 1 行有效的股票代码与持仓成本价。")
 
@@ -464,7 +464,7 @@ with tab_alpha:
                 }
                 for a in audits.values()
             ]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
             if not comp.empty:
                 latest_dt = comp.index[-1]
@@ -482,7 +482,7 @@ with tab_alpha:
                     title=f"最新截面 Top-{top_k} 强 Alpha 候选（截至 {latest_dt.strftime('%Y-%m-%d')}）",
                     yaxis_title="Composite Alpha Z-Score",
                 )
-                st.plotly_chart(style_terminal_chart(fig, height=340), use_container_width=True)
+                st.plotly_chart(style_terminal_chart(fig, height=340), width="stretch")
 
 with tab_herc:
     render_section_title("🌲", "树状真实分叉 HERC 风险平价 & 动态波动率目标", "DENDROGRAM HERC")
@@ -537,7 +537,7 @@ with tab_herc:
                 )
             )
             bar.update_layout(barmode="group", title="树状分叉 HERC vs 机械中点 HRP 权重对比", yaxis_title="权重 (%)")
-            st.plotly_chart(style_terminal_chart(bar, height=340), use_container_width=True)
+            st.plotly_chart(style_terminal_chart(bar, height=340), width="stretch")
 
 with tab_recon:
     render_section_title("🧾", "实盘 / 模拟盘成交滑点对账（Implementation Shortfall）", "OMS RECONCILIATION")
@@ -556,10 +556,10 @@ with tab_recon:
     c_l, c_r = st.columns(2)
     with c_l:
         st.markdown("**理论信号成交记录**")
-        exp_df = st.data_editor(sample_exp, num_rows="dynamic", use_container_width=True)
+        exp_df = st.data_editor(sample_exp, num_rows="dynamic", width="stretch")
     with c_r:
         st.markdown("**券商实际成交记录**")
-        act_df = st.data_editor(sample_act, num_rows="dynamic", use_container_width=True)
+        act_df = st.data_editor(sample_act, num_rows="dynamic", width="stretch")
 
     if st.button("执行实盘滑点对账", type="primary"):
         try:
@@ -595,7 +595,7 @@ with tab_recon:
         m2.metric("平均实现落差 (bps)", f"{rep.avg_implementation_shortfall_bps:+.2f}")
         m3.metric("总费用偏差", f"{rep.total_fee_drift:+.2f}")
         if rep.diffs:
-            st.dataframe(pd.DataFrame([d.__dict__ for d in rep.diffs]), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame([d.__dict__ for d in rep.diffs]), width="stretch", hide_index=True)
 
 with tab_oms:
     render_section_title("🚀", "Tier-2 实盘准入进度 & 统一 OMS 事前风控调仓台", "OMS + PROVIDER ROUTER")
@@ -614,7 +614,7 @@ with tab_oms:
     )
 
     st.info(rd.verdict)
-    st.dataframe(pd.DataFrame(rd.gate_checks), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(rd.gate_checks), width="stretch", hide_index=True)
 
     render_section_title("🛡️", "一键生成事前硬风控调仓单（Dry-Run 预演 / 写入模拟盘）", "PRE-TRADE RISK GATE")
     oms_c1, oms_c2, oms_c3 = st.columns([1.2, 1.0, 1.0])
@@ -650,7 +650,7 @@ with tab_oms:
                     row = dict(o.__dict__)
                     row["公司名称"] = get_ticker_name(o.ticker)
                     order_rows.append(row)
-                st.dataframe(pd.DataFrame(order_rows), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(order_rows), width="stretch", hide_index=True)
             else:
                 st.caption("当前持仓已接近目标权重，无需调仓。")
             if fills:
