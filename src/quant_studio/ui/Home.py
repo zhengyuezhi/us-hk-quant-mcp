@@ -258,7 +258,7 @@ with q1:
         '</div>',
         unsafe_allow_html=True,
     )
-    st.page_link("pages/4_Institutional_Alpha_Lab.py", label="去查股算仓 / 持仓巡检 →", use_container_width=True)
+    st.page_link("pages/4_Institutional_Alpha_Lab.py", label="去查股算仓 / 持仓巡检 →", width="stretch")
 
 with q2:
     st.markdown(
@@ -268,7 +268,7 @@ with q2:
         '</div>',
         unsafe_allow_html=True,
     )
-    st.page_link("pages/5_Daily_Market_Review.py", label="去看每日收盘复盘 →", use_container_width=True)
+    st.page_link("pages/5_Daily_Market_Review.py", label="去看每日收盘复盘 →", width="stretch")
 
 with q3:
     st.markdown(
@@ -278,7 +278,7 @@ with q3:
         '</div>',
         unsafe_allow_html=True,
     )
-    st.page_link("pages/1_Alpha_Terminal.py", label="去看 K 线买点与盯盘 →", use_container_width=True)
+    st.page_link("pages/1_Alpha_Terminal.py", label="去看 K 线买点与盯盘 →", width="stretch")
 
 with q4:
     st.markdown(
@@ -288,8 +288,8 @@ with q4:
         '</div>',
         unsafe_allow_html=True,
     )
-    st.page_link("pages/2_Strategy_Lab.py", label="策略历史回测 →", use_container_width=True)
-    st.page_link("pages/3_Portfolio_Cockpit.py", label="账户风险压力测试 →", use_container_width=True)
+    st.page_link("pages/2_Strategy_Lab.py", label="策略历史回测 →", width="stretch")
+    st.page_link("pages/3_Portfolio_Cockpit.py", label="账户风险压力测试 →", width="stretch")
 
 @st.cache_data(ttl=60, show_spinner=False)
 def _cached_live_geo_radar() -> dict:
@@ -400,14 +400,14 @@ with tab_sb:
         st.markdown("**南向资金净流入 Top 10**")
         in_rows = ns_data.get("southbound_inflow_top10") or []
         if in_rows:
-            st.dataframe(pd.DataFrame(in_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(in_rows), width="stretch", hide_index=True)
         else:
             st.caption("暂无南向净流入榜单数据。")
     with sc2:
         st.markdown("**南向资金净流出 Top 10**")
         out_rows = ns_data.get("southbound_outflow_top10") or []
         if out_rows:
-            st.dataframe(pd.DataFrame(out_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(out_rows), width="stretch", hide_index=True)
         else:
             st.caption("暂无南向净流出榜单数据。")
 
@@ -426,14 +426,14 @@ with tab_nb:
         st.markdown("**北向强势活跃 Top 10（收涨 · 偏流入）**")
         up_rows = ns_data.get("northbound_up_top10") or []
         if up_rows:
-            st.dataframe(pd.DataFrame(up_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(up_rows), width="stretch", hide_index=True)
         else:
             st.caption("暂无北向强势活跃榜单数据。")
     with nc2:
         st.markdown("**北向承压活跃 Top 10（收跌 · 偏流出）**")
         dn_rows = ns_data.get("northbound_down_top10") or []
         if dn_rows:
-            st.dataframe(pd.DataFrame(dn_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(dn_rows), width="stretch", hide_index=True)
         else:
             st.caption("暂无北向承压活跃榜单数据。")
 
@@ -506,7 +506,7 @@ with st.expander("专业量化指标与实时宏观数据（进阶用户展开�
             fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_neutral"], stackgroup="one", name="震荡分化%", line=dict(color="#F59E0B", width=1)))
             fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_bear"], stackgroup="one", name="高波防御%", line=dict(color="#F43F5E", width=1)))
             fig.update_layout(title="SPY 无前视 HMM 状态概率演化（近 1 年）", yaxis_title="后验概率 (%)", yaxis=dict(range=[0, 100]))
-            st.plotly_chart(style_terminal_chart(fig, height=300), use_container_width=True)
+            st.plotly_chart(style_terminal_chart(fig, height=300), width="stretch")
 
 st.markdown("---")
 render_glossary_and_disclaimer()
