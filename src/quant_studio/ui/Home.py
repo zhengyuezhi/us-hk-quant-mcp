@@ -86,6 +86,7 @@ def _load_active_price_alerts() -> list[dict]:
 # ==================== 毫秒级直读云端快照（零阻塞、零专业术语压迫感） ====================
 inst_snap = load_json_snapshot("institutional_snapshot.json") or {}
 rev_snap = load_json_snapshot("daily_market_review.json") or {}
+radar_snap = load_json_snapshot("geo_macro_radar.json") or {}
 rd = ForwardPaperTracker().evaluate_readiness()
 
 cm = inst_snap.get("combined_metrics") or {}
@@ -196,7 +197,68 @@ with q4:
     st.page_link("pages/2_Strategy_Lab.py", label="策略历史回测 →", use_container_width=True)
     st.page_link("pages/3_Portfolio_Cockpit.py", label="账户风险压力测试 →", use_container_width=True)
 
-# ==================== 第三屏：今天重点看哪几只股票？ ====================
+# ==================== 第三屏：全球宏观（非农/美联储）× 特朗普政策 × 黑天鹅实时监听 ====================
+render_section_title("", "实时风控雷达：非农/美联储 · 特朗普与美国政策 · 黑天鹅监听", "LIVE EVENT RADAR")
+r_btn_col, r_info_col = st.columns([0.28, 0.72])
+if r_btn_col.button("立即刷新实时快讯与黑天鹅雷达", key="btn_refresh_geo_radar"):
+    with st.spinner("正在实时拉取金十快讯与美国政策/非农/黑天鹅专线..."):
+        import quant_studio.data.geo_politics as _geo_mod
+        if not hasattr(_geo_mod.GeoPoliticalReport, "model_fields") or "stress_score" not in _geo_mod.GeoPoliticalReport.model_fields:
+            _geo_mod = importlib.reload(_geo_mod)
+        st.session_state["_live_geo_radar"] = _geo_mod.fetch_geopolitical_report(force_refresh=True).model_dump()
+
+active_radar = st.session_state.get("_live_geo_radar") or radar_snap
+if not active_radar:
+    try:
+        import quant_studio.data.geo_politics as _geo_mod
+        if "stress_score" not in _geo_mod.GeoPoliticalReport.model_fields:
+            _geo_mod = importlib.reload(_geo_mod)
+        active_radar = _geo_mod.fetch_geopolitical_report().model_dump()
+    except Exception:
+        active_radar = {}
+
+if active_radar:
+    st_score = int(active_radar.get("stress_score", 25))
+    rlvl = str(active_radar.get("risk_level", "NORMAL"))
+    haircut_pct = int(round(float(active_radar.get("position_haircut", 1.0)) * 100))
+    srcs = " / ".join(active_radar.get("sources_used") or ["金十数据", "US新闻专线"])
+    r_info_col.caption(
+        f"政治与黑天鹅风险指数：**{st_score}/100**（状态 `{rlvl}` · 仓位折算 `{haircut_pct}%` · 数据源：{srcs}）"
+    )
+    if rlvl == "HIGH_ALERT":
+        st.error(f"**高危黑天鹅/政策预警** — {active_radar.get('summary', '')}")
+    elif rlvl == "ELEVATED":
+        st.warning(f"**政策波动抬头提醒** — {active_radar.get('summary', '')}")
+    else:
+        st.caption(active_radar.get("summary", ""))
+
+    rc1, rc2, rc3 = st.columns(3)
+    with rc1:
+        st.markdown("**美国重磅宏观（非农 / CPI / 美联储）**")
+        m_items = active_radar.get("macro_event_alerts") or []
+        if m_items:
+            for it in m_items[:4]:
+                st.markdown(f"- `{it.get('time', '')}` [{it.get('source', '')}] {it.get('title', '')}")
+        else:
+            st.caption("暂无新增非农/美联储重磅快讯。")
+    with rc2:
+        st.markdown("**特朗普 / 关税 / 美国政策动态**")
+        t_items = active_radar.get("trump_policy_alerts") or []
+        if t_items:
+            for it in t_items[:4]:
+                st.markdown(f"- `{it.get('time', '')}` [{it.get('source', '')}] {it.get('title', '')}")
+        else:
+            st.caption("暂无新增特朗普/关税政策突发动态。")
+    with rc3:
+        st.markdown("**黑天鹅 / 战争 / 突发危机预警**")
+        s_items = active_radar.get("black_swan_alerts") or []
+        if s_items:
+            for it in s_items[:4]:
+                st.markdown(f"- ⚠️ `{it.get('time', '')}` [{it.get('source', '')}] {it.get('title', '')}")
+        else:
+            st.caption("当前未检测到极端黑天鹅突发警报。")
+
+# ==================== 第四屏：今天重点看哪几只股票？ ====================
 render_section_title("", "今日精选关注清单（美股 60% + 港股 40% · 自动防抱团）", "TODAY'S WATCHLIST")
 st.caption(
     "系统每天自动从美港股优质蓝筹中筛出趋势较强、且不会全都挤在同一板块的候选股（单只上限 15% 防踩雷）。"
@@ -245,7 +307,11 @@ with st.expander("专业量化指标与实时宏观数据（进阶用户展开�
             r3.metric("10Y 美债利率", f"{regime.macro.us10y_yield_pct}%" if regime.macro.us10y_yield_pct is not None else "N/A")
         else:
             r3.metric("10Y 美债利率", "N/A")
-        r4.metric("政策不确定性 (EPU)", f"{geo.us_epu_30d_avg}" if geo.us_epu_30d_avg is not None else "N/A", geo.risk_level)
+        r4.metric(
+            "政治与黑天鹅压力指数",
+            f"{getattr(geo, 'stress_score', 25)}/100",
+            f"{geo.risk_level}" + (f" · EPU {geo.us_epu_30d_avg}" if geo.us_epu_30d_avg is not None else ""),
+        )
 
         flashes = _cached_jin10_flashes(limit=8)
         if flashes:
