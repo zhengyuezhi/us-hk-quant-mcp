@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install lightweight dependencies
-        run: pip install --no-cache-dir pydantic requests pandas numpy
+        run: pip install --no-cache-dir pydantic pydantic-settings requests pandas numpy yfinance
       - name: Check live Jin10 + US Trump/NFP/Black-Swan radar
         env:
           PYTHONPATH: src
