@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 import time
 
 from quant_studio.analytics.fusion_engine import FusionSignalEngine
@@ -8,6 +10,51 @@ from quant_studio.data.geo_politics import fetch_geopolitical_report
 from quant_studio.data.watchlist import load_hk_watchlist
 from quant_studio.notify.feishu import send_feishu_card
 from quant_studio.portfolio.tracker import PaperPortfolioLedger
+
+
+def build_beginner_feishu_section(
+    final_mult: float,
+    reports: list,
+    snapshot_path: str | Path = "data/institutional_snapshot.json",
+) -> list[str]:
+    """生成小白也能 10 秒看懂的飞书速递板块：大盘天气 + 今日可买清单 + 单票买卖止损点。"""
+    if final_mult >= 0.80:
+        weather = f"☀️ **大盘晴天**（可正常分批操作，总仓位上限 **{int(final_mult * 100)}%**）"
+    elif final_mult >= 0.55:
+        weather = f"⛅ **大盘多云**（别追高，只轻仓低吸，总仓位上限 **{int(final_mult * 100)}%**）"
+    else:
+        weather = f"⛈️ **大盘暴雨**（管住手保本金，总仓位压至 **{int(final_mult * 100)}%** 以下）"
+
+    out: list[str] = [
+        "**🧭 零、小白 10 秒速览（今天能不能买 / 买什么 / 何时卖）**",
+        f"- 今日天气：{weather}",
+    ]
+
+    p = Path(snapshot_path)
+    if p.exists():
+        try:
+            snap = json.loads(p.read_text(encoding="utf-8"))
+            tw = snap.get("combined_target_weights_pct") or {}
+            if tw:
+                top_items = [f"`{tk}`({w}%)" for tk, w in list(tw.items())[:6]]
+                out.append(f"- 🛒 **今日 60/40 精选可买清单**：{' ｜ '.join(top_items)}")
+        except Exception:
+            pass
+
+    if reports:
+        out.append("- 🎯 **自选股直白操作建议**（含止损底线与止盈目标）：")
+        for r in sorted(reports, key=lambda x: x.fusion_score, reverse=True)[:5]:
+            if r.hard_veto or r.fusion_score < 10:
+                tip = "🔴 暂别买/别加仓"
+            elif r.fusion_score >= 30:
+                tip = f"🟢 可分批买（回踩 `{r.last_price * 0.98:.2f}` 附近更佳）"
+            else:
+                tip = f"🟡 轻仓观察（别追高，低吸位 `{r.last_price * 0.97:.2f}`）"
+            out.append(
+                f"  • **{r.ticker}**（现价 `{r.last_price}`）：{tip} ｜ 止盈 `{r.take_profit_2r}` ｜ 止损 `{r.stop_loss}`"
+            )
+    out.append("")
+    return out
 
 
 def main():
@@ -95,6 +142,10 @@ def main():
         )
     except Exception as exc:
         print("Signal audit/calibration warning:", exc)
+
+    # 将「小白 10 秒速览」置顶插入飞书卡片最开头，非专业用户也能第一时间看懂
+    beginner_lines = build_beginner_feishu_section(final_mult=final_mult, reports=reports)
+    lines = beginner_lines + lines
 
     template = "red" if (veto_count > 0 or snap.alerts or final_mult <= 0.5) else ("orange" if final_mult < 0.80 else "green")
     title = f"Quant Studio 融合风控日报（建议总仓位 {int(final_mult * 100)}%）"
