@@ -268,7 +268,7 @@ if active_radar:
         else:
             st.caption("暂无新增非农/美联储重磅快讯。")
     with rc2:
-        st.markdown("**特朗普 / 关税 / 美国政策动态**")
+        st.markdown("**美国两党（特朗普 / 民主党 / 国会 / X 舆情）**")
         t_items = active_radar.get("trump_policy_alerts") or []
         if t_items:
             for it in t_items[:4]:
@@ -284,7 +284,76 @@ if active_radar:
         else:
             st.caption("当前未检测到极端黑天鹅突发警报。")
 
-# ==================== 第四屏：今天重点看哪几只股票？ ====================
+# ==================== 第四屏：南北向资金双看板（港股通南向 × 沪深股通北向 · 前10榜） ====================
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_ns_boards() -> dict:
+    try:
+        import quant_studio.data.cn_free_feeds as _cn_mod
+
+        if not hasattr(_cn_mod, "fetch_north_south_boards"):
+            _cn_mod = importlib.reload(_cn_mod)
+        return _cn_mod.fetch_north_south_boards(timeout=6)
+    except Exception:
+        return {}
+
+
+render_section_title("", "南北向资金双看板（港股通南向 × 沪深股通北向 · 流入/流出 Top 10）", "STOCK CONNECT")
+ns_data = _cached_ns_boards()
+tab_sb, tab_nb = st.tabs(["港股通 · 南向资金看板（内地买港股）", "沪深股通 · 北向资金看板（外资买A股）"])
+
+with tab_sb:
+    sb_l = ns_data.get("southbound_live") or sb_flow or {}
+    sb_dt = ns_data.get("southbound_trade_date") or "最新交易日"
+    if sb_l:
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("南向今日总净流入", f"{sb_l.get('total_net_buy_yi', 0):+.2f} 亿", "实时更新")
+        s2.metric("港股通（沪）净流入", f"{sb_l.get('sh2hk_net_buy_yi', 0):+.2f} 亿")
+        s3.metric("港股通（深）净流入", f"{sb_l.get('sz2hk_net_buy_yi', 0):+.2f} 亿")
+        s4.metric("南向今日总成交额", f"{sb_l.get('total_turnover_yi', 0):,.2f} 亿")
+    st.caption(f"南向十大成交活跃股（沪+深合并净额，统计日：`{sb_dt}`）")
+    sc1, sc2 = st.columns(2)
+    with sc1:
+        st.markdown("**南向资金净流入 Top 10**")
+        in_rows = ns_data.get("southbound_inflow_top10") or []
+        if in_rows:
+            st.dataframe(pd.DataFrame(in_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("暂无南向净流入榜单数据。")
+    with sc2:
+        st.markdown("**南向资金净流出 Top 10**")
+        out_rows = ns_data.get("southbound_outflow_top10") or []
+        if out_rows:
+            st.dataframe(pd.DataFrame(out_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("暂无南向净流出榜单数据。")
+
+with tab_nb:
+    nb_s = ns_data.get("northbound_summary") or {}
+    nb_dt = ns_data.get("northbound_trade_date") or nb_s.get("trade_date") or "最新交易日"
+    n1, n2, n3 = st.columns(3)
+    n1.metric("北向最新总成交额", f"{nb_s['total_deal_yi']:,.2f} 亿" if nb_s.get("total_deal_yi") is not None else "N/A", f"统计日 {nb_dt}")
+    n2.metric("沪股通成交额", f"{nb_s['sh_deal_yi']:,.2f} 亿" if nb_s.get("sh_deal_yi") is not None else "N/A")
+    n3.metric("深股通成交额", f"{nb_s['sz_deal_yi']:,.2f} 亿" if nb_s.get("sz_deal_yi") is not None else "N/A")
+    st.caption(
+        f"注：交易所规则已停止披露北向单日净买额，仅披露成交总额与十大活跃股（统计日：`{nb_dt}`），以下按强弱分列活跃前 10："
+    )
+    nc1, nc2 = st.columns(2)
+    with nc1:
+        st.markdown("**北向强势活跃 Top 10（收涨 · 偏流入）**")
+        up_rows = ns_data.get("northbound_up_top10") or []
+        if up_rows:
+            st.dataframe(pd.DataFrame(up_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("暂无北向强势活跃榜单数据。")
+    with nc2:
+        st.markdown("**北向承压活跃 Top 10（收跌 · 偏流出）**")
+        dn_rows = ns_data.get("northbound_down_top10") or []
+        if dn_rows:
+            st.dataframe(pd.DataFrame(dn_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("暂无北向承压活跃榜单数据。")
+
+# ==================== 第五屏：今天重点看哪几只股票？ ====================
 render_section_title("", "今日精选关注清单（美股 60% + 港股 40% · 自动防抱团）", "TODAY'S WATCHLIST")
 st.caption(
     "系统每天自动从美港股优质蓝筹中筛出趋势较强、且不会全都挤在同一板块的候选股（单只上限 15% 防踩雷）。"
