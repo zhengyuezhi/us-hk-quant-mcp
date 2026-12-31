@@ -26,6 +26,7 @@ jobs:
           PYTHONPATH: src
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
         run: python -m quant_studio.jobs.black_swan_alert
       - name: Persist anti-spam cooldown state to data-snapshots branch
         run: |
