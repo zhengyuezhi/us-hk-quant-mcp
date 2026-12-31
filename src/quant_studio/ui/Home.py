@@ -123,6 +123,35 @@ render_page_header(
     badge_level=badge_lvl,
 )
 
+# 交易时段与休市 / 半日市明确告知条
+from datetime import datetime as _dt, timedelta as _td
+from zoneinfo import ZoneInfo as _ZI
+
+_now_hk = _dt.now(_ZI("Asia/Hong_Kong"))
+_today_hk = _now_hk.date()
+_tmr_hk = _today_hk + _td(days=1)
+_closure_notes: list[str] = []
+if not MarketCalendar.is_trading_day(_today_hk, "HK"):
+    _closure_notes.append(f"今日（{_today_hk.strftime('%m-%d')}）港股全天休市")
+elif MarketCalendar.is_half_day(_today_hk, "HK"):
+    _closure_notes.append(f"今日（{_today_hk.strftime('%m-%d')}）港股半日市（仅上午 09:30–12:00 交易，下午休市）")
+if not MarketCalendar.is_trading_day(_today_hk, "US"):
+    _closure_notes.append(f"今日（{_today_hk.strftime('%m-%d')}）美股全天休市")
+
+_tmr_closed = []
+if not MarketCalendar.is_trading_day(_tmr_hk, "HK") and _tmr_hk.weekday() < 5:
+    _tmr_closed.append("港股")
+if not MarketCalendar.is_trading_day(_tmr_hk, "US") and _tmr_hk.weekday() < 5:
+    _tmr_closed.append("美股")
+if _tmr_closed:
+    _closure_notes.append(f"明日（{_tmr_hk.strftime('%m-%d')}）{'、'.join(_tmr_closed)}法定节假日全天休市")
+
+_sess_banner = MarketCalendar.format_dual_session_banner()
+if _closure_notes:
+    st.warning(f"**📅 休市 / 半日市告知**：{' ｜ '.join(_closure_notes)}  \n当前时段：{_sess_banner}")
+else:
+    st.caption(f"📅 交易时段：{_sess_banner}")
+
 # 置顶 Tier-0 重大异动实时播报条（原油/黄金/期指共振 + 南向百亿资金 + 高危黑天鹅，0 延迟第一时间提醒）
 _top_ca = _cached_cross_asset_pulse() if "_cached_cross_asset_pulse" in globals() else {}
 _top_sb = None
@@ -319,6 +348,7 @@ if r_btn_col.button("立即强刷全部实时源", key="btn_refresh_geo_radar"):
     _cached_cross_asset_pulse.clear()
     _cached_sina_indices.clear()
     _cached_hk_southbound.clear()
+    _cached_ns_boards.clear()
 
 _live_r = _cached_live_geo_radar()
 active_radar = (_live_r if (_live_r and not _live_r.get("_error")) else None) or radar_snap
@@ -369,7 +399,7 @@ if active_radar:
             st.caption("当前未检测到极端黑天鹅突发警报。")
 
 # ==================== 第四屏：南北向资金双看板（港股通南向 × 沪深股通北向 · 前10榜） ====================
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def _cached_ns_boards() -> dict:
     try:
         import quant_studio.data.cn_free_feeds as _cn_mod
