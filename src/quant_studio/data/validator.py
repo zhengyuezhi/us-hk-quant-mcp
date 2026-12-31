@@ -59,12 +59,14 @@ class OHLCVValidator:
         )
         out = out[valid_price_mask].dropna()
 
-        # 修复极少数数据源 High < Low 或 Close 超出 [Low, High] 的毛刺
-        bad_hl = out["High"] < out["Low"]
-        if bad_hl.any():
-            warnings.append(f"Detected {int(bad_hl.sum())} bars with High < Low; repaired.")
-            out["High"] = np.maximum(out[["Open", "High", "Low", "Close"]].max(axis=1), out["High"])
-            out["Low"] = np.minimum(out[["Open", "High", "Low", "Close"]].min(axis=1), out["Low"])
+        # 修复极少数数据源 High < Low 或 Open/Close 超出 [Low, High] 的毛刺
+        bar_max = out[["Open", "High", "Low", "Close"]].max(axis=1)
+        bar_min = out[["Open", "High", "Low", "Close"]].min(axis=1)
+        bad_ohlc = (out["High"] < bar_max) | (out["Low"] > bar_min)
+        if bad_ohlc.any():
+            warnings.append(f"Detected {int(bad_ohlc.sum())} bars with inconsistent OHLC bounds; repaired.")
+            out["High"] = bar_max
+            out["Low"] = bar_min
 
         # 检测零成交量（停牌日）与极端单日涨跌幅（>100% 可能是未复权拆股）
         zero_vol_days = int((out["Volume"] == 0).sum())
