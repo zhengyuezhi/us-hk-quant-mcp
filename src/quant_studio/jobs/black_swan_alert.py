@@ -64,8 +64,8 @@ def main() -> None:
                 cpu_load = float(hd.get("cpu_load_1m") or 0.0)
                 if mem_pct >= 80.0:
                     triggers.append(f"🔥 Render MCP 内存告警：当前 {rss_mb:.1f} MB / 512 MB（{mem_pct:.1f}%），临近 OOM 上限！")
-                if cpu_load >= 1.5:
-                    triggers.append(f"🔥 Render MCP CPU 负载过高：1分钟负载 {cpu_load:.2f}，响应可能变慢！")
+                if r_h.elapsed.total_seconds() >= 5.0:
+                    triggers.append(f"🔥 Render MCP 响应过慢：/health 耗时 {r_h.elapsed.total_seconds():.1f} 秒，请检查 CPU 负载（host load={cpu_load:.2f}）！")
         except Exception as exc:
             triggers.append(f"🔥 Render MCP 服务无法连接/超时（{str(exc)[:60]}），可能正在重启或异常！")
 
