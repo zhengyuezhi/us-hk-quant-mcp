@@ -93,7 +93,7 @@ cm = inst_snap.get("combined_metrics") or {}
 bm = inst_snap.get("combined_benchmark_metrics") or {}
 tw = inst_snap.get("combined_target_weights_pct") or {}
 breadth = rev_snap.get("breadth") or {}
-up_ratio = float(breadth.get("up_ratio_pct", 50.0)) if breadth else 50.0
+up_ratio = float(breadth.get("breadth_pct", breadth.get("up_ratio_pct", 50.0))) if breadth else 50.0
 updated_at = rev_snap.get("generated_at_utc") or inst_snap.get("generated_at_utc") or "自动同步中"
 
 # 用大白话翻译市场天气与建议总仓位
@@ -184,6 +184,18 @@ def _cached_sina_indices() -> list[dict]:
         return _cn_mod.fetch_sina_live_indices(timeout=4)
     except Exception:
         return []
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_cross_asset_pulse() -> dict:
+    try:
+        import quant_studio.data.cn_free_feeds as _cn_mod
+
+        if not hasattr(_cn_mod, "fetch_cross_asset_pulse"):
+            _cn_mod = importlib.reload(_cn_mod)
+        return _cn_mod.fetch_cross_asset_pulse(timeout=4)
+    except Exception:
+        return {}
 
 
 # 三大宽基指数（优先新浪秒级实时，离线回退快照）+ 港股通南向资金实时净流入一眼看懂
@@ -278,18 +290,6 @@ with q4:
     )
     st.page_link("pages/2_Strategy_Lab.py", label="策略历史回测 →", use_container_width=True)
     st.page_link("pages/3_Portfolio_Cockpit.py", label="账户风险压力测试 →", use_container_width=True)
-
-@st.cache_data(ttl=60, show_spinner=False)
-def _cached_cross_asset_pulse() -> dict:
-    try:
-        import quant_studio.data.cn_free_feeds as _cn_mod
-
-        if not hasattr(_cn_mod, "fetch_cross_asset_pulse"):
-            _cn_mod = importlib.reload(_cn_mod)
-        return _cn_mod.fetch_cross_asset_pulse(timeout=4)
-    except Exception:
-        return {}
-
 
 @st.cache_data(ttl=60, show_spinner=False)
 def _cached_live_geo_radar() -> dict:
