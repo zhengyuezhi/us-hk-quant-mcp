@@ -1,7 +1,8 @@
 """个股重大事件日历与风险动态监测（财报日 · 除息日 · 解禁/减持/配股/回购/最新公告，零 Key）。"""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import logging
 import time
 import urllib.parse
@@ -37,22 +38,46 @@ _POSITIVE_EVENT_KW = (
 )
 
 
-def _fetch_stock_rss(query: str, *, hl: str = "zh-CN", gl: str = "CN", ceid: str = "CN:zh-Hans", limit: int = 8) -> list[dict[str, str]]:
-    q = urllib.parse.quote(query)
+def _fetch_stock_rss(
+    query: str,
+    *,
+    hl: str = "zh-CN",
+    gl: str = "CN",
+    ceid: str = "CN:zh-Hans",
+    limit: int = 8,
+    max_age_days: int = 90,
+) -> list[dict[str, str]]:
+    """仅拉取最近 max_age_days（默认 90 天 / 3 个月）内的最新公告与事件新闻，过滤陈年旧闻。"""
+    q = urllib.parse.quote(f"{query} when:{max_age_days}d")
     url = f"https://news.google.com/rss/search?q={q}&hl={hl}&gl={gl}&ceid={ceid}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    out: list[dict[str, str]] = []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+    parsed_items: list[tuple[datetime, dict[str, str]]] = []
     try:
         raw = urllib.request.urlopen(req, timeout=4).read()
         root = ET.fromstring(raw)
-        for it in root.findall(".//item")[:limit]:
+        for it in root.findall(".//item")[: max(limit * 2, 16)]:
             title = (it.findtext("title") or "").strip()
             pub = (it.findtext("pubDate") or "").strip()
-            if title:
-                out.append({"time": pub[:16], "title": title})
+            if not title:
+                continue
+            pub_dt = datetime.now(timezone.utc)
+            date_str = ""
+            if pub:
+                try:
+                    pub_dt = parsedate_to_datetime(pub)
+                    if pub_dt.tzinfo is None:
+                        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                    if pub_dt < cutoff:
+                        continue
+                    date_str = pub_dt.strftime("%Y-%m-%d")
+                except Exception:
+                    date_str = pub[:16]
+            parsed_items.append((pub_dt, {"time": date_str, "title": title}))
     except Exception as exc:
         logger.debug("Stock RSS failed (%s): %s", query, exc)
-    return out
+    parsed_items.sort(key=lambda x: x[0], reverse=True)
+    return [x[1] for x in parsed_items[:limit]]
 
 
 def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> dict[str, Any]:
@@ -110,13 +135,14 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
             continue
         seen.add(t[:35])
         dedup_news.append(it)
+        dt_tag = f"[{it['time']}] " if it.get("time") else ""
         low = t.lower()
         if any(k in low for k in _BLOWUP_CRITICAL_KW):
-            critical_flags.append(f"🚨 {t}")
+            critical_flags.append(f"🚨 {dt_tag}{t}")
         elif any(k in low for k in _RISK_EVENT_KW):
-            risk_flags.append(f"⚠️ {t}")
+            risk_flags.append(f"⚠️ {dt_tag}{t}")
         elif any(k in low for k in _POSITIVE_EVENT_KW):
-            pos_flags.append(f"🟢 {t}")
+            pos_flags.append(f"🟢 {dt_tag}{t}")
 
     res = {
         "ticker": sym,
