@@ -13,7 +13,9 @@ from quant_studio.config.markets import normalize_ticker
 logger = logging.getLogger(__name__)
 
 HKEX_SHORT_SELL_URL = "https://www.hkex.com.hk/eng/stat/smstat/ssturnover/ncms/MSHTMAIN.HTM"
+HKEX_SOUTHBOUND_HOLD_URL = "https://www3.hkexnews.hk/sdw/search/mutualmarket.aspx?t=hk"
 DEFAULT_CACHE_PATH = Path("data/hk_flow_cache.json")
+_HK_SENTIMENT_REV = 2
 
 
 class HKSentimentSnapshot(BaseModel):
@@ -126,13 +128,59 @@ def _build_snapshot(sym: str, as_of: str, ss: dict, sb: dict) -> HKSentimentSnap
     )
 
 
+def fetch_hkex_southbound_holdings(timeout: int = 12) -> tuple[str | None, dict[str, dict]]:
+    """直接解析港交所披露易官方港股通持股日报（mutualmarket.aspx?t=hk），一次覆盖全市场 500+ 港股通标的。"""
+    req = urllib.request.Request(
+        HKEX_SOUTHBOUND_HOLD_URL,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; QuantStudioPro/1.0)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
+
+    as_of = None
+    m_date = re.search(r"Shareholding Date:\s*(\d{4}/\d{2}/\d{2})", html)
+    if m_date:
+        as_of = m_date.group(1).replace("/", "-")
+
+    row_pat = re.compile(
+        r'<td[^>]*class="col-stock-code"[^>]*>.*?<div class="mobile-list-body">\s*(\d{1,5})\s*</div>.*?'
+        r'<td[^>]*class="col-shareholding-percent"[^>]*>.*?<div class="mobile-list-body">\s*([\d.]+)%\s*</div>',
+        re.S,
+    )
+    results: dict[str, dict] = {}
+    for m in row_pat.finditer(html):
+        code5 = m.group(1).zfill(5)
+        try:
+            ratio = round(float(m.group(2)), 2)
+        except ValueError:
+            continue
+        results[code5] = {
+            "southbound_hold_ratio_pct": ratio,
+            "southbound_5d_chg_pct": None,
+        }
+    return as_of, results
+
+
+@lru_cache(maxsize=2)
+def _get_hkex_southbound_cached(day_key: str) -> tuple[str | None, dict[str, dict]]:
+    """按交易日缓存港交所披露易全市场南向持股比例，零限流、秒级复用。"""
+    try:
+        return fetch_hkex_southbound_holdings()
+    except Exception as exc:
+        logger.warning("HKEX southbound holdings live fetch failed: %s", exc)
+        return None, {}
+
+
 @lru_cache(maxsize=128)
 def _fetch_live_single_cached(sym: str, day_key: str) -> HKSentimentSnapshot:
     as_of_hkex, short_map = _get_hkex_short_sell_cached(day_key)
-    as_of = as_of_hkex or day_key
+    as_of_sb, sb_map = _get_hkex_southbound_cached(day_key)
+    as_of = as_of_hkex or as_of_sb or day_key
     code5 = _hk_code_5digit(sym)
     ss = short_map.get(code5, {})
-    sb = fetch_eastmoney_southbound_single(code5)
+    sb = dict(sb_map.get(code5, {}))
+    if not sb:
+        sb = fetch_eastmoney_southbound_single(code5)
     return _build_snapshot(sym, as_of, ss, sb)
 
 
@@ -184,7 +232,14 @@ def load_hk_sentiment(
             raw = json.loads(cache_path.read_text(encoding="utf-8"))
             item = (raw.get("items") or {}).get(sym)
             if item:
-                return HKSentimentSnapshot(**item)
+                snap = HKSentimentSnapshot(**item)
+                if snap.southbound_hold_ratio_pct is None and live_fallback:
+                    day_key = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+                    _, sb_map = _get_hkex_southbound_cached(day_key)
+                    sb_live = sb_map.get(_hk_code_5digit(sym), {})
+                    if sb_live.get("southbound_hold_ratio_pct") is not None:
+                        snap.southbound_hold_ratio_pct = sb_live["southbound_hold_ratio_pct"]
+                return snap
         except Exception:
             pass
 
