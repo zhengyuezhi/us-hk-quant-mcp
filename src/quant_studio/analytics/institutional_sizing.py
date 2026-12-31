@@ -160,10 +160,11 @@ def fetch_upcoming_earnings_days(ticker: str) -> tuple[int | None, str | None]:
 
     说明：受全局 Yahoo Crumb 401 熔断保护；云端共享 IP 触发 401 时立即降级，避免反复刷屏拖慢响应。
     """
+    from quant_studio.data.alt_fundamentals import fetch_nasdaq_earnings_date
     from quant_studio.data.yf_guard import is_crumb_error, is_yf_crumb_blocked, trip_yf_crumb_breaker
 
     if is_yf_crumb_blocked():
-        return None, None
+        return fetch_nasdaq_earnings_date(ticker)
 
     today = datetime.now(tz=timezone.utc).date()
     try:
@@ -174,7 +175,7 @@ def fetch_upcoming_earnings_days(ticker: str) -> tuple[int | None, str | None]:
         except Exception as exc:
             if is_crumb_error(exc):
                 trip_yf_crumb_breaker(900.0)
-                return None, None
+                return fetch_nasdaq_earnings_date(ticker)
         candidates: list = []
 
         if isinstance(cal, dict):
@@ -224,7 +225,7 @@ def fetch_upcoming_earnings_days(ticker: str) -> tuple[int | None, str | None]:
             return int((nxt - today).days), nxt.strftime("%Y-%m-%d")
     except Exception:
         pass
-    return None, None
+    return fetch_nasdaq_earnings_date(ticker)
 
 
 # ==================== 3. 欧拉风险贡献 + Beta 压力测试 + 对冲名义额 ====================
