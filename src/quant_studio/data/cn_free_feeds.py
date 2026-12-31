@@ -37,6 +37,7 @@ _NS_BOARDS_TTL_SEC = 60.0
 _SINA_IDX_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
 _SINA_FLASH_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
 _CROSS_ASSET_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_VIX_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _SINA_LIVE_TTL_SEC = 60.0
 
 _MACRO_KEYWORDS = (
@@ -677,3 +678,61 @@ def fetch_cross_asset_pulse(timeout: int = 4, force_refresh: bool = False) -> di
         _CROSS_ASSET_CACHE["ts"] = now
         _CROSS_ASSET_CACHE["data"] = res
     return res
+
+
+def fetch_live_vix_analysis(force_refresh: bool = False) -> dict[str, Any] | None:
+    """
+    准实时拉取 VIX 恐慌指数（^VIX，60 秒缓存 + 断网兜底）并输出华尔街分级解读与仓位建议。
+    """
+    now = time.time()
+    if not force_refresh and (now - float(_VIX_CACHE["ts"])) < _SINA_LIVE_TTL_SEC and _VIX_CACHE["data"]:
+        return dict(_VIX_CACHE["data"])
+
+    try:
+        import yfinance as yf
+
+        hist = yf.Ticker("^VIX").history(period="5d")
+        if hist is None or hist.empty:
+            return dict(_VIX_CACHE["data"]) if _VIX_CACHE["data"] else None
+        vix = round(float(hist["Close"].iloc[-1]), 2)
+        prev = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else vix
+        chg_pct = round(((vix / prev) - 1.0) * 100.0, 2) if prev > 0 else 0.0
+
+        if vix < 15.0:
+            zone = "极度平静（自满区）"
+            level = "green"
+            advice = "市场波动极低，顺势持有为主，但需防高位突发回撤。"
+        elif vix < 20.0:
+            zone = "温和可控（正常区）"
+            level = "green" if chg_pct < 8.0 else "amber"
+            advice = (
+                "波动处于健康区间，可按策略正常分批操作。"
+                if chg_pct < 8.0
+                else f"虽在 20 下方但单日急拉 {chg_pct:+.1f}%，短线避险情绪抬头，别追高。"
+            )
+        elif vix < 25.0:
+            zone = "恐慌抬头（警戒区）"
+            level = "amber"
+            advice = "机构避险情绪升温，收紧止损、严禁追高与加杠杆。"
+        elif vix < 32.0:
+            zone = "明显恐慌（防御区）"
+            level = "red"
+            advice = "市场进入剧烈震荡，建议总仓位压至半仓以下，只盯高确定性低吸。"
+        else:
+            zone = "极端恐慌（危机/左侧区）"
+            level = "red"
+            advice = "流动性踩踏高发，严禁碰 3 倍杠杆 ETF；但优质蓝筹逐步出现中长线错杀机会。"
+
+        res = {
+            "vix": vix,
+            "chg_pct": chg_pct,
+            "zone": zone,
+            "level": level,
+            "advice": advice,
+        }
+        _VIX_CACHE["ts"] = now
+        _VIX_CACHE["data"] = res
+        return dict(res)
+    except Exception as exc:
+        logger.debug("Live VIX fetch failed: %s", exc)
+        return dict(_VIX_CACHE["data"]) if _VIX_CACHE["data"] else None
