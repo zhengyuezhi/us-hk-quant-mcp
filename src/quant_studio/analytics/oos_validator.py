@@ -216,29 +216,45 @@ def _compute_point_in_time_features(df: pd.DataFrame) -> pd.DataFrame:
         ),
     )
 
+    # 温和放量确认（仅在未明显偏离均线时加分，避免短周期放量脉冲追高/恐慌杀跌陷阱）
+    not_extended = dist_ema20.abs() <= 0.04
     score += np.where(
-        (vol_ratio >= 1.3) & (close >= open_), 15.0,
-        np.where((vol_ratio >= 1.3) & (close < open_), -15.0, 0.0),
+        not_extended & (vol_ratio >= 1.3) & (close >= open_), 6.0,
+        np.where(not_extended & (vol_ratio >= 1.3) & (close < open_), -6.0, 0.0),
     )
 
-    # 分级追高惩罚：偏离 EMA20 超过 3% / 5% / 8% 逐级扣分
+    # 对称分级均线偏离缓冲：
+    # - 正向偏离 EMA20 > 3% / 5% / 8% 逐级扣分（防短期过热追高回撤）
+    # - 负向偏离 EMA20 < -3% / -5% / -8% 逐级回补（防恐慌超卖打入极空后遭遇暴力反弹）
     score -= np.where(
         dist_ema20 > 0.08, 25.0,
         np.where(dist_ema20 > 0.05, 16.0, np.where(dist_ema20 > 0.03, 8.0, 0.0)),
+    )
+    score += np.where(
+        dist_ema20 < -0.08, 22.0,
+        np.where(dist_ema20 < -0.05, 14.0, np.where(dist_ema20 < -0.03, 7.0, 0.0)),
     )
 
     # 无趋势震荡衰减
     score = np.where(out["adx14"] < 18.0, score * 0.72, score)
     out["signal_score"] = np.clip(score, -100.0, 100.0).round(1)
 
-    # 中长期动量附加分（20日/60日趋势共振）
-    ret20 = close.pct_change(20).fillna(0.0)
-    ret60 = close.pct_change(60).fillna(0.0)
-    ml_boost = np.where(
-        (close > out["ma50"]) & (ret20 > 0) & (ret60 > 0), 12.0,
-        np.where((close < out["ma50"]) & (ret20 < 0), -12.0, 0.0),
+    # 中长期动量分：引入 Jegadeesh-Titman Skip-5d 思想，剔除最近 5 日短期反转噪声，
+    # 改由 60日/120日跳过近5日动量 + MA50/MA200 趋势结构驱动，降低与短周期噪声的共线性
+    out["ma200"] = close.rolling(200, min_periods=50).mean()
+    ret_60_skip5 = (close.shift(5) / close.shift(65).replace(0, np.nan) - 1.0).fillna(0.0)
+    ret_120_skip5 = (close.shift(5) / close.shift(125).replace(0, np.nan) - 1.0).fillna(0.0)
+    vol20_ann = (close.pct_change().rolling(20, min_periods=5).std() * np.sqrt(252.0)).replace(0, np.nan).fillna(0.30)
+    # 风险调整中期动量（约 -1 ~ +1）
+    mom_60_z = np.clip(ret_60_skip5 / np.maximum(vol20_ann * np.sqrt(60.0 / 252.0), 0.05), -2.5, 2.5) / 2.5
+    mom_120_z = np.clip(ret_120_skip5 / np.maximum(vol20_ann * np.sqrt(120.0 / 252.0), 0.08), -2.5, 2.5) / 2.5
+
+    ml_struct = np.where(
+        (close > out["ma50"]) & (out["ma50"] > out["ma200"]), 18.0,
+        np.where((close < out["ma50"]) & (out["ma50"] < out["ma200"]), -18.0, 0.0),
     )
-    out["mid_long_score"] = np.clip(out["signal_score"] + ml_boost, -100.0, 100.0).round(1)
+    ml_core = 0.45 * out["signal_score"] + 25.0 * mom_60_z + 20.0 * mom_120_z + ml_struct
+    out["mid_long_score"] = np.clip(ml_core, -100.0, 100.0).round(1)
 
     return out
 
