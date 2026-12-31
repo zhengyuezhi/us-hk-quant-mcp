@@ -31,6 +31,9 @@ _JIN10_TTL_SEC = 180.0
 _SOUTHBOUND_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _SOUTHBOUND_TTL_SEC = 120.0
 
+_NS_BOARDS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_NS_BOARDS_TTL_SEC = 300.0
+
 _MACRO_KEYWORDS = (
     "美联储", "鲍威尔", "降息", "加息", "CPI", "PCE", "非农", "美债",
     "关税", "特朗普", "芯片", "半导体", "英伟达", "恒生", "港股", "南向", "汇率", "原油",
@@ -286,6 +289,8 @@ def fetch_hk_southbound_flow(timeout: int = 5) -> dict[str, Any] | None:
                     time.sleep(0.4)
                     continue
                 return dict(_SOUTHBOUND_CACHE["data"]) if _SOUTHBOUND_CACHE["data"] else None
+
+
             res = {
                 "total_net_buy_yi": round(total_net, 2),
                 "sh2hk_net_buy_yi": round(sh_net, 2),
@@ -302,3 +307,158 @@ def fetch_hk_southbound_flow(timeout: int = 5) -> dict[str, Any] | None:
             if attempt == 0:
                 time.sleep(0.5)
     return dict(_SOUTHBOUND_CACHE["data"]) if _SOUTHBOUND_CACHE["data"] else None
+
+
+def _fetch_em_datacenter(url: str, timeout: int = 6) -> list[dict[str, Any]]:
+    for attempt in range(2):
+        try:
+            raw = _http_get_bytes(url, headers={"Referer": "https://data.eastmoney.com/"}, timeout=timeout)
+            payload = json.loads(raw.decode("utf-8", errors="ignore"))
+            rows = (payload.get("result") or {}).get("data") or []
+            if isinstance(rows, list):
+                return rows
+        except Exception as exc:
+            logger.debug("Eastmoney datacenter attempt %d failed: %s", attempt + 1, exc)
+            if attempt == 0:
+                time.sleep(0.4)
+    return []
+
+
+def fetch_north_south_boards(timeout: int = 6, force_refresh: bool = False) -> dict[str, Any]:
+    """
+    免 Key 拉取「南向资金（港股通）+ 北向资金（沪深股通）」双看板数据与流入/流出前 10（带重试与 5 分钟缓存兜底）：
+    - 南向资金：实时总净流入 + 沪/深港股通合并后的净流入 Top 10 & 净流出 Top 10
+    - 北向资金：最新交易日总成交额（注：交易所 2024-08 起停止披露北向净买额）+ 强势活跃(偏流入) Top 10 & 承压活跃(偏流出) Top 10
+    """
+    now = time.time()
+    if not force_refresh and (now - float(_NS_BOARDS_CACHE["ts"])) < _NS_BOARDS_TTL_SEC and _NS_BOARDS_CACHE["data"]:
+        return dict(_NS_BOARDS_CACHE["data"])
+
+    base = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    sb_live = fetch_hk_southbound_flow(timeout=min(timeout, 5))
+
+    # 1. 拉取南向十大成交活跃股（002=港股通沪, 004=港股通深），按股票代码合并沪深两路净买入
+    sb_merged: dict[str, dict[str, Any]] = {}
+    sb_trade_date = ""
+    for mtype in ("002", "004"):
+        url = (
+            f"{base}?sortColumns=TRADE_DATE,RANK&sortTypes=-1,1&pageSize=10&pageNumber=1"
+            f"&reportName=RPT_MUTUAL_TOP10DEAL&columns=ALL&filter=(MUTUAL_TYPE=%22{mtype}%22)"
+        )
+        rows = _fetch_em_datacenter(url, timeout=timeout)
+        if not rows:
+            continue
+        latest_dt = str(rows[0].get("TRADE_DATE") or "")[:10]
+        if latest_dt > sb_trade_date:
+            sb_trade_date = latest_dt
+        for r in rows:
+            if str(r.get("TRADE_DATE") or "")[:10] != latest_dt:
+                continue
+            code = str(r.get("SECURITY_CODE") or "").strip()
+            if not code:
+                continue
+            hk_code = f"{code.lstrip('0').zfill(4)}.HK"
+            net_yi = float(r.get("NET_BUY_AMT") or 0.0) / 1e8
+            deal_yi = float(r.get("DEAL_AMT") or 0.0) / 1e8
+            if hk_code in sb_merged:
+                sb_merged[hk_code]["net_buy_yi"] = round(sb_merged[hk_code]["net_buy_yi"] + net_yi, 2)
+                sb_merged[hk_code]["deal_yi"] = round(sb_merged[hk_code]["deal_yi"] + deal_yi, 2)
+            else:
+                sb_merged[hk_code] = {
+                    "代码": hk_code,
+                    "名称": str(r.get("SECURITY_NAME") or hk_code),
+                    "最新价": round(float(r.get("CLOSE_PRICE") or 0.0), 2),
+                    "涨跌幅(%)": round(float(r.get("CHANGE_RATE") or 0.0), 2),
+                    "net_buy_yi": round(net_yi, 2),
+                    "deal_yi": round(deal_yi, 2),
+                }
+
+    sb_all = list(sb_merged.values())
+    sb_inflow = sorted([x for x in sb_all if x["net_buy_yi"] > 0], key=lambda x: x["net_buy_yi"], reverse=True)[:10]
+    sb_outflow = sorted([x for x in sb_all if x["net_buy_yi"] < 0], key=lambda x: x["net_buy_yi"])[:10]
+
+    # 2. 拉取北向总成交额（005=北向合计, 001=沪股通, 003=深股通）
+    nb_summary: dict[str, Any] = {"trade_date": "", "total_deal_yi": None, "sh_deal_yi": None, "sz_deal_yi": None}
+    hist_url = f"{base}?sortColumns=TRADE_DATE&sortTypes=-1&pageSize=6&pageNumber=1&reportName=RPT_MUTUAL_DEAL_HISTORY&columns=ALL"
+    for r in _fetch_em_datacenter(hist_url, timeout=timeout):
+        mt = str(r.get("MUTUAL_TYPE") or "")
+        dt = str(r.get("TRADE_DATE") or "")[:10]
+        # DEAL_AMT 单位为百万元，除以 100 转为亿元
+        amt_yi = round(float(r.get("DEAL_AMT") or 0.0) / 100.0, 2)
+        if mt == "005" and nb_summary["total_deal_yi"] is None:
+            nb_summary["trade_date"] = dt
+            nb_summary["total_deal_yi"] = amt_yi
+        elif mt == "001" and nb_summary["sh_deal_yi"] is None:
+            nb_summary["sh_deal_yi"] = amt_yi
+        elif mt == "003" and nb_summary["sz_deal_yi"] is None:
+            nb_summary["sz_deal_yi"] = amt_yi
+
+    # 3. 拉取北向十大成交活跃股（001=沪股通, 003=深股通）
+    nb_all: list[dict[str, Any]] = []
+    nb_trade_date = nb_summary["trade_date"]
+    for mtype, ch_lbl in (("001", "沪股通"), ("003", "深股通")):
+        url = (
+            f"{base}?sortColumns=TRADE_DATE,RANK&sortTypes=-1,1&pageSize=10&pageNumber=1"
+            f"&reportName=RPT_MUTUAL_TOP10DEAL&columns=ALL&filter=(MUTUAL_TYPE=%22{mtype}%22)"
+        )
+        rows = _fetch_em_datacenter(url, timeout=timeout)
+        if not rows:
+            continue
+        latest_dt = str(rows[0].get("TRADE_DATE") or "")[:10]
+        if latest_dt > nb_trade_date:
+            nb_trade_date = latest_dt
+        for r in rows:
+            if str(r.get("TRADE_DATE") or "")[:10] != latest_dt:
+                continue
+            code = str(r.get("SECURITY_CODE") or "").strip()
+            chg = round(float(r.get("CHANGE_RATE") or 0.0), 2)
+            deal_yi = round(float(r.get("DEAL_AMT") or 0.0) / 1e8, 2)
+            nb_all.append(
+                {
+                    "代码": code,
+                    "名称": str(r.get("SECURITY_NAME") or code),
+                    "通道": ch_lbl,
+                    "最新价": round(float(r.get("CLOSE_PRICE") or 0.0), 2),
+                    "涨跌幅(%)": chg,
+                    "成交额(亿)": deal_yi,
+                }
+            )
+
+    nb_up = sorted([x for x in nb_all if x["涨跌幅(%)"] >= 0], key=lambda x: x["成交额(亿)"], reverse=True)[:10]
+    nb_down = sorted([x for x in nb_all if x["涨跌幅(%)"] < 0], key=lambda x: x["成交额(亿)"], reverse=True)[:10]
+
+    result = {
+        "southbound_live": sb_live,
+        "southbound_trade_date": sb_trade_date,
+        "southbound_inflow_top10": [
+            {
+                "代码": x["代码"],
+                "名称": x["名称"],
+                "最新价": x["最新价"],
+                "涨跌幅(%)": x["涨跌幅(%)"],
+                "净流入(亿)": x["net_buy_yi"],
+                "成交额(亿)": x["deal_yi"],
+            }
+            for x in sb_inflow
+        ],
+        "southbound_outflow_top10": [
+            {
+                "代码": x["代码"],
+                "名称": x["名称"],
+                "最新价": x["最新价"],
+                "涨跌幅(%)": x["涨跌幅(%)"],
+                "净流出(亿)": x["net_buy_yi"],
+                "成交额(亿)": x["deal_yi"],
+            }
+            for x in sb_outflow
+        ],
+        "northbound_summary": nb_summary,
+        "northbound_trade_date": nb_trade_date,
+        "northbound_up_top10": nb_up,
+        "northbound_down_top10": nb_down,
+    }
+    if sb_all or nb_all or sb_live:
+        _NS_BOARDS_CACHE["ts"] = now
+        _NS_BOARDS_CACHE["data"] = result
+        return dict(result)
+    return dict(_NS_BOARDS_CACHE["data"]) if _NS_BOARDS_CACHE["data"] else result
