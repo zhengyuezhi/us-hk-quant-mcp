@@ -5,6 +5,7 @@ from pydantic import BaseModel
 import yfinance as yf
 
 from quant_studio.config.markets import normalize_ticker
+from quant_studio.data.yf_guard import safe_yf_info
 
 logger = logging.getLogger(__name__)
 
@@ -37,12 +38,7 @@ def _clean_num(val, scale: float = 1.0, digits: int = 2) -> float | None:
 
 @lru_cache(maxsize=256)
 def _fetch_cached(symbol: str, day_key: str) -> FundamentalProfile:
-    try:
-        info = yf.Ticker(symbol).info or {}
-    except Exception as exc:
-        logger.warning("Fundamentals unavailable for %s (rate-limited or 401): %s", symbol, exc)
-        return FundamentalProfile(ticker=symbol)
-
+    info = safe_yf_info(yf.Ticker(symbol))
     if not info:
         return FundamentalProfile(ticker=symbol)
 
