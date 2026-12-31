@@ -10,8 +10,10 @@ import xml.etree.ElementTree as ET
 from pydantic import BaseModel, Field
 
 from quant_studio.config.markets import normalize_ticker
+from quant_studio.screener.universe import get_ticker_name
 
 logger = logging.getLogger(__name__)
+_NEWS_EVENTS_REV = 2
 
 # P1 高危硬核词：单条非澄清新闻即触发硬风控避雷（英文走词边界匹配，避免 mission 误命中 miss）
 P1_VETO_KEYWORDS = [
@@ -47,16 +49,18 @@ BEARISH_KEYWORDS = [
     "plunge", "layoff", "layoffs", "underperform", "slump", "disappoints",
 ]
 
-# 常见港股简称映射，提升新闻实体相关性（可按自选池随时扩充）
+# 常见港股简称映射，提升新闻实体相关性（统一使用 normalize_ticker 后的 4 位代码）
 HK_NAME_ALIASES = {
-    "00700.HK": ["腾讯", "tencent", "0700", "700"],
-    "09988.HK": ["阿里", "alibaba", "baba", "9988"],
-    "01810.HK": ["小米", "xiaomi", "1810"],
-    "09868.HK": ["小鹏", "xpeng", "9868"],
-    "02015.HK": ["理想", "li auto", "2015"],
-    "06166.HK": ["剑桥", "cambridge", "cig", "6166"],
-    "01211.HK": ["比亚迪", "byd", "1211"],
-    "00941.HK": ["中移动", "中国移动", "china mobile", "0941"],
+    "0700.HK": ["腾讯", "tencent", "0700", "700"],
+    "9988.HK": ["阿里", "alibaba", "baba", "9988"],
+    "1810.HK": ["小米", "xiaomi", "1810"],
+    "9868.HK": ["小鹏", "xpeng", "9868"],
+    "2015.HK": ["理想", "li auto", "2015"],
+    "6166.HK": ["剑桥", "cambridge", "cig", "6166"],
+    "1211.HK": ["比亚迪", "byd", "1211"],
+    "0941.HK": ["中移动", "中国移动", "china mobile", "0941"],
+    "2513.HK": ["智谱", "zhipu", "z.ai", "2513"],
+    "0100.HK": ["minimax", "稀宇", "0100"],
 }
 
 
@@ -90,8 +94,17 @@ def _is_relevant_headline(title: str, symbol: str, company_name: str | None) -> 
         no_zero = digits.lstrip("0") or digits
         candidates.extend([digits.zfill(5), digits.zfill(4), no_zero])
         candidates.extend(HK_NAME_ALIASES.get(symbol, []))
+        dyn_cn = get_ticker_name(symbol)
+        if dyn_cn and dyn_cn != symbol:
+            candidates.append(dyn_cn.lower())
+            short_cn = dyn_cn.split("-")[0].split("－")[0].strip().lower()
+            if len(short_cn) >= 2:
+                candidates.append(short_cn)
     else:
         candidates.append(symbol.lower())
+        dyn_cn = get_ticker_name(symbol)
+        if dyn_cn and dyn_cn != symbol:
+            candidates.append(dyn_cn.lower())
 
     if company_name:
         clean_cn = re.sub(r"\b(inc\.?|corp\.?|corporation|ltd\.?|limited|plc|holdings?|group|co\.?)\b", "", company_name, flags=re.I).strip()
@@ -143,9 +156,19 @@ def evaluate_headline_risk(items: list[tuple[str, float]], now_utc: datetime | N
     return score, hard_veto, veto_reasons[:3]
 
 
-def _fetch_google_news_rss(query: str, is_hk: bool, limit: int = 18, timeout: int = 10) -> list[tuple[str, float]]:
+def _fetch_google_news_rss(
+    query: str,
+    is_hk: bool,
+    limit: int = 18,
+    timeout: int = 10,
+    *,
+    lang_cn: bool = False,
+    max_age_days: float = 30.0,
+) -> list[tuple[str, float]]:
     encoded = urllib.parse.quote(query)
-    if is_hk:
+    if lang_cn:
+        url = f"https://news.google.com/rss/search?q={encoded}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+    elif is_hk:
         url = f"https://news.google.com/rss/search?q={encoded}&hl=zh-HK&gl=HK&ceid=HK:zh-Hant"
     else:
         url = f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
@@ -171,7 +194,7 @@ def _fetch_google_news_rss(query: str, is_hk: bool, limit: int = 18, timeout: in
                     age_days = max(0.0, (now - dt.astimezone(timezone.utc)).total_seconds() / 86400.0)
                 except Exception:
                     pass
-            if age_days <= 14.0:
+            if age_days <= max_age_days:
                 out.append((title, age_days))
         return out
     except Exception as exc:
@@ -182,14 +205,19 @@ def _fetch_google_news_rss(query: str, is_hk: bool, limit: int = 18, timeout: in
 @lru_cache(maxsize=128)
 def _analyze_news_cached(symbol: str, company_name: str, day_key: str) -> EventSentimentReport:
     is_hk = symbol.endswith(".HK")
+    dyn_cn = get_ticker_name(symbol)
+    cn_clean = dyn_cn.split("-")[0].split("－")[0].strip() if (dyn_cn and dyn_cn != symbol) else ""
     if is_hk:
         aliases = HK_NAME_ALIASES.get(symbol, [])
-        q_name = aliases[0] if aliases else symbol.replace(".HK", "")
-        query = f"{q_name} {symbol.replace('.HK', '')}"
+        q_name = cn_clean or (aliases[0] if aliases else symbol.replace(".HK", ""))
+        code5 = symbol.replace(".HK", "").zfill(5)
+        query = f'("{q_name}" OR "{code5}")' if q_name != symbol.replace(".HK", "") else f'"{code5}"'
+        raw_items = _fetch_google_news_rss(query, is_hk=True, lang_cn=True)
+        if len(raw_items) < 3:
+            raw_items.extend(_fetch_google_news_rss(f"{q_name} {code5}", is_hk=True, lang_cn=False))
     else:
         query = f"{symbol} stock"
-
-    raw_items = _fetch_google_news_rss(query, is_hk=is_hk)
+        raw_items = _fetch_google_news_rss(query, is_hk=False)
     # 实体相关性过滤 + 标题去重
     seen: set[str] = set()
     relevant: list[tuple[str, float]] = []
