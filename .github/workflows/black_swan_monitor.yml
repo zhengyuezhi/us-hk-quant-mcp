@@ -1,0 +1,23 @@
+name: Black Swan & Macro Event Alert Monitor (Feishu Trigger-Only)
+
+on:
+  schedule:
+    # 交易时段每 30 分钟静默巡检一次（09:00-17:00 BJT 港股 + 21:00-05:00 BJT 美股），仅触发高危警报时发飞书
+    - cron: "*/30 1-9,13-21 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install lightweight dependencies
+        run: pip install --no-cache-dir pydantic requests pandas numpy
+      - name: Check live Jin10 + US Trump/NFP/Black-Swan radar
+        env:
+          PYTHONPATH: src
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: python -m quant_studio.jobs.black_swan_alert
