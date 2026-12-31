@@ -9,7 +9,11 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pydantic import BaseModel, Field
 
-from quant_studio.data.cn_free_feeds import fetch_jin10_macro_flash, fetch_sina_7x24_flash
+from quant_studio.data.cn_free_feeds import (
+    fetch_cross_asset_pulse,
+    fetch_jin10_macro_flash,
+    fetch_sina_7x24_flash,
+)
 from quant_studio.data.macro_fred import _fetch_fred_series
 
 logger = logging.getLogger(__name__)
@@ -167,8 +171,21 @@ def _fetch_live_radar_fast(*, force_refresh: bool = False) -> GeoPoliticalReport
 
     trump_alerts, macro_alerts, swan_alerts = _classify_headlines(raw_news)
 
+    # 跨资产真金白银共振验证（黄金/原油/纳指期货/汇率）
+    cross_boost = 0
+    try:
+        ca = fetch_cross_asset_pulse(timeout=4, force_refresh=force_refresh)
+        if ca.get("items"):
+            sources.append("跨资产秒级期货/汇率")
+        cross_boost = int(ca.get("risk_boost") or 0)
+        for msg in ca.get("resonance_alerts") or []:
+            if "黑天鹅" in msg or "冲击" in msg:
+                swan_alerts.insert(0, {"time": "实时", "title": msg, "source": "跨资产共振"})
+    except Exception:
+        pass
+
     news_stress = len(swan_alerts) * 14.0 + len(trump_alerts) * 5.0 + min(len(macro_alerts), 4) * 2.5
-    stress_score = int(round(min(100.0, max(12.0, 22.0 + news_stress * 0.6))))
+    stress_score = int(round(min(100.0, max(12.0, 22.0 + news_stress * 0.6 + cross_boost))))
 
     risk = "NORMAL"
     haircut = 1.0
