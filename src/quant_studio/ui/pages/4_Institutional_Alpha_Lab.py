@@ -1,0 +1,435 @@
+import json
+from pathlib import Path
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from quant_studio.analytics.cross_sectional_alpha import (
+    audit_subfactors_monotonicity,
+    build_causal_icir_composite,
+)
+from quant_studio.analytics.evidence_forecaster import (
+    EvidenceBasedForecaster,
+    compute_beginner_action_plan,
+)
+from quant_studio.analytics.hrp import compute_hrp_weights, compute_vol_target_leverage
+from quant_studio.config.markets import get_market_rule, normalize_ticker
+from quant_studio.data.cache import MarketDataService
+from quant_studio.data.provider_registry import MarketDataProviderRouter
+from quant_studio.execution_oms import (
+    ForwardPaperTracker,
+    OMSPreTradeRiskConfig,
+    PaperBrokerAdapter,
+    PreTradeRiskGate,
+)
+from quant_studio.portfolio.reconciliation import ExecutionRecord, reconcile_executions
+from quant_studio.screener.universe import UniverseManager
+from quant_studio.ui.shared_cache import render_admin_gate
+from quant_studio.ui.theme import (
+    inject_terminal_theme,
+    render_beginner_4q_card,
+    render_page_header,
+    render_quant_ticket_card,
+    render_section_title,
+    style_terminal_chart,
+)
+
+st.set_page_config(page_title="Quant Studio Pro · 机构 Alpha 与预测实验室", page_icon="⚡", layout="wide")
+inject_terminal_theme()
+render_admin_gate(sidebar_key="inst_alpha_pwd", require_login=True)
+
+render_page_header(
+    title="Institutional Alpha & Forecast Desk · 机构级预测与风控实验室",
+    subtitle="三重障碍策略预测 × 证据归因瀑布图 × 正交因子 ICIR 门禁 × 树状 HERC × 实盘滑点对账",
+    badge_text="INSTITUTIONAL DESK v2.5 · LIVE",
+    badge_level="green",
+)
+
+with st.expander("💡 第一次用？10 秒看懂本页所有专业词（小白白话指南）", expanded=False):
+    st.markdown(
+        """
+        - **先触及止盈胜率 (P_win)**：不是瞎猜明天涨跌，而是假设你按系统给的**止盈价和止损价**拿 20 天，先赚到止盈线的历史概率（超过 **55%** 就算不错，超过 **60%** 胜算很高）。
+        - **Conformal 价格区间 (P10 ~ P90)**：你可以理解成“天气预报温度带”——历史上 **80%** 的正常情况下，20 天后的股价都会落在这个区间里，用来判断最坏会跌到哪、最好能涨到哪。
+        - **策略期望值 (EV, 单位 R)**：你每愿意承担 **1 块钱**的止损风险，平均能换回多少净收益（`> +0.20R` 才值得出手，负数绝对不做）。
+        - **夏普比率 (Sharpe) / 信息比率 (IR)**：赚钱的“性价比”。夏普 `> 0.8` 算优秀，IR `> 0.5` 说明稳定跑赢大盘，不是靠运气。
+        - **树状分叉 HERC 配权**：自动识别同涨同跌的股票（比如几只芯片股），把它们打包限额，防止你“以为买了 5 只股很分散，其实全在赌同一个板块”。
+        - **实盘对账 (bps)**：`100 bps = 1%`。用来核对“系统算出来的价格”和“你券商实际成交价”差了多少，超过 `15 bps` 说明下单滑点偏大。
+        """
+    )
+
+tab_fc, tab_alpha, tab_herc, tab_recon, tab_oms = st.tabs(
+    [
+        "🔮 有据可查股票预测（小白推荐）",
+        "📐 选股因子体检 & 60/40 组合",
+        "🌲 自动防抱团配权 (HERC)",
+        "🧾 实盘成交滑点对账",
+        "🚀 模拟盘 OMS 与验收准入台",
+    ]
+)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _load_universe_ohlcv(universe_key: str, period: str = "3y") -> dict[str, pd.DataFrame]:
+    ds = MarketDataService()
+    tickers = UniverseManager.resolve(universe_key)
+    out: dict[str, pd.DataFrame] = {}
+    for tk in tickers:
+        try:
+            df = ds.get_ohlcv(tk, period=period)
+            if df is not None and len(df) >= 160:
+                out[tk] = df
+        except Exception:
+            continue
+    return out
+
+
+with tab_fc:
+    # 0. 小白最关心问题之一：「今天可以买哪些股票？」（秒读预计算 60/40 精选清单）
+    _snap_p = Path("data/institutional_snapshot.json")
+    if _snap_p.exists():
+        try:
+            _snap = json.loads(_snap_p.read_text(encoding="utf-8"))
+            _tw = _snap.get("combined_target_weights_pct") or {}
+            if _tw:
+                render_section_title("🛒", "今天可以买哪些股票？（60% 美股 + 40% 港股 · 防抱团精选清单）", "INSTANT BUY LIST")
+                st.caption(
+                    f"以下为系统基于 10 年实证双因子 + 防抱团配权自动筛出的当前强势候选（更新于 `{_snap.get('generated_at_utc', '')}`），"
+                    "数字代表建议资金配比，你可以在下方输入任意代码查「具体什么时候买 / 什么时候卖」。"
+                )
+                buy_rows = [
+                    {
+                        "股票代码": tk,
+                        "市场": "港股" if tk.endswith(".HK") else "美股",
+                        "建议资金占比 (%)": w,
+                        "操作提示": "核心配置候选，可结合下方单票预测确认买点",
+                    }
+                    for tk, w in list(_tw.items())[:10]
+                ]
+                st.dataframe(pd.DataFrame(buy_rows), use_container_width=True, hide_index=True)
+        except Exception:
+            pass
+
+    render_section_title("🔮", "查单只股票：能不能买/加仓？买几股？何时卖？", "CAUSAL 252D ROLLING")
+    f1, f2, f3, f4 = st.columns([1.6, 1.2, 1.0, 1.0])
+    raw_ticker = f1.text_input("目标代码（美股/港股）", value="NVDA", placeholder="如 NVDA / AAPL / 0700.HK")
+    user_budget = f2.number_input("计划投入本金（对应币种）", min_value=1000.0, max_value=10_000_000.0, value=20_000.0, step=1000.0)
+    max_loss_pct = f3.slider("单笔最多愿亏 (%)", min_value=1, max_value=5, value=2) / 100.0
+    horizon_d = f4.selectbox("打算持有周期 (交易日)", [10, 20, 40], index=1)
+
+    h_c1, h_c2, h_c3, h_c4 = st.columns([1.3, 1.3, 1.0, 1.0])
+    already_holding = h_c1.checkbox("我手里已经持有这只股（开启持仓诊股）", value=False)
+    avg_cost = h_c2.number_input(
+        "我的持仓成本价", min_value=0.01, max_value=100_000.0, value=120.0, step=1.0, disabled=not already_holding
+    )
+    tp_atr = h_c3.number_input("止盈倍数 (ATR)", min_value=1.0, max_value=4.0, value=2.0, step=0.25)
+    sl_atr = h_c4.number_input("止损倍数 (ATR)", min_value=0.5, max_value=3.0, value=1.5, step=0.25)
+
+    if st.button("一键诊断：能不能买/加仓 + 算好买几股", type="primary"):
+        sym = normalize_ticker(raw_ticker)
+        rule = get_market_rule(sym)
+        uni_name = "ALL_HK" if sym.endswith(".HK") else "ALL_US"
+        with st.spinner(f"正在加载 {uni_name} 截面池并拟合 {sym} 的无前视三重障碍预测模型..."):
+            ds = MarketDataService()
+            pool = dict(_load_universe_ohlcv(uni_name, period="3y"))
+            if sym not in pool:
+                df_sym = ds.get_ohlcv(sym, period="3y")
+                if df_sym is not None and len(df_sym) >= 160:
+                    pool[sym] = df_sym
+            bm_df = ds.get_ohlcv(rule.benchmark_symbol, period="3y")
+
+            fc = EvidenceBasedForecaster(horizon_days=horizon_d, tp_atr_mult=tp_atr, sl_atr_mult=sl_atr)
+            rep = fc.forecast_from_frames(sym, pool, bm_df, benchmark_symbol=rule.benchmark_symbol)
+            plan = compute_beginner_action_plan(
+                rep,
+                budget=user_budget,
+                max_loss_pct_of_budget=max_loss_pct,
+                already_holding=already_holding,
+                avg_cost=avg_cost if already_holding else None,
+            )
+
+        # 傻瓜式算仓与持仓诊股直答区
+        st.success(f"**{plan['headline']}** — {plan['coach_advice']}")
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("建议买入股数", f"{plan['recommended_shares']} 股", f"每手 {plan['lot_size']} 股")
+        p2.metric("预计需要资金", f"{plan['estimated_cost']:,.0f} {plan['currency']}")
+        p3.metric("最坏止损最多亏", f"-{plan['max_loss_cash']:,.0f} {plan['currency']}", f"止损价 {plan['stop_loss_price']:.2f}", delta_color="inverse")
+        p4.metric("涨到主目标预计赚", f"+{plan['tp2_profit_cash']:,.0f} {plan['currency']}", f"TP1 {plan['tp1_price']:.2f} / TP2 {plan['tp2_price']:.2f}")
+        st.caption(plan["volatility_warning"])
+
+        # 小白一眼看懂的 4 问直答卡片（能不能加仓 / 何时买 / 何时卖 / 为什么）
+        render_beginner_4q_card(
+            ticker=rep.ticker,
+            last_price=rep.last_price,
+            win_prob_pct=rep.win_prob_pct,
+            expected_value_r=rep.expected_value_r,
+            risk_scale=rep.suggested_risk_scale,
+            stop_loss=rep.stop_loss_price,
+            take_profit=rep.take_profit_price,
+            horizon_days=rep.horizon_days,
+            top_reason=rep.supporting_evidence[0].label_cn if rep.supporting_evidence else "",
+            top_risk=rep.risk_evidence[0].label_cn if rep.risk_evidence else "",
+        )
+
+        render_quant_ticket_card(
+            ticker=rep.ticker,
+            action=rep.action,
+            entry_price=rep.last_price,
+            stop_loss=rep.stop_loss_price,
+            take_profit=rep.take_profit_price,
+            expected_value_r=rep.expected_value_r,
+            risk_scale=rep.suggested_risk_scale,
+            summary=rep.summary,
+        )
+
+        g_col, cone_col = st.columns([1, 1.5])
+        with g_col:
+            gauge = go.Figure(
+                go.Indicator(
+                    mode="gauge+number+delta",
+                    value=rep.win_prob_pct,
+                    number={"suffix": "%", "font": {"size": 36, "family": "JetBrains Mono"}},
+                    delta={"reference": 50.0, "suffix": "% vs 50%"},
+                    title={"text": f"{horizon_d}日先触及止盈胜率 (P_win)", "font": {"size": 14}},
+                    gauge={
+                        "axis": {"range": [0, 100]},
+                        "bar": {"color": "#38BDF8"},
+                        "bgcolor": "rgba(15, 23, 42, 0.7)",
+                        "steps": [
+                            {"range": [0, 48], "color": "rgba(244, 63, 94, 0.22)"},
+                            {"range": [48, 58], "color": "rgba(245, 158, 11, 0.22)"},
+                            {"range": [58, 100], "color": "rgba(16, 185, 129, 0.25)"},
+                        ],
+                    },
+                )
+            )
+            st.plotly_chart(style_terminal_chart(gauge, height=300), use_container_width=True)
+
+        with cone_col:
+            cone = go.Figure()
+            cone.add_trace(
+                go.Bar(
+                    x=["止损线 (-1.5ATR)", "Conformal P10", "当前价", "Conformal P50", "止盈线 (+2.0ATR)", "Conformal P90"],
+                    y=[rep.stop_loss_price, rep.p10_price, rep.last_price, rep.p50_price, rep.take_profit_price, rep.p90_price],
+                    marker_color=["#F43F5E", "#FB7185", "#94A3B8", "#38BDF8", "#10B981", "#34D399"],
+                    text=[
+                        f"{v:.2f}"
+                        for v in [rep.stop_loss_price, rep.p10_price, rep.last_price, rep.p50_price, rep.take_profit_price, rep.p90_price]
+                    ],
+                    textposition="outside",
+                )
+            )
+            cone.update_layout(title=f"{rep.ticker} 未来 {horizon_d} 日 Conformal 价格区间与策略防线", yaxis_title=rule.currency)
+            st.plotly_chart(style_terminal_chart(cone, height=300), use_container_width=True)
+
+        # 证据归因水平柱状图
+        all_ev = rep.supporting_evidence + rep.risk_evidence
+        if all_ev:
+            ev_sorted = sorted(all_ev, key=lambda x: x.prob_impact_pct)
+            ev_fig = go.Figure(
+                go.Bar(
+                    y=[f"{e.label_cn} (z={e.z_score:+.2f})" for e in ev_sorted],
+                    x=[e.prob_impact_pct for e in ev_sorted],
+                    orientation="h",
+                    marker_color=["#10B981" if e.prob_impact_pct >= 0 else "#F43F5E" for e in ev_sorted],
+                    text=[f"{e.prob_impact_pct:+.2f}%" for e in ev_sorted],
+                    textposition="outside",
+                )
+            )
+            ev_fig.update_layout(title="可解释证据归因（各因子对胜率的边际贡献 %）", xaxis_title="胜率边际影响 (%)")
+            st.plotly_chart(style_terminal_chart(ev_fig, height=290), use_container_width=True)
+
+with tab_alpha:
+    render_section_title("📐", "正交截面因子体检 & 预计算 60/40 轮动看板", "ZERO-OOM SNAPSHOT")
+    snap_path = Path("data/institutional_snapshot.json")
+    if snap_path.exists():
+        try:
+            snap = json.loads(snap_path.read_text(encoding="utf-8"))
+            cm = snap.get("combined_metrics", {})
+            bm = snap.get("combined_benchmark_metrics", {})
+            st.caption(f"⚡ 已秒级加载离线预计算快照（更新于 `{snap.get('generated_at_utc', 'N/A')}`，保护免费云内存不超时）")
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("60/40 联合年化", f"{cm.get('cagr_pct', 0):+.2f}%", f"基准 {bm.get('cagr_pct', 0):+.2f}%")
+            k2.metric("夏普比率 (Sharpe)", f"{cm.get('sharpe', 0):.2f}", f"基准 {bm.get('sharpe', 0):.2f}")
+            k3.metric("信息比率 (IR)", f"{cm.get('information_ratio', 0):.2f}", f"超额 {cm.get('active_return_ann_pct', 0):+.2f}%")
+            k4.metric("Jensen Alpha", f"{cm.get('alpha_ann_pct', 0):+.2f}%", f"Beta {cm.get('beta', 0):.2f}")
+            k5.metric("最大回撤", f"{cm.get('max_dd_pct', 0):.2f}%", f"Calmar {cm.get('calmar', 0):.2f}")
+        except Exception:
+            pass
+
+    c1, c2, c3 = st.columns([2, 1, 1])
+    uni_key = c1.selectbox(
+        "实时体检股票池",
+        ["ALL_US", "ALL_HK", "US_TECH_CORE", "US_SEMICONDUCTORS", "HK_HSTECH_CORE", "HK_HIGH_DIVIDEND"],
+        index=0,
+    )
+    fwd_days = c2.selectbox("预测周期 (交易日)", [10, 20, 40], index=1, key="alpha_fwd")
+    top_k = c3.slider("Top-K 持仓数", min_value=3, max_value=15, value=8)
+
+    if st.button("运行实时无前视正交因子体检", type="primary"):
+        with st.spinner(f"正在加载 {uni_key} 历史行情并运行 Purged Rank IC 审计..."):
+            ohlcv_map = _load_universe_ohlcv(uni_key, period="2y")
+            audits = audit_subfactors_monotonicity(ohlcv_map, forward_days=fwd_days, n_quantiles=5)
+            comp, _ = build_causal_icir_composite(ohlcv_map, forward_days=fwd_days, ic_window=60)
+
+        if not audits:
+            st.warning("有效样本不足，请更换股票池重试。")
+        else:
+            rows = [
+                {
+                    "因子": a.factor_name,
+                    "均值 RankIC": a.rank_ic_mean,
+                    "ICIR": a.icir,
+                    "Q5-Q1 年化差(%)": a.top_minus_bottom_ann_pct,
+                    "单调递增": "✅" if a.is_monotonic else "❌",
+                    "门禁状态": "🟢 纳入" if a.passed_gate else "⏸️ 降权/熔断",
+                }
+                for a in audits.values()
+            ]
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+            if not comp.empty:
+                latest_dt = comp.index[-1]
+                latest_scores = comp.loc[latest_dt].dropna().sort_values(ascending=False)
+                fig = go.Figure(
+                    go.Bar(
+                        x=latest_scores.head(top_k).index.tolist(),
+                        y=latest_scores.head(top_k).values.round(3),
+                        marker_color="#38BDF8",
+                        text=[f"{v:+.2f}" for v in latest_scores.head(top_k).values],
+                        textposition="outside",
+                    )
+                )
+                fig.update_layout(
+                    title=f"最新截面 Top-{top_k} 强 Alpha 候选（截至 {latest_dt.strftime('%Y-%m-%d')}）",
+                    yaxis_title="Composite Alpha Z-Score",
+                )
+                st.plotly_chart(style_terminal_chart(fig, height=340), use_container_width=True)
+
+with tab_herc:
+    render_section_title("🌲", "树状真实分叉 HERC 风险平价 & 动态波动率目标", "DENDROGRAM HERC")
+    tickers_txt = st.text_input(
+        "输入组合标的（逗号分隔，至少 3 只）",
+        value="NVDA, AVGO, AMD, MSFT, 0700.HK, 0005.HK",
+    )
+    target_vol = st.slider("组合年化波动率目标 (%)", 8, 30, 16) / 100.0
+
+    if st.button("对比 Dendrogram HERC vs Midpoint HRP", type="primary"):
+        tks = [x.strip() for x in tickers_txt.split(",") if x.strip()]
+        ds = MarketDataService()
+        close_map = {}
+        for tk in tks:
+            try:
+                df = ds.get_ohlcv(tk, period="2y")
+                if df is not None and len(df) >= 60:
+                    close_map[tk] = df["Close"]
+            except Exception:
+                continue
+
+        if len(close_map) < 3:
+            st.error("至少需要 3 只有效标的。")
+        else:
+            rets = pd.DataFrame(close_map).dropna().pct_change().dropna()
+            w_herc = compute_hrp_weights(rets, split_mode="dendrogram")
+            w_mid = compute_hrp_weights(rets, split_mode="midpoint")
+            port_ret = (rets * w_herc).sum(axis=1)
+            lev = compute_vol_target_leverage(port_ret, target_ann_vol=target_vol)
+
+            k1, k2, k3 = st.columns(3)
+            k1.metric("HERC 组合年化波动率", f"{port_ret.std() * (252 ** 0.5) * 100:.2f}%")
+            k2.metric("动态波动率目标仓位系数", f"{lev * 100:.1f}%", f"目标波动 {target_vol * 100:.0f}%")
+            k3.metric("有效标的数量", str(len(close_map)))
+
+            bar = go.Figure()
+            bar.add_trace(go.Bar(name="Dendrogram HERC (%)", x=w_herc.index.tolist(), y=(w_herc * 100).round(2), marker_color="#38BDF8"))
+            bar.add_trace(go.Bar(name="Midpoint HRP (%)", x=w_mid.index.tolist(), y=(w_mid * 100).round(2), marker_color="#64748B"))
+            bar.update_layout(barmode="group", title="树状分叉 HERC vs 机械中点 HRP 权重对比", yaxis_title="权重 (%)")
+            st.plotly_chart(style_terminal_chart(bar, height=340), use_container_width=True)
+
+with tab_recon:
+    render_section_title("🧾", "实盘 / 模拟盘成交滑点对账（Implementation Shortfall）", "OMS RECONCILIATION")
+    sample_exp = pd.DataFrame(
+        [
+            {"trade_date": "2026-12-28", "ticker": "NVDA", "side": "BUY", "shares": 100, "price": 140.0, "fees": 7.0},
+            {"trade_date": "2026-12-29", "ticker": "0700.HK", "side": "SELL", "shares": 200, "price": 410.0, "fees": 120.0},
+        ]
+    )
+    sample_act = pd.DataFrame(
+        [
+            {"trade_date": "2026-12-28", "ticker": "NVDA", "side": "BUY", "shares": 100, "price": 140.15, "fees": 7.0},
+            {"trade_date": "2026-12-29", "ticker": "0700.HK", "side": "SELL", "shares": 200, "price": 409.50, "fees": 125.0},
+        ]
+    )
+    c_l, c_r = st.columns(2)
+    with c_l:
+        st.markdown("**理论信号成交记录**")
+        exp_df = st.data_editor(sample_exp, num_rows="dynamic", use_container_width=True)
+    with c_r:
+        st.markdown("**券商实际成交记录**")
+        act_df = st.data_editor(sample_act, num_rows="dynamic", use_container_width=True)
+
+    if st.button("执行实盘滑点对账", type="primary"):
+        exp_recs = [ExecutionRecord(**row) for row in exp_df.dropna().to_dict(orient="records")]
+        act_recs = [ExecutionRecord(**row) for row in act_df.dropna().to_dict(orient="records")]
+        rep = reconcile_executions(exp_recs, act_recs)
+        st.info(rep.verdict)
+        m1, m2, m3 = st.columns(3)
+        m1.metric("匹配成交笔数", str(rep.matched_count))
+        m2.metric("平均实现落差 (bps)", f"{rep.avg_implementation_shortfall_bps:+.2f}")
+        m3.metric("总费用偏差", f"{rep.total_fee_drift:+.2f}")
+        if rep.diffs:
+            st.dataframe(pd.DataFrame([d.__dict__ for d in rep.diffs]), use_container_width=True, hide_index=True)
+
+with tab_oms:
+    render_section_title("🚀", "Tier-2 实盘准入进度 & 统一 OMS 事前风控调仓台", "OMS + PROVIDER ROUTER")
+    router_st = MarketDataProviderRouter().status()
+    tracker = ForwardPaperTracker()
+    rd = tracker.evaluate_readiness()
+
+    o1, o2, o3, o4 = st.columns(4)
+    o1.metric("前向模拟盘进度", f"{rd.trading_days_tracked}/{rd.required_trading_days} 天", f"{rd.progress_pct:.0f}%")
+    o2.metric("前向累计超额", f"{rd.forward_active_return_pct:+.2f}%", f"组合 {rd.forward_return_pct:+.2f}% vs 基准 {rd.benchmark_return_pct:+.2f}%")
+    o3.metric("实盘平均滑点", f"{rd.avg_slippage_bps:.1f} bps", f"红线 ≤ {rd.max_allowed_slippage_bps:.0f} bps")
+    o4.metric(
+        "数据源容灾路由",
+        " → ".join(router_st.active_priority),
+        "已接机构源" if router_st.configured_institutional_feeds else "可配 POLYGON/TIINGO_API_KEY 升级",
+    )
+
+    st.info(rd.verdict)
+    st.dataframe(pd.DataFrame(rd.gate_checks), use_container_width=True, hide_index=True)
+
+    render_section_title("🛡️", "一键生成事前硬风控调仓单（Dry-Run 预演 / 写入模拟盘）", "PRE-TRADE RISK GATE")
+    oms_c1, oms_c2, oms_c3 = st.columns([1.2, 1.0, 1.0])
+    oms_cash = oms_c1.number_input("模拟盘账户现金", min_value=5000.0, max_value=5_000_000.0, value=100_000.0, step=5000.0)
+    oms_max_w = oms_c2.slider("单票硬上限 (%)", 10, 35, 20)
+    oms_dry = oms_c3.checkbox("仅预演不真实落单 (Dry-Run)", value=True)
+
+    if st.button("按最新 60/40 精选清单生成风控调仓单", type="primary"):
+        snap_p = Path("data/institutional_snapshot.json")
+        if not snap_p.exists():
+            st.warning("尚未生成预计算快照 data/institutional_snapshot.json。")
+        else:
+            snap_data = json.loads(snap_p.read_text(encoding="utf-8"))
+            tgt_w = snap_data.get("combined_target_weights_pct") or {}
+            gate = PreTradeRiskGate(OMSPreTradeRiskConfig(max_single_weight_pct=float(oms_max_w)))
+            broker = PaperBrokerAdapter(initial_cash=oms_cash, risk_gate=gate)
+            ds = MarketDataService()
+            px_map = {}
+            for tk in tgt_w:
+                try:
+                    s = ds.get_snapshot(tk)
+                    if s.current_price:
+                        px_map[tk] = float(s.current_price)
+                except Exception:
+                    continue
+            orders, warns = broker.generate_rebalance_orders(tgt_w, px_map)
+            fills = broker.submit_orders(orders, dry_run=oms_dry)
+            for w_msg in warns:
+                st.warning(w_msg)
+            if orders:
+                st.dataframe(pd.DataFrame([o.__dict__ for o in orders]), use_container_width=True, hide_index=True)
+            else:
+                st.caption("当前持仓已接近目标权重，无需调仓。")
+            if fills:
+                st.success(f"已在本地模拟盘成交 {len(fills)} 笔订单，剩余现金 {broker.get_account_state().cash:,.2f}。")
