@@ -6,6 +6,7 @@ from email.utils import parsedate_to_datetime
 from functools import lru_cache
 import json
 import logging
+import math
 import re
 import time
 import urllib.parse
@@ -22,7 +23,7 @@ from quant_studio.data.cn_free_feeds import (
 from quant_studio.data.macro_fred import _fetch_fred_series
 
 logger = logging.getLogger(__name__)
-_GEO_REV = 3
+_GEO_REV = 4
 
 _RSS_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
 _RSS_TTL_SEC = 600.0
@@ -147,7 +148,7 @@ def _fetch_google_news_rss(
                     time_str = pub_dt.strftime("%m-%d %H:%M")
                 except Exception:
                     time_str = pub[:16]
-            parsed.append((pub_dt, {"time": time_str, "title": title, "source": "US Wire / X-News"}))
+            parsed.append((pub_dt, {"time": time_str, "title": title, "source": "US Wire / X-News", "_age_h": f"{max(0.0, (datetime.now(timezone.utc) - pub_dt).total_seconds() / 3600.0):.2f}"}))
         parsed.sort(key=lambda x: x[0], reverse=True)
         items = [x[1] for x in parsed]
         _RSS_CACHE[cache_key] = (now, items)
@@ -184,6 +185,36 @@ def _classify_headlines(
     return trump_list[:6], macro_list[:6], swan_list[:6]
 
 
+def _item_decay_weight(item: dict[str, str], half_life_hours: float = 12.0) -> float:
+    """指数时间衰减权重：w(t) = exp(-ln(2) * age_h / half_life_h)，12h 半衰期。"""
+    raw_age = item.get("_age_h")
+    age_h: float | None = None
+    if raw_age is not None:
+        try:
+            age_h = max(0.0, float(raw_age))
+        except Exception:
+            age_h = None
+    if age_h is None:
+        t_str = str(item.get("time") or "").strip()
+        if t_str == "实时":
+            age_h = 0.0
+        elif re.match(r"^\d{2}:\d{2}(:\d{2})?$", t_str):
+            # 金十 / 新浪当日快讯 HH:MM:SS（北京时间）
+            try:
+                now_bjt = datetime.now(timezone.utc) + timedelta(hours=8)
+                parts = [int(x) for x in t_str.split(":")]
+                dt_bjt = now_bjt.replace(hour=parts[0], minute=parts[1], second=parts[2] if len(parts) > 2 else 0)
+                diff_h = (now_bjt - dt_bjt).total_seconds() / 3600.0
+                if diff_h < -1.0:
+                    diff_h += 24.0
+                age_h = max(0.0, diff_h)
+            except Exception:
+                age_h = 3.0
+        else:
+            age_h = 18.0
+    return math.exp(-math.log(2.0) * min(age_h, 168.0) / half_life_hours)
+
+
 def _compute_institutional_stress(
     *,
     trump_alerts: list[dict[str, str]],
@@ -195,40 +226,53 @@ def _compute_institutional_stress(
     us_epu_avg30: float | None = None,
 ) -> tuple[int, str, float, str]:
     """
-    华尔街市场锚定型综合风控评分（0 ~ 100）：
-    - 基准分：18（若有 FRED EPU 且偏高则微调）
-    - 市场真金白银定价分（上限 44）：VIX 水平/涨幅 + 跨资产期货/油金汇率共振
-    - 新闻事件分（上限 32）：纯新闻封顶，市场平静时绝不因标题党误报 80+ 高危红灯
+    华尔街机构级风控压力指数（0 ~ 100）：
+    1) 连续 VIX Z-Score（中枢 16.5, σ=5.5）+ 跨资产饱和曲线（市场定价分，上限 48）
+    2) 12 小时半衰期指数时间衰减 + 边际递减饱和函数 1 - exp(-x/k)（新闻事件分，上限 30）
+    3) 贝叶斯市场确认乘子：市场平静时抑制纯新闻噪音（×0.70），共振飙升时放大（×1.15）
     """
-    base_pts = 18.0
-    if us_epu_avg30 is not None and us_epu_avg30 > 150:
-        base_pts = min(28.0, 18.0 + (us_epu_avg30 - 150.0) / 15.0)
+    base_pts = 15.0
+    if us_epu_avg30 is not None and us_epu_avg30 > 150.0:
+        base_pts = min(24.0, 15.0 + 9.0 * (1.0 - math.exp(-(us_epu_avg30 - 150.0) / 120.0)))
 
+    # 1) 市场真金白银连续映射（STLFSI Z-Score 思想，消除阶梯跳变）
     vix_pts = 0.0
     if vix_val is not None:
-        if vix_val >= 28.0:
-            vix_pts = 26.0
-        elif vix_val >= 22.0:
-            vix_pts = 16.0
-        elif vix_val >= 18.0:
-            vix_pts = 6.0
-        if vix_chg_pct is not None and vix_chg_pct >= 15.0:
-            vix_pts = min(26.0, vix_pts + 8.0)
+        z_vix = max(0.0, (vix_val - 16.5) / 5.5)
+        if vix_chg_pct is not None and vix_chg_pct > 5.0:
+            z_vix += max(0.0, (vix_chg_pct - 5.0) / 25.0)
+        vix_pts = 30.0 * (1.0 - math.exp(-0.55 * z_vix))
 
-    ca_pts = min(18.0, max(0.0, float(cross_boost)))
-    market_pts = min(44.0, vix_pts + ca_pts)
+    ca_pts = 20.0 * (1.0 - math.exp(-max(0.0, float(cross_boost)) / 14.0))
+    market_pts = min(48.0, vix_pts + ca_pts)
 
-    # 排除跨资产/VIX 自己注入的条数，避免同一异动在市场分和新闻分里双重计分
-    news_swan_cnt = sum(1 for a in swan_alerts if a.get("source") not in ("跨资产共振", "VIX恐慌指数"))
-    news_pts = min(
-        32.0,
-        min(news_swan_cnt, 3) * 6.0 + min(len(trump_alerts), 4) * 2.5 + min(len(macro_alerts), 2) * 2.0,
+    # 2) 新闻事件：12h 指数时间衰减 + 饱和压缩曲线
+    news_swan = [a for a in swan_alerts if a.get("source") not in ("跨资产共振", "VIX恐慌指数")]
+    raw_intensity = (
+        sum(1.00 * _item_decay_weight(a) for a in news_swan)
+        + sum(0.35 * _item_decay_weight(a) for a in trump_alerts)
+        + sum(0.25 * _item_decay_weight(a) for a in macro_alerts)
+    )
+    raw_news_pts = 30.0 * (1.0 - math.exp(-raw_intensity / 2.2))
+
+    # 3) 贝叶斯市场确认乘子（市场未动 -> 抑制标题党；真金白银共振 -> 放大）
+    if market_pts < 6.0:
+        confirm_mult = 0.70
+        confirm_tag = "市场平静·抑制噪音"
+    elif market_pts >= 20.0 and raw_news_pts >= 14.0:
+        confirm_mult = 1.15
+        confirm_tag = "市场共振放大"
+    else:
+        confirm_mult = 1.00
+        confirm_tag = "中性验证"
+
+    eff_news_pts = min(34.0, raw_news_pts * confirm_mult)
+    score = int(round(min(100.0, max(12.0, base_pts + market_pts + eff_news_pts))))
+    breakdown = (
+        f"基准{int(round(base_pts))} + 市场Z-Score定价{int(round(market_pts))} "
+        f"+ 衰减新闻{int(round(eff_news_pts))}｜{confirm_tag}"
     )
 
-    score = int(round(min(100.0, max(12.0, base_pts + market_pts + news_pts))))
-    breakdown = f"基准{int(round(base_pts))} + 市场定价{int(round(market_pts))} + 新闻事件{int(round(news_pts))}"
-
-    # 高危红灯需要「总分 ≥ 70 且 市场真金白银确认（市场分 ≥ 16 或 VIX ≥ 22）」
     market_confirmed = (market_pts >= 16.0) or (vix_val is not None and vix_val >= 22.0)
     if score >= 70 and market_confirmed:
         return (
