@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 _EVENT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _EVENT_TTL_SEC = 60.0  # 1 分钟准实时单股事件监测
+_STOCK_EVENTS_REV = 3
 
 _BLOWUP_CRITICAL_KW = (
     "财务造假", "造假", "审计辞任", "核数师辞任", "退市", "停牌", "证监会调查", "立案调查",
@@ -80,6 +81,60 @@ def _fetch_stock_rss(
     return [x[1] for x in parsed_items[:limit]]
 
 
+def _compute_ipo_lockup_info(sym: str, info_dict: dict[str, Any] | None) -> dict[str, Any]:
+    """
+    基于上市首日（firstTradeDateMilliseconds）与港/美股法定禁售规则，计算精确 IPO 解禁日与倒计时：
+    - 港股（主板上市规则第 10.07 条）：上市满 6 个月（基石/Pre-IPO 解禁）+ 满 12 个月（控股股东解禁）
+    - 美股：上市满 180 天（标准 IPO 锁定期届满）
+    """
+    out: dict[str, Any] = {
+        "listing_date": None,
+        "next_lockup_date": None,
+        "next_lockup_days": None,
+        "next_lockup_label": "已过IPO禁售期（全流通）",
+    }
+    if not info_dict:
+        return out
+    ft_ms = info_dict.get("firstTradeDateMilliseconds")
+    if not ft_ms:
+        return out
+    try:
+        list_dt = datetime.fromtimestamp(float(ft_ms) / 1000.0, tz=timezone.utc).date()
+    except Exception:
+        return out
+
+    out["listing_date"] = list_dt.isoformat()
+    today = datetime.now(timezone.utc).date()
+
+    def _add_months(d, months: int):
+        y = d.year + (d.month - 1 + months) // 12
+        m = (d.month - 1 + months) % 12 + 1
+        # 处理月底天数溢出（如 8月31日 + 6个月 -> 2月28日）
+        for day in (d.day, 30, 29, 28):
+            try:
+                return d.replace(year=y, month=m, day=day)
+            except ValueError:
+                continue
+        return d
+
+    candidates: list[tuple[Any, str]] = []
+    if sym.endswith(".HK"):
+        candidates.append((_add_months(list_dt, 6), "6个月基石/Pre-IPO解禁"))
+        candidates.append((_add_months(list_dt, 12), "12个月控股股东解禁"))
+    else:
+        candidates.append((list_dt + timedelta(days=180), "180天IPO锁定期届满"))
+
+    upcoming = [(dt, lbl) for dt, lbl in candidates if dt >= today]
+    if upcoming:
+        upcoming.sort(key=lambda x: x[0])
+        nxt_dt, nxt_lbl = upcoming[0]
+        days_left = (nxt_dt - today).days
+        out["next_lockup_date"] = nxt_dt.isoformat()
+        out["next_lockup_days"] = days_left
+        out["next_lockup_label"] = nxt_lbl
+    return out
+
+
 def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> dict[str, Any]:
     """
     获取单只美港股的事件日历与最新风险动态（10 分钟缓存）：
@@ -102,13 +157,23 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
     earnings_days, earnings_date = (None, None) if is_etf else fetch_upcoming_earnings_days(sym)
 
     ex_div_date: str | None = None
+    lockup_info: dict[str, Any] = {
+        "listing_date": None,
+        "next_lockup_date": None,
+        "next_lockup_days": None,
+        "next_lockup_label": "ETF无解禁" if is_etf else "已过IPO禁售期（全流通）",
+    }
     if not is_etf:
         try:
-            cal = getattr(yf.Ticker(sym), "calendar", None)
+            tk_obj = yf.Ticker(sym)
+            cal = getattr(tk_obj, "calendar", None)
             if isinstance(cal, dict):
                 raw_ex = cal.get("Ex-Dividend Date")
                 if raw_ex is not None:
                     ex_div_date = str(pd.Timestamp(raw_ex).date())
+            info_d = getattr(tk_obj, "info", None)
+            if isinstance(info_d, dict):
+                lockup_info = _compute_ipo_lockup_info(sym, info_d)
         except Exception:
             pass
 
@@ -142,6 +207,9 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         if any(k in low for k in _BLOWUP_CRITICAL_KW):
             critical_flags.append(f"🚨 {dt_tag}{t}")
         elif any(k in low for k in _RISK_EVENT_KW):
+            # 过滤“南向资金追踪：加仓A减持B”类跨股误伤标题
+            if f"加仓{cn_name}" in t or f"流入{cn_name}" in t:
+                continue
             risk_flags.append(f"⚠️ {dt_tag}{t}")
         elif any(k in low for k in _POSITIVE_EVENT_KW):
             pos_flags.append(f"🟢 {dt_tag}{t}")
@@ -152,6 +220,10 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         "earnings_days": earnings_days,
         "earnings_date": earnings_date,
         "ex_dividend_date": ex_div_date,
+        "listing_date": lockup_info.get("listing_date"),
+        "next_lockup_date": lockup_info.get("next_lockup_date"),
+        "next_lockup_days": lockup_info.get("next_lockup_days"),
+        "next_lockup_label": lockup_info.get("next_lockup_label"),
         "critical_blowup_flags": critical_flags[:4],
         "risk_flags": risk_flags[:4],
         "positive_flags": pos_flags[:3],
