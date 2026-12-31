@@ -218,15 +218,24 @@ with right:
         st.warning("HMM 模型数据拉取暂不可用，当前仅依据规则温度计与 FRED 评估。")
 
 st.markdown("---")
-st.markdown("### 🧭 精简投研工作台导航（左侧边栏切换）")
-workbenches = [
+st.markdown("### 🧭 机构级投研工作台导航（左侧边栏切换）")
+workbenches_row1 = [
     ("1 · Alpha Terminal（直白决策与融合终端）", "置顶交易执行单（空仓买点/持仓加减仓/4档止盈）+ 买卖点 K 线画线 + 一键飞书到价订阅 + 多源专业研报。"),
     ("2 · Strategy & Model Lab（策略与模型室）", "单票事件回测、Walk-Forward 防过拟合寻优、HRP 分层风险平价轮动与因子 RankIC 检验。"),
     ("3 · Portfolio & Alerts（持仓与风控）", "事件驱动净值账本、事前增量 VaR 模拟、极端危机压力测试、2×ATR 止损告警与飞书风控日报。"),
 ]
-cols = st.columns(3)
-for col, (t, desc) in zip(cols, workbenches):
+cols1 = st.columns(3)
+for col, (t, desc) in zip(cols1, workbenches_row1):
     col.markdown(f'<div class="qs-nav-card"><h4>{t}</h4><p>{desc}</p></div>', unsafe_allow_html=True)
+
+st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+workbenches_row2 = [
+    ("4 · Institutional Alpha Lab（⚡ 小白 4 问算仓 · 机构预测 · OMS）", "新手推荐入口！今日 60/40 防抱团可买清单 + 输入本金直接算买几股/最多亏多少 + 持仓诊股 + 树状 HERC + 模拟盘 OMS 准入台。"),
+    ("5 · Daily Market Review（📰 美港股每日正式收复盘一图流）", "30 秒看完盘后全局：一句话总收口 + SPY/QQQ/HSI 迷你走势与市场广度圆环 + 主线/风险 4 宫格裁定 + 次日观察与证伪条件。"),
+]
+cols2 = st.columns(2)
+for col, (t, desc) in zip(cols2, workbenches_row2):
+    col.markdown(f'<div class="qs-nav-card" style="border-color:rgba(56,189,248,0.32);"><h4>{t}</h4><p>{desc}</p></div>', unsafe_allow_html=True)
 
 st.markdown("---")
 render_glossary_and_disclaimer()
