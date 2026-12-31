@@ -688,7 +688,7 @@ if should_render_detail:
 
         k1, k2, k3, k4, k5, k6 = st.columns(6)
         k1.metric("融合总分", f"{f_rep.fusion_score:+.1f}", f"置信 {f_rep.conviction_pct}%")
-        k2.metric("最终建议", f_rep.action.split(" ")[-1], f"单票上限 {f_rep.max_position_pct}%")
+        k2.metric("最终建议", f_rep.action.split("(")[0].strip().lstrip("🟢🟡🔴⚪ "), f"单票上限 {f_rep.max_position_pct}%")
         k3.metric("跨源分歧 / 覆盖", f"{f_rep.conflict_pct}%", f"覆盖率 {f_rep.data_coverage_pct}%", delta_color="inverse")
         k4.metric("翻转 / 临界价", f"{f_rep.flip_trigger_price}", f"{f_rep.flip_status} ({dir_rep.dist_to_flip_pct:+.2f}%)")
         k5.metric("2×ATR 参考止损", f"{f_rep.stop_loss}", f"2R 目标 {f_rep.take_profit_2r}")
