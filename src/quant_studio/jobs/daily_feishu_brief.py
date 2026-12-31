@@ -10,6 +10,7 @@ from quant_studio.data.geo_politics import fetch_geopolitical_report
 from quant_studio.data.watchlist import load_hk_watchlist
 from quant_studio.notify.feishu import send_feishu_card
 from quant_studio.portfolio.tracker import PaperPortfolioLedger
+from quant_studio.screener.universe import format_ticker_label
 
 
 def build_beginner_feishu_section(
@@ -36,7 +37,7 @@ def build_beginner_feishu_section(
             snap = json.loads(p.read_text(encoding="utf-8"))
             tw = snap.get("combined_target_weights_pct") or {}
             if tw:
-                top_items = [f"`{tk}`({w}%)" for tk, w in list(tw.items())[:6]]
+                top_items = [f"`{format_ticker_label(tk)}`({w}%)" for tk, w in list(tw.items())[:6]]
                 out.append(f"- 🛒 **今日 60/40 精选可买清单**：{' ｜ '.join(top_items)}")
         except Exception:
             pass
@@ -51,7 +52,7 @@ def build_beginner_feishu_section(
             else:
                 tip = f"🟡 轻仓观察（别追高，低吸位 `{r.last_price * 0.97:.2f}`）"
             out.append(
-                f"  • **{r.ticker}**（现价 `{r.last_price}`）：{tip} ｜ 止盈 `{r.take_profit_2r}` ｜ 止损 `{r.stop_loss}`"
+                f"  • **{format_ticker_label(r.ticker)}**（现价 `{r.last_price}`）：{tip} ｜ 止盈 `{r.take_profit_2r}` ｜ 止损 `{r.stop_loss}`"
             )
     out.append("")
     return out
