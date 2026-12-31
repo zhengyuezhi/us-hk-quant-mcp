@@ -48,6 +48,7 @@ jobs:
         run: |
           mkdir -p /tmp/qs_snapshots
           cp -f data/institutional_snapshot.json data/daily_market_review.json /tmp/qs_snapshots/
+          [ -f data/geo_macro_radar.json ] && cp -f data/geo_macro_radar.json /tmp/qs_snapshots/ || true
           [ -f data/forward_oos_ledger.jsonl ] && cp -f data/forward_oos_ledger.jsonl /tmp/qs_snapshots/ || true
 
           git config user.name "github-actions[bot]"
@@ -63,6 +64,7 @@ jobs:
           mkdir -p data
           cp -f /tmp/qs_snapshots/* data/
           git add data/institutional_snapshot.json data/daily_market_review.json
+          [ -f data/geo_macro_radar.json ] && git add data/geo_macro_radar.json || true
           [ -f data/forward_oos_ledger.jsonl ] && git add data/forward_oos_ledger.jsonl || true
 
           if ! git diff --cached --quiet; then
