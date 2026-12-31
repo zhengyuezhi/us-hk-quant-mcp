@@ -147,7 +147,7 @@ risk_lvl = review.get("risk_level", "中")
 badge_lvl = "green" if risk_lvl == "低" else ("amber" if risk_lvl == "中" else "red")
 render_page_header(
     title=f"{review.get('as_of_date', '')} 美港股正式收复盘 · AI 复盘系统",
-    subtitle=f"盘型：{review.get('regime_title', '')} ｜ 零延迟预计算快照（美港交易时段每 2 小时自动刷新，延迟 ≤ 2h）",
+    subtitle=f"盘型：{review.get('regime_title', '')} ｜ 零延迟快照（06:15 美股盘后 / 12:15 港股午盘 / 16:30 港股收盘自动刷新，盘中可随时点刷新）",
     badge_text=f"风险等级：{risk_lvl}",
     badge_level=badge_lvl,
 )
