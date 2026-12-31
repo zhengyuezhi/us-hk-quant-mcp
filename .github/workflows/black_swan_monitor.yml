@@ -2,15 +2,20 @@ name: Black Swan & Macro Event Alert Monitor (Feishu Trigger-Only)
 
 on:
   schedule:
-    # 交易时段每 5 分钟静默巡检一次（09:00-17:00 BJT 港股 + 21:00-05:00 BJT 美股），仅触发高危警报时发飞书
+    # 交易时段每 5 分钟静默巡检一次（09:00-17:00 BJT 港股 + 21:00-05:00 BJT 美股），同类警报 60 分钟去重防刷屏
     - cron: "*/5 1-9,13-21 * * 1-5"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -21,3 +26,20 @@ jobs:
           PYTHONPATH: src
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
         run: python -m quant_studio.jobs.black_swan_alert
+      - name: Persist anti-spam cooldown state to data-snapshots branch
+        run: |
+          if [ -f data/last_alert_state.json ]; then
+            cp -f data/last_alert_state.json /tmp/last_alert_state.json
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            if git ls-remote --exit-code --heads origin data-snapshots >/dev/null 2>&1; then
+              git checkout -B data-snapshots origin/data-snapshots
+              mkdir -p data
+              cp -f /tmp/last_alert_state.json data/last_alert_state.json
+              git add data/last_alert_state.json
+              if ! git diff --cached --quiet; then
+                git commit -m "chore(alerts): update 60m cooldown dedupe state"
+                git push origin data-snapshots
+              fi
+            fi
+          fi
