@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from quant_studio.config.markets import normalize_ticker
 
 logger = logging.getLogger(__name__)
+_SEC_EDGAR_REV = 2
 
 # SEC 官方强制要求合规 User-Agent（可在 Render/Streamlit Secrets 配置 SEC_USER_AGENT）
 DEFAULT_SEC_UA = "QuantStudioPro/1.0 (quantstudio@example.com)"
@@ -28,6 +29,8 @@ class SECEdgarProfile(BaseModel):
     cash_b: float | None = None
     form4_count_30d: int = 0
     recent_form4_dates: list[str] = []
+    form144_count_30d: int = 0
+    recent_form144_dates: list[str] = []
 
 
 def _sec_get_json(url: str, timeout: int = 12) -> dict:
@@ -107,15 +110,20 @@ def _fetch_sec_cached(symbol: str, day_key: str) -> SECEdgarProfile | None:
         cutoff = (datetime.now(tz=timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
 
         form4_dates: list[str] = []
+        form144_dates: list[str] = []
         for f, d in zip(forms, dates):
             if profile.latest_filing_form is None and f in ("10-K", "10-Q", "20-F", "6-K"):
                 profile.latest_filing_form = f
                 profile.latest_filing_date = d
             if f == "4" and d >= cutoff:
                 form4_dates.append(d)
+            elif f in ("144", "144/A") and d >= cutoff:
+                form144_dates.append(d)
 
         profile.form4_count_30d = len(form4_dates)
         profile.recent_form4_dates = form4_dates[:5]
+        profile.form144_count_30d = len(form144_dates)
+        profile.recent_form144_dates = form144_dates[:5]
     except Exception as exc:
         logger.warning("SEC submissions failed for %s: %s", symbol, exc)
 
