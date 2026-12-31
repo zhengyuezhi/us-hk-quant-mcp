@@ -633,24 +633,42 @@ if should_render_detail:
         import importlib as _imp
         import quant_studio.data.stock_events as _ev_mod
 
-        if not hasattr(_ev_mod, "_BLOWUP_CRITICAL_KW"):
+        if getattr(_ev_mod, "_STOCK_EVENTS_REV", 0) < 3:
             _ev_mod = _imp.reload(_ev_mod)
         ev_cal = _ev_mod.fetch_stock_event_calendar(f_rep.ticker)
         crit_flags = ev_cal.get("critical_blowup_flags") or []
         risk_flags = ev_cal.get("risk_flags") or []
         e_days = ev_cal.get("earnings_days")
-        ec1, ec2, ec3 = st.columns(3)
+        lu_date = ev_cal.get("next_lockup_date")
+        lu_days = ev_cal.get("next_lockup_days")
+        lu_label = ev_cal.get("next_lockup_label") or "已过IPO禁售期"
+        ec1, ec2, ec3, ec4 = st.columns(4)
         ec1.metric(
             "下次财报日",
             ev_cal.get("earnings_date") or "暂未披露",
             f"距今 {e_days} 天" if e_days is not None else "ETF或暂无披露",
         )
-        ec2.metric("下次除权除息日", ev_cal.get("ex_dividend_date") or "近期无除息")
-        ec3.metric(
-            "暴雷 / 解禁 / 减持扫描",
-            f"{len(crit_flags)} 红牌 / {len(risk_flags)} 提醒",
-            "高危暴雷预警" if crit_flags else ("命中解禁/减持/配股" if risk_flags else "未见异常"),
+        ec2.metric(
+            "IPO 解禁日",
+            lu_date or "已全流通",
+            f"距今 {lu_days} 天 · {lu_label}" if lu_days is not None else lu_label,
+            delta_color="inverse" if (lu_days is not None and lu_days <= 30) else "off",
         )
+        ec3.metric("下次除权除息日", ev_cal.get("ex_dividend_date") or "近期无除息")
+        ec4.metric(
+            "暴雷 / 减持 / 配股扫描",
+            f"{len(crit_flags)} 红牌 / {len(risk_flags)} 提醒",
+            "高危暴雷预警" if crit_flags else ("命中风险公告" if risk_flags else "未见异常"),
+        )
+        if lu_days is not None and 0 <= lu_days <= 30:
+            st.error(
+                f"🚨 **临近 IPO 解禁日硬警报**：`{_tk_label}` 预计于 **`{lu_date}`**（距今仅 **{lu_days} 天**）"
+                f"迎来 **{lu_label}**（上市日 `{ev_cal.get('listing_date')}`），解禁前后抛压极大，严禁重仓博弈！"
+            )
+        elif lu_days is not None and lu_days <= 90:
+            st.warning(
+                f"⚠️ **解禁日提前预警**：`{_tk_label}` 预计于 **`{lu_date}`**（距今 **{lu_days} 天**）迎来 **{lu_label}**，提前留意筹码松动。"
+            )
         for cf in crit_flags:
             st.error(f"**重大暴雷熔断警报**：{cf}")
         for rf in risk_flags:
