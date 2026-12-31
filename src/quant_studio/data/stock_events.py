@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 _EVENT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _EVENT_TTL_SEC = 60.0  # 1 分钟准实时单股事件监测
-_STOCK_EVENTS_REV = 4
+_STOCK_EVENTS_REV = 5
 
 _BLOWUP_CRITICAL_KW = (
     "财务造假", "造假", "审计辞任", "核数师辞任", "退市", "停牌", "证监会调查", "立案调查",
@@ -198,14 +198,25 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
             except Exception:
                 pass
 
-            # 2) 独立获取上市首日：优先 history_metadata.firstTradeDate（免 404），兜底 info.firstTradeDateMilliseconds
+            # 2) 独立获取上市首日：优先直连 Yahoo v8 chart meta.firstTradeDate（150ms、免版本差异与404），兜底 history_metadata / info
             first_trade_raw = None
             try:
-                hm = getattr(tk_obj, "history_metadata", None)
-                if isinstance(hm, dict):
-                    first_trade_raw = hm.get("firstTradeDate")
+                import json as _json
+                _c_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}?range=5d&interval=1d"
+                _c_req = urllib.request.Request(_c_url, headers={"User-Agent": "Mozilla/5.0"})
+                _c_raw = urllib.request.urlopen(_c_req, timeout=4).read().decode("utf-8", errors="ignore")
+                _c_data = _json.loads(_c_raw)
+                first_trade_raw = (((_c_data.get("chart") or {}).get("result") or [{}])[0].get("meta") or {}).get("firstTradeDate")
             except Exception:
-                pass
+                first_trade_raw = None
+
+            if first_trade_raw is None:
+                try:
+                    hm = getattr(tk_obj, "history_metadata", None)
+                    if isinstance(hm, dict):
+                        first_trade_raw = hm.get("firstTradeDate")
+                except Exception:
+                    pass
 
             info_d = None
             if first_trade_raw is None:
