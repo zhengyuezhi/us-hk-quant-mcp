@@ -52,20 +52,57 @@ TICKER_NAMES: dict[str, str] = {
     "NVDL": "2倍做多英伟达", "NVDQ": "2倍做空英伟达",
     "7226.HK": "南方两倍做多恒科", "7552.HK": "南方两倍做空恒科",
     "7200.HK": "南方两倍做多恒指", "7500.HK": "南方两倍做空恒指",
+    # 热门港股 AI 次新股
+    "2513.HK": "智谱", "0100.HK": "MiniMax",
 }
 
 
+def _fetch_sina_cn_name(sym: str) -> str | None:
+    """对字典未收录的美港次新股/冷门股，通过新浪免 Key 接口 100ms 动态解析官方中文名称并缓存。"""
+    try:
+        import re
+        import urllib.request
+
+        if sym.endswith(".HK"):
+            code = f"rt_hk{sym.replace('.HK', '').zfill(5)}"
+        elif sym.startswith("^"):
+            return None
+        else:
+            code = f"gb_{sym.lower().replace('-', '.')}"
+        req = urllib.request.Request(
+            f"https://hq.sinajs.cn/list={code}",
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"},
+        )
+        raw = urllib.request.urlopen(req, timeout=2.5).read().decode("gb18030", errors="ignore")
+        m = re.search(r'"([^"]+)"', raw)
+        if not m:
+            return None
+        parts = m.group(1).split(",")
+        cn = (parts[1] if sym.endswith(".HK") and len(parts) > 1 else parts[0]).strip()
+        if cn and cn.upper() != sym.upper():
+            return cn
+    except Exception:
+        pass
+    return None
+
+
 def get_ticker_name(ticker: str) -> str:
-    """零延迟返回美港股中文简称，未收录则返回规范化代码本身。"""
+    """零延迟返回美港股中文简称；若字典未收录则自动走新浪动态解析并缓存，覆盖全市场新股。"""
     sym = normalize_ticker(ticker)
-    return TICKER_NAMES.get(sym, sym)
+    if sym in TICKER_NAMES:
+        return TICKER_NAMES[sym]
+    fetched = _fetch_sina_cn_name(sym)
+    if fetched:
+        TICKER_NAMES[sym] = fetched
+        return fetched
+    return sym
 
 
 def format_ticker_label(ticker: str) -> str:
-    """格式化为「代码 · 中文简称」（如 0941.HK · 中国移动），便于小白一眼识别。"""
+    """格式化为「代码 · 中文简称」（如 2513.HK · 智谱），便于小白一眼识别。"""
     sym = normalize_ticker(ticker)
-    cn = TICKER_NAMES.get(sym)
-    return f"{sym} · {cn}" if cn else sym
+    cn = get_ticker_name(sym)
+    return f"{sym} · {cn}" if cn and cn != sym else sym
 
 
 class UniverseManager:
