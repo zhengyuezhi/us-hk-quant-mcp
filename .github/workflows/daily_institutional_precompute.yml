@@ -2,11 +2,12 @@ name: Daily Institutional Precompute (Render/Streamlit Zero-OOM Cache)
 
 on:
   schedule:
-    # 每个交易日 4 个黄金决策节点刷新，数据独立推送到 data-snapshots 分支（零触发 Render/Streamlit 重建）：
-    # 06:15 BJT (美股盘后落稳) / 12:15 BJT (港股午休半日复盘) / 16:30 BJT (港股正式收盘) / 23:30 BJT (美股盘中)
-    - cron: "15 22 * * 1-5"
+    # 每个交易日 4 个休市/关键节点第一时间刷新，数据独立推送到 data-snapshots 分支（零触发 Render/Streamlit 重建）：
+    # 05:15 BJT (美股收盘后第一时间) / 12:15 BJT (港股午休及半日市收盘后第一时间)
+    # 16:15 BJT (港股16:08竞价收盘后第一时间) / 23:30 BJT (美股盘中)
+    - cron: "15 21 * * 1-5"
     - cron: "15 4 * * 1-5"
-    - cron: "30 8 * * 1-5"
+    - cron: "15 8 * * 1-5"
     - cron: "30 15 * * 1-5"
   workflow_dispatch:
 
