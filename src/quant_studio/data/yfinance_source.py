@@ -6,6 +6,7 @@ import yfinance as yf
 
 from quant_studio.config.markets import get_market_rule, normalize_ticker
 from quant_studio.config.settings import get_settings
+from quant_studio.data.yf_guard import is_yf_crumb_blocked, safe_yf_info
 from .base import DataProvider, StockSnapshot
 
 logger = logging.getLogger(__name__)
@@ -23,25 +24,9 @@ class YFinanceProvider(DataProvider):
         self.backoff_sec = backoff_sec or settings.quant_retry_backoff_sec
 
     def _safe_get_info(self, t: yf.Ticker, symbol: str) -> dict:
-        now = time.monotonic()
-        if now < self.__class__._info_blocked_until:
+        if is_yf_crumb_blocked():
             return {}
-        try:
-            info = t.info or {}
-            # Yahoo 401 降级时常返回空字典或仅含 1~2 个空字段
-            if len(info) <= 2:
-                self.__class__._info_blocked_until = now + 600
-                logger.warning("Yahoo info 返回空数据（疑似 401/429 限流），已熔断 10 分钟并使用行情兜底。")
-                return {}
-            return info
-        except Exception as exc:
-            err_msg = str(exc)
-            if any(k in err_msg for k in ("401", "429", "Crumb", "Unauthorized")):
-                self.__class__._info_blocked_until = now + 600
-                logger.warning("Yahoo info 触发限流/401，已熔断 10 分钟并使用行情兜底。")
-            else:
-                logger.debug("info endpoint failed for %s: %s", symbol, exc)
-            return {}
+        return safe_yf_info(t)
 
     def fetch_ohlcv(
         self,
