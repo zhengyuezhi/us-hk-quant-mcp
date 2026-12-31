@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 _EVENT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _EVENT_TTL_SEC = 60.0  # 1 分钟准实时单股事件监测
-_STOCK_EVENTS_REV = 3
+_STOCK_EVENTS_REV = 4
 
 _BLOWUP_CRITICAL_KW = (
     "财务造假", "造假", "审计辞任", "核数师辞任", "退市", "停牌", "证监会调查", "立案调查",
@@ -81,9 +81,14 @@ def _fetch_stock_rss(
     return [x[1] for x in parsed_items[:limit]]
 
 
-def _compute_ipo_lockup_info(sym: str, info_dict: dict[str, Any] | None) -> dict[str, Any]:
+def _compute_ipo_lockup_info(
+    sym: str,
+    info_dict: dict[str, Any] | None = None,
+    first_trade_raw: Any = None,
+) -> dict[str, Any]:
     """
-    基于上市首日（firstTradeDateMilliseconds）与港/美股法定禁售规则，计算精确 IPO 解禁日与倒计时：
+    基于上市首日（history_metadata.firstTradeDate 或 info.firstTradeDateMilliseconds）与港/美股法定禁售规则，
+    计算精确 IPO 解禁日与倒计时：
     - 港股（主板上市规则第 10.07 条）：上市满 6 个月（基石/Pre-IPO 解禁）+ 满 12 个月（控股股东解禁）
     - 美股：上市满 180 天（标准 IPO 锁定期届满）
     """
@@ -93,14 +98,26 @@ def _compute_ipo_lockup_info(sym: str, info_dict: dict[str, Any] | None) -> dict
         "next_lockup_days": None,
         "next_lockup_label": "已过IPO禁售期（全流通）",
     }
-    if not info_dict:
-        return out
-    ft_ms = info_dict.get("firstTradeDateMilliseconds")
-    if not ft_ms:
-        return out
-    try:
-        list_dt = datetime.fromtimestamp(float(ft_ms) / 1000.0, tz=timezone.utc).date()
-    except Exception:
+    list_dt = None
+    if first_trade_raw is not None:
+        try:
+            if isinstance(first_trade_raw, (int, float)):
+                ts_val = float(first_trade_raw)
+                if ts_val > 1e11:
+                    ts_val /= 1000.0
+                list_dt = datetime.fromtimestamp(ts_val, tz=timezone.utc).date()
+            else:
+                list_dt = pd.Timestamp(first_trade_raw).date()
+        except Exception:
+            list_dt = None
+    if list_dt is None and info_dict:
+        ft_ms = info_dict.get("firstTradeDateMilliseconds")
+        if ft_ms:
+            try:
+                list_dt = datetime.fromtimestamp(float(ft_ms) / 1000.0, tz=timezone.utc).date()
+            except Exception:
+                list_dt = None
+    if list_dt is None:
         return out
 
     out["listing_date"] = list_dt.isoformat()
@@ -164,18 +181,42 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         "next_lockup_label": "ETF无解禁" if is_etf else "已过IPO禁售期（全流通）",
     }
     if not is_etf:
+        tk_obj = None
         try:
             tk_obj = yf.Ticker(sym)
-            cal = getattr(tk_obj, "calendar", None)
-            if isinstance(cal, dict):
-                raw_ex = cal.get("Ex-Dividend Date")
-                if raw_ex is not None:
-                    ex_div_date = str(pd.Timestamp(raw_ex).date())
-            info_d = getattr(tk_obj, "info", None)
-            if isinstance(info_d, dict):
-                lockup_info = _compute_ipo_lockup_info(sym, info_d)
         except Exception:
-            pass
+            tk_obj = None
+
+        if tk_obj is not None:
+            # 1) 独立获取除权除息日（避免 calendar 404 中断后续 IPO 解禁日计算）
+            try:
+                cal = getattr(tk_obj, "calendar", None)
+                if isinstance(cal, dict):
+                    raw_ex = cal.get("Ex-Dividend Date")
+                    if raw_ex is not None:
+                        ex_div_date = str(pd.Timestamp(raw_ex).date())
+            except Exception:
+                pass
+
+            # 2) 独立获取上市首日：优先 history_metadata.firstTradeDate（免 404），兜底 info.firstTradeDateMilliseconds
+            first_trade_raw = None
+            try:
+                hm = getattr(tk_obj, "history_metadata", None)
+                if isinstance(hm, dict):
+                    first_trade_raw = hm.get("firstTradeDate")
+            except Exception:
+                pass
+
+            info_d = None
+            if first_trade_raw is None:
+                try:
+                    raw_info = getattr(tk_obj, "info", None)
+                    if isinstance(raw_info, dict):
+                        info_d = raw_info
+                except Exception:
+                    pass
+
+            lockup_info = _compute_ipo_lockup_info(sym, info_d, first_trade_raw=first_trade_raw)
 
     # 定向拉取个股动态（解禁/减持/配股/回购/财报/暴雷，带括号精确匹配 5 位港股码与中文名）
     news_items: list[dict[str, str]] = []
@@ -196,6 +237,19 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
     risk_flags: list[str] = []
     pos_flags: list[str] = []
 
+    # 实体相关性关键词：要求风险/利好标签的标题必须明确提及该标的，杜绝多股汇总文跨股误伤
+    _entity_tokens: list[str] = []
+    if cn_name and cn_name != sym:
+        _entity_tokens.append(cn_name.lower())
+        short_cn = cn_name.split("-")[0].split("－")[0].strip().lower()
+        if len(short_cn) >= 2 and short_cn not in _entity_tokens:
+            _entity_tokens.append(short_cn)
+    if sym.endswith(".HK"):
+        _c4 = sym.replace(".HK", "")
+        _entity_tokens.extend([_c4.zfill(5), _c4.zfill(4), _c4.lstrip("0") or _c4])
+    else:
+        _entity_tokens.append(sym.lower())
+
     for it in news_items:
         t = it["title"]
         if t[:35] in seen:
@@ -204,11 +258,15 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         dedup_news.append(it)
         dt_tag = f"[{it['time']}] " if it.get("time") else ""
         low = t.lower()
+        mentions_self = any(tok in low for tok in _entity_tokens if tok)
+        if not mentions_self:
+            continue
         if any(k in low for k in _BLOWUP_CRITICAL_KW):
             critical_flags.append(f"🚨 {dt_tag}{t}")
         elif any(k in low for k in _RISK_EVENT_KW):
-            # 过滤“南向资金追踪：加仓A减持B”类跨股误伤标题
-            if f"加仓{cn_name}" in t or f"流入{cn_name}" in t:
+            # 过滤“南向资金追踪：加仓/流入/回流A，减持B”类跨股误伤标题
+            cn_low = cn_name.lower()
+            if f"加仓{cn_low}" in low or f"流入{cn_low}" in low or f"回流{cn_low}" in low:
                 continue
             risk_flags.append(f"⚠️ {dt_tag}{t}")
         elif any(k in low for k in _POSITIVE_EVENT_KW):
