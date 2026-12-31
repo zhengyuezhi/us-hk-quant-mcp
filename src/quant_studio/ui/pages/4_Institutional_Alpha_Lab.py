@@ -10,10 +10,14 @@ from quant_studio.analytics.cross_sectional_alpha import (
     audit_subfactors_monotonicity,
     build_causal_icir_composite,
 )
-from quant_studio.analytics.evidence_forecaster import (
-    EvidenceBasedForecaster,
-    compute_beginner_action_plan,
-)
+import quant_studio.analytics.evidence_forecaster as _fc_mod
+
+if not hasattr(_fc_mod, "detect_conflicting_etf_pairs"):
+    _fc_mod = importlib.reload(_fc_mod)
+EvidenceBasedForecaster = _fc_mod.EvidenceBasedForecaster
+LEVERAGED_ETF_CATALOG = _fc_mod.LEVERAGED_ETF_CATALOG
+compute_beginner_action_plan = _fc_mod.compute_beginner_action_plan
+detect_conflicting_etf_pairs = _fc_mod.detect_conflicting_etf_pairs
 from quant_studio.analytics.hrp import compute_hrp_weights, compute_vol_target_leverage
 from quant_studio.analytics.institutional_sizing import fetch_upcoming_earnings_days
 from quant_studio.config.markets import get_market_rule, normalize_ticker
@@ -38,16 +42,19 @@ UniverseManager = _universe_mod.UniverseManager
 format_ticker_label = _universe_mod.format_ticker_label
 get_ticker_name = _universe_mod.get_ticker_name
 from quant_studio.ui.shared_cache import render_admin_gate
-from quant_studio.ui.theme import (
-    inject_terminal_theme,
-    render_beginner_4q_card,
-    render_page_header,
-    render_quant_ticket_card,
-    render_section_title,
-    style_terminal_chart,
-)
+import quant_studio.ui.theme as _theme_mod
 
-st.set_page_config(page_title="Quant Studio Pro · 机构 Alpha 与预测实验室", page_icon="⚡", layout="wide")
+if not hasattr(_theme_mod, "render_buy_list_matrix"):
+    _theme_mod = importlib.reload(_theme_mod)
+inject_terminal_theme = _theme_mod.inject_terminal_theme
+render_beginner_4q_card = _theme_mod.render_beginner_4q_card
+render_buy_list_matrix = _theme_mod.render_buy_list_matrix
+render_page_header = _theme_mod.render_page_header
+render_quant_ticket_card = _theme_mod.render_quant_ticket_card
+render_section_title = _theme_mod.render_section_title
+style_terminal_chart = _theme_mod.style_terminal_chart
+
+st.set_page_config(page_title="Quant Studio Pro · Institutional Alpha Desk", page_icon="◆", layout="wide")
 inject_terminal_theme()
 render_admin_gate(sidebar_key="inst_alpha_pwd", require_login=True)
 
@@ -58,7 +65,7 @@ render_page_header(
     badge_level="green",
 )
 
-with st.expander("💡 第一次用？10 秒看懂本页所有专业词（小白白话指南）", expanded=False):
+with st.expander("术语速查 · 10 秒看懂机构指标（小白指南）", expanded=False):
     st.markdown(
         """
         - **先触及止盈胜率 (P_win)**：不是瞎猜明天涨跌，而是假设你按系统给的**止盈价和止损价**拿 20 天，先赚到止盈线的历史概率（超过 **55%** 就算不错，超过 **60%** 胜算很高）。
@@ -72,11 +79,11 @@ with st.expander("💡 第一次用？10 秒看懂本页所有专业词（小白
 
 tab_fc, tab_alpha, tab_herc, tab_recon, tab_oms = st.tabs(
     [
-        "🔮 有据可查股票预测（小白推荐）",
-        "📐 选股因子体检 & 60/40 组合",
-        "🌲 自动防抱团配权 (HERC)",
-        "🧾 实盘成交滑点对账",
-        "🚀 模拟盘 OMS 与验收准入台",
+        "个股预测与算仓",
+        "因子体检 & 60/40",
+        "HERC 防抱团配权",
+        "实盘滑点对账",
+        "模拟盘 OMS 准入",
     ]
 )
 
@@ -123,26 +130,19 @@ with tab_fc:
             _tw = _snap.get("combined_target_weights_pct") or {}
             if _tw:
                 _quick_picks = list(_tw.keys())[:10]
-                render_section_title("🛒", "今天可以买哪些股票？（60% 美股 + 40% 港股 · 防抱团精选清单）", "INSTANT BUY LIST")
+                render_section_title("", "今日 60/40 防抱团精选配置清单", "INSTANT BUY LIST")
                 st.caption(
-                    f"以下为系统基于 10 年实证双因子 + 防抱团配权自动筛出的当前强势候选（更新于 `{_snap.get('generated_at_utc', '')}`），"
-                    "单票已强制封顶 ≤ 15%。你可以直接在下方一键选中任意候选股查看「买几股 / 何时买 / 何时卖」。"
+                    f"基于 10 年跨市场实证双因子 + 树状 HERC 防抱团配权自动筛选（快照更新于 `{_snap.get('generated_at_utc', '')}`），单票硬封顶 ≤ 15%。"
                 )
-                buy_rows = [
-                    {
-                        "股票代码": tk,
-                        "公司名称": get_ticker_name(tk),
-                        "市场": "港股" if tk.endswith(".HK") else "美股",
-                        "建议资金占比 (%)": w,
-                        "操作提示": "核心配置候选，点击下方一键诊断买点",
-                    }
+                matrix_rows = [
+                    {"ticker": tk, "name": get_ticker_name(tk), "weight": w}
                     for tk, w in list(_tw.items())[:10]
                 ]
-                st.dataframe(pd.DataFrame(buy_rows), use_container_width=True, hide_index=True)
+                render_buy_list_matrix(matrix_rows)
         except Exception:
             pass
 
-    render_section_title("🔮", "查单只股票：能不能买/加仓？买几股？何时卖？", "BEGINNER-FIRST UX")
+    render_section_title("", "单股深度诊断：能不能买/加仓 · 买几股 · 何时卖", "SIGNAL & SIZING DESK")
     f1, f2, f3, f4 = st.columns([1.4, 1.2, 1.2, 1.0])
     quick_options = ["（自定义输入）"] + [format_ticker_label(t) for t in _quick_picks]
     picked_lbl = f1.selectbox("从今日精选清单快选", quick_options, index=1 if _quick_picks else 0)
@@ -199,6 +199,14 @@ with tab_fc:
             except Exception as exc:
                 st.error(f"诊断 `{sym}` 时发生异常：{exc}")
                 st.stop()
+
+        # 杠杆 / 反向损耗型 ETF 显式警示（如 SOXL / SOXS / TQQQ / SQQQ）
+        if sym in LEVERAGED_ETF_CATALOG:
+            _em = LEVERAGED_ETF_CATALOG[sym]
+            st.error(
+                f"**杠杆/反向损耗型 ETF 机构风控提示**：`{sym}`（{_em['label']}）与 `{_em['pair']}` 互为完全对冲，"
+                "严禁同时做多！此类标的日内再平衡存在显著复利波动损耗，系统已自动叠加损耗折算与趋势方向硬门禁，仅限极短线轻仓对冲，切勿当正股长拿。"
+            )
 
         # 财报日历跳空避雷自动检测（未来 7 天内发财报自动预警）
         try:
@@ -305,7 +313,7 @@ with tab_fc:
 
     # 4. 小白高频刚需：「我的持仓批量巡检」
     st.divider()
-    render_section_title("💼", "我的持仓批量巡检（一键看浮盈亏 / 移动止损 / 加减仓建议）", "HOLDINGS PATROL")
+    render_section_title("", "我的持仓批量巡检（浮盈亏 · 移动止损 · 互斥对冲检测）", "HOLDINGS PATROL")
     default_holdings = pd.DataFrame(
         [
             {"股票代码": "NVDA", "持仓成本价": 125.0},
@@ -315,6 +323,13 @@ with tab_fc:
     )
     hold_df = st.data_editor(default_holdings, num_rows="dynamic", use_container_width=True, key="beginner_holdings_editor")
     if st.button("一键批量巡检我的持仓", key="btn_patrol_holdings"):
+        input_tks = [str(r.get("股票代码", "")).strip() for r in hold_df.dropna().to_dict(orient="records")]
+        conflicts = detect_conflicting_etf_pairs(input_tks)
+        for t1, t2, under in conflicts:
+            st.error(
+                f"**检测到互斥多空杠杆 ETF 冲突（`{t1}` ↔ `{t2}` · 标的 `{under}`）**："
+                "同时持有 3 倍/2 倍多空对冲 ETF 不会锁定利润，反而会被双边波动率损耗持续吃掉本金，请立即清理其中一侧！"
+            )
         with st.spinner("正在批量拉取现价、计算 2×ATR 移动止损与财报风险..."):
             ds_p = MarketDataService()
             patrol_rows = []
