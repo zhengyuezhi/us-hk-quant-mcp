@@ -88,11 +88,20 @@ REVIEW_PATH = Path("data/daily_market_review.json")
 
 
 def _load_or_build_review(force_refresh: bool = False) -> dict | None:
-    if not force_refresh and REVIEW_PATH.exists():
+    if not force_refresh:
         try:
-            return json.loads(REVIEW_PATH.read_text(encoding="utf-8"))
+            from quant_studio.data.snapshot_loader import load_json_snapshot
+
+            snap = load_json_snapshot("daily_market_review.json", local_path=REVIEW_PATH)
+            if snap:
+                return snap
         except Exception:
             pass
+        if REVIEW_PATH.exists():
+            try:
+                return json.loads(REVIEW_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                pass
     if not force_refresh:
         return None
     ds = MarketDataService()
