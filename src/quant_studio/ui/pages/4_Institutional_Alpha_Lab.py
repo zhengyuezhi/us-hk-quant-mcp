@@ -15,6 +15,7 @@ from quant_studio.analytics.evidence_forecaster import (
     compute_beginner_action_plan,
 )
 from quant_studio.analytics.hrp import compute_hrp_weights, compute_vol_target_leverage
+from quant_studio.analytics.institutional_sizing import fetch_upcoming_earnings_days
 from quant_studio.config.markets import get_market_rule, normalize_ticker
 import quant_studio.data.cache as _cache_mod
 
@@ -95,13 +96,30 @@ def _load_universe_ohlcv(universe_key: str, period: str = "3y") -> dict[str, pd.
     return out
 
 
-with tab_fc:
-    # 0. 小白最关心问题之一：「今天可以买哪些股票？」（秒读预计算 60/40 精选清单）
-    _quick_picks: list[str] = ["NVDA", "AAPL", "0700.HK", "MSFT", "0002.HK"]
-    _snap_p = Path("data/institutional_snapshot.json")
-    if _snap_p.exists():
+def _load_institutional_snapshot() -> dict | None:
+    try:
+        from quant_studio.data.snapshot_loader import load_json_snapshot
+
+        snap = load_json_snapshot("institutional_snapshot.json", local_path=Path("data/institutional_snapshot.json"))
+        if snap:
+            return snap
+    except Exception:
+        pass
+    p = Path("data/institutional_snapshot.json")
+    if p.exists():
         try:
-            _snap = json.loads(_snap_p.read_text(encoding="utf-8"))
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    return None
+
+
+with tab_fc:
+    # 0. 小白最关心问题之一：「今天可以买哪些股票？」（秒读 data-snapshots / 本地预计算 60/40 精选清单）
+    _quick_picks: list[str] = ["NVDA", "AAPL", "0700.HK", "MSFT", "0002.HK"]
+    _snap = _load_institutional_snapshot()
+    if _snap:
+        try:
             _tw = _snap.get("combined_target_weights_pct") or {}
             if _tw:
                 _quick_picks = list(_tw.keys())[:10]
@@ -181,6 +199,17 @@ with tab_fc:
             except Exception as exc:
                 st.error(f"诊断 `{sym}` 时发生异常：{exc}")
                 st.stop()
+
+        # 财报日历跳空避雷自动检测（未来 7 天内发财报自动预警）
+        try:
+            edays, edate = fetch_upcoming_earnings_days(sym)
+            if edays is not None and 0 <= edays <= 7:
+                st.warning(
+                    f"⚠️ **财报日历避雷提醒**：`{format_ticker_label(sym)}` 距离下次财报仅剩 **{edays} 天**（预计 `{edate}`），"
+                    "财报前后跳空风险极高，建议将上述建议买入股数**减半**或等财报落地后再出手。"
+                )
+        except Exception:
+            pass
 
         # 黄金三段式输出（信息零重复）：1) 傻瓜算仓 4 KPI -> 2) 小白 4 问直答 -> 3) 仪表盘与价格锥图
         _verdict_msg = f"**{plan['headline']}** — {plan['coach_advice']}"
@@ -274,12 +303,81 @@ with tab_fc:
             ev_fig.update_layout(title="可解释证据归因（各因子对胜率的边际贡献 %）", xaxis_title="胜率边际影响 (%)")
             st.plotly_chart(style_terminal_chart(ev_fig, height=290), use_container_width=True)
 
+    # 4. 小白高频刚需：「我的持仓批量巡检」
+    st.divider()
+    render_section_title("💼", "我的持仓批量巡检（一键看浮盈亏 / 移动止损 / 加减仓建议）", "HOLDINGS PATROL")
+    default_holdings = pd.DataFrame(
+        [
+            {"股票代码": "NVDA", "持仓成本价": 125.0},
+            {"股票代码": "0700.HK", "持仓成本价": 400.0},
+            {"股票代码": "0941.HK", "持仓成本价": 72.0},
+        ]
+    )
+    hold_df = st.data_editor(default_holdings, num_rows="dynamic", use_container_width=True, key="beginner_holdings_editor")
+    if st.button("一键批量巡检我的持仓", key="btn_patrol_holdings"):
+        with st.spinner("正在批量拉取现价、计算 2×ATR 移动止损与财报风险..."):
+            ds_p = MarketDataService()
+            patrol_rows = []
+            for row in hold_df.dropna().to_dict(orient="records"):
+                try:
+                    tk = normalize_ticker(str(row["股票代码"]).strip())
+                    cost = float(row["持仓成本价"])
+                    if not tk or cost <= 0:
+                        continue
+                    df_h = ds_p.get_ohlcv(tk, period="6mo")
+                    if df_h is None or len(df_h) < 25:
+                        patrol_rows.append({"股票代码": tk, "公司名称": get_ticker_name(tk), "操作建议": "⚠️ 暂无足够行情数据"})
+                        continue
+                    last_px = float(df_h["Close"].iloc[-1])
+                    high_20 = float(df_h["High"].tail(20).max())
+                    tr = pd.concat(
+                        [
+                            df_h["High"] - df_h["Low"],
+                            (df_h["High"] - df_h["Close"].shift(1)).abs(),
+                            (df_h["Low"] - df_h["Close"].shift(1)).abs(),
+                        ],
+                        axis=1,
+                    ).max(axis=1)
+                    atr14 = float(tr.tail(14).mean())
+                    trail_stop = round(max(high_20 - 2.0 * atr14, 0.01), 2)
+                    pnl_pct = (last_px / cost - 1.0) * 100.0
+                    ma20 = float(df_h["Close"].tail(20).mean())
+
+                    edays, _ = fetch_upcoming_earnings_days(tk)
+                    earn_tag = f" ⚠️{edays}天内财报" if (edays is not None and 0 <= edays <= 7) else ""
+
+                    if last_px < trail_stop:
+                        advice = f"🔴 已跌破移动止损（{trail_stop:.2f}），建议减仓/止损{earn_tag}"
+                    elif pnl_pct >= 8.0 and last_px > ma20:
+                        advice = f"🟢 浮盈且站稳20日线，可上移止损至 {max(trail_stop, cost):.2f} 锁利或轻加{earn_tag}"
+                    elif pnl_pct <= -6.0:
+                        advice = f"🟠 浮亏较大，暂不盲目补仓，紧盯止损 {trail_stop:.2f}{earn_tag}"
+                    else:
+                        advice = f"🟡 趋势平稳，继续持有观察（止损底线 {trail_stop:.2f}）{earn_tag}"
+
+                    patrol_rows.append(
+                        {
+                            "股票代码": tk,
+                            "公司名称": get_ticker_name(tk),
+                            "最新价": round(last_px, 2),
+                            "成本价": round(cost, 2),
+                            "浮盈亏(%)": round(pnl_pct, 2),
+                            "2×ATR移动止损": trail_stop,
+                            "操作建议": advice,
+                        }
+                    )
+                except Exception:
+                    continue
+        if patrol_rows:
+            st.dataframe(pd.DataFrame(patrol_rows), use_container_width=True, hide_index=True)
+        else:
+            st.warning("请至少填写 1 行有效的股票代码与持仓成本价。")
+
 with tab_alpha:
     render_section_title("📐", "正交截面因子体检 & 预计算 60/40 轮动看板", "ZERO-OOM SNAPSHOT")
-    snap_path = Path("data/institutional_snapshot.json")
-    if snap_path.exists():
+    snap = _load_institutional_snapshot()
+    if snap:
         try:
-            snap = json.loads(snap_path.read_text(encoding="utf-8"))
             cm = snap.get("combined_metrics", {})
             bm = snap.get("combined_benchmark_metrics", {})
             st.caption(f"⚡ 已秒级加载离线预计算快照（更新于 `{snap.get('generated_at_utc', 'N/A')}`，保护免费云内存不超时）")
@@ -480,12 +578,11 @@ with tab_oms:
     oms_dry = oms_c3.checkbox("仅预演不真实落单 (Dry-Run)", value=True)
 
     if st.button("按最新 60/40 精选清单生成风控调仓单", type="primary"):
-        snap_p = Path("data/institutional_snapshot.json")
-        if not snap_p.exists():
+        snap_data = _load_institutional_snapshot()
+        if not snap_data:
             st.warning("尚未生成预计算快照 data/institutional_snapshot.json。")
         else:
             with st.spinner("正在拉取最新报价并执行事前硬风控校验..."):
-                snap_data = json.loads(snap_p.read_text(encoding="utf-8"))
                 tgt_w = snap_data.get("combined_target_weights_pct") or {}
                 gate = PreTradeRiskGate(OMSPreTradeRiskConfig(max_single_weight_pct=float(oms_max_w)))
                 broker = PaperBrokerAdapter(initial_cash=oms_cash, risk_gate=gate)
