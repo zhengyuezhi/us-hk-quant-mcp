@@ -98,18 +98,83 @@ def _classify_headlines(
     return trump_list[:6], macro_list[:6], swan_list[:6]
 
 
-def fetch_geopolitical_report(*, force_refresh: bool = False) -> GeoPoliticalReport:
+def fetch_geopolitical_report(*, force_refresh: bool = False, include_fred: bool = True) -> GeoPoliticalReport:
     """
     综合政治面、美国重磅宏观（非农/CPI/美联储）与黑天鹅实时监听雷达：
     1) 金十数据实时快讯（中文非农/美联储/特朗普/关税/地缘突发）
     2) Google News US RSS（英文白宫/特朗普/X舆情/非农/黑天鹅）
-    3) FRED 政策不确定性指数（USEPUINDXD / CHNMAINLANDEPU，可选增强，缺失绝不报 N/A）
+    3) FRED 政策不确定性指数（include_fred=True 时联网增强；前端准实时模式默认 False，避免 FRED 超时拖慢首屏）
     """
+    if not include_fred:
+        return _fetch_live_radar_fast(force_refresh=force_refresh)
     now_bucket = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d-%H")
     if force_refresh:
         _fetch_geo_cached.cache_clear()
         _RSS_CACHE.clear()
     return _fetch_geo_cached(now_bucket)
+
+
+def _fetch_live_radar_fast(*, force_refresh: bool = False) -> GeoPoliticalReport:
+    """准实时快讯雷达（~1秒返回）：直连金十快讯 + US实时新闻/特朗普/非农/黑天鹅，不阻塞等待 FRED。"""
+    if force_refresh:
+        _RSS_CACHE.clear()
+    day_key = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    sources: list[str] = []
+    raw_news: list[dict[str, str]] = []
+
+    try:
+        flashes = fetch_jin10_macro_flash(limit=40, only_macro_relevant=False, timeout=4)
+        if flashes:
+            sources.append("金十实时快讯")
+            for f in flashes:
+                raw_news.append(
+                    {
+                        "time": str(f.time)[-8:] if f.time else "",
+                        "title": f.content[:150],
+                        "source": "金十数据",
+                    }
+                )
+    except Exception as exc:
+        logger.debug("Jin10 fast feed error: %s", exc)
+
+    rss_trump = _fetch_google_news_rss("Trump tariff OR White House OR trade war OR sanctions", limit=10, timeout=4)
+    rss_macro = _fetch_google_news_rss("US nonfarm payrolls OR CPI OR Federal Reserve OR market crash", limit=10, timeout=4)
+    if rss_trump or rss_macro:
+        sources.append("US实时新闻/X舆情")
+        raw_news.extend(rss_trump)
+        raw_news.extend(rss_macro)
+
+    trump_alerts, macro_alerts, swan_alerts = _classify_headlines(raw_news)
+
+    news_stress = len(swan_alerts) * 14.0 + len(trump_alerts) * 5.0 + min(len(macro_alerts), 4) * 2.5
+    stress_score = int(round(min(100.0, max(12.0, 22.0 + news_stress * 0.6))))
+
+    risk = "NORMAL"
+    haircut = 1.0
+    notes: list[str] = []
+    if len(swan_alerts) >= 3 or stress_score >= 72:
+        risk, haircut = "HIGH_ALERT", 0.70
+        notes.append(f"准实时政治/黑天鹅风险指数飙升至 {stress_score}/100，检测到高危突发事件，建议严控仓位")
+    elif len(swan_alerts) >= 1 or len(trump_alerts) >= 3 or stress_score >= 50:
+        risk, haircut = "ELEVATED", 0.85
+        notes.append(f"准实时政治/政策波动指数偏高（{stress_score}/100），特朗普政策/关税或重磅宏观扰动增多，谨防隔夜跳空")
+    else:
+        notes.append(
+            f"准实时政治与黑天鹅压力指数 {stress_score}/100（平稳），已实时抓取 {len(macro_alerts)} 条非农/美联储动态、"
+            f"{len(trump_alerts)} 条特朗普/美国政策动态、{len(swan_alerts)} 条黑天鹅预警"
+        )
+
+    return GeoPoliticalReport(
+        as_of_date=day_key,
+        stress_score=stress_score,
+        risk_level=risk,
+        position_haircut=haircut,
+        summary="；".join(notes) + "。",
+        trump_policy_alerts=trump_alerts,
+        macro_event_alerts=macro_alerts,
+        black_swan_alerts=swan_alerts,
+        sources_used=sources or ["离线兜底"],
+    )
 
 
 @lru_cache(maxsize=8)
