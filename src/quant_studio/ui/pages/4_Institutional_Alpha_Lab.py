@@ -183,7 +183,13 @@ with tab_fc:
                 st.stop()
 
         # 黄金三段式输出（信息零重复）：1) 傻瓜算仓 4 KPI -> 2) 小白 4 问直答 -> 3) 仪表盘与价格锥图
-        st.success(f"**{plan['headline']}** — {plan['coach_advice']}")
+        _verdict_msg = f"**{plan['headline']}** — {plan['coach_advice']}"
+        if "🔴" in plan["headline"]:
+            st.error(_verdict_msg)
+        elif "🟡" in plan["headline"] or "🟠" in plan["headline"]:
+            st.warning(_verdict_msg)
+        else:
+            st.success(_verdict_msg)
         p1, p2, p3, p4 = st.columns(4)
         p1.metric("建议买入股数", f"{plan['recommended_shares']} 股", f"每手 {plan['lot_size']} 股")
         p2.metric("预计需要资金", f"{plan['estimated_cost']:,.0f} {plan['currency']}")
