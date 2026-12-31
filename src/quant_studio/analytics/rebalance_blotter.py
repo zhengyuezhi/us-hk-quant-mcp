@@ -6,14 +6,13 @@ import yfinance as yf
 
 @lru_cache(maxsize=256)
 def fetch_sector_industry(ticker: str) -> tuple[str, str]:
-    """拉取标的所属行业与细分板块（进程内缓存，异常时安全回退 Unknown）。"""
-    try:
-        info = yf.Ticker(ticker).info or {}
-        sector = str(info.get("sector") or "Unknown").strip()
-        industry = str(info.get("industry") or "Unknown").strip()
-        return sector, industry
-    except Exception:
-        return "Unknown", "Unknown"
+    """拉取标的所属行业与细分板块（进程内缓存 + 全局 Crumb 熔断，异常时安全回退 Unknown）。"""
+    from quant_studio.data.yf_guard import safe_yf_info
+
+    info = safe_yf_info(yf.Ticker(ticker))
+    sector = str(info.get("sector") or "Unknown").strip()
+    industry = str(info.get("industry") or "Unknown").strip()
+    return sector, industry
 
 
 @dataclass
