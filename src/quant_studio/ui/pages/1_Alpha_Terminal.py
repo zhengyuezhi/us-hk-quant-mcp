@@ -5,13 +5,17 @@ from zoneinfo import ZoneInfo
 
 import quant_studio.data.hk_sentiment as _hk_sent_mod
 import quant_studio.data.news_events as _nw_ev_mod
+import quant_studio.data.sec_edgar as _sec_mod
 
 _need_sc_reload = False
-if getattr(_hk_sent_mod, "_HK_SENTIMENT_REV", 0) < 2:
+if getattr(_hk_sent_mod, "_HK_SENTIMENT_REV", 0) < 3:
     importlib.reload(_hk_sent_mod)
     _need_sc_reload = True
 if getattr(_nw_ev_mod, "_NEWS_EVENTS_REV", 0) < 2:
     importlib.reload(_nw_ev_mod)
+    _need_sc_reload = True
+if getattr(_sec_mod, "_SEC_EDGAR_REV", 0) < 2:
+    importlib.reload(_sec_mod)
     _need_sc_reload = True
 if _need_sc_reload:
     import quant_studio.ui.shared_cache as _sc_mod
@@ -823,7 +827,10 @@ if should_render_detail:
                 if sec_rep:
                     st.write(f"- **SEC CIK**：`{sec_rep.cik}` | 最新报告：`{sec_rep.latest_filing_form}` ({sec_rep.latest_filing_date})")
                     st.write(f"- **营收 / 增速**：`{sec_rep.revenue_b}B` (`{sec_rep.revenue_yoy_pct}%`) | **净利润**：`{sec_rep.net_income_b}B` | **ROE**：`{sec_rep.roe_pct}%`")
-                    st.write(f"- **近 30 天高管 Form 4 申报**：`{sec_rep.form4_count_30d}` 份")
+                    _f144_cnt = getattr(sec_rep, "form144_count_30d", 0)
+                    _f144_dates = getattr(sec_rep, "recent_form144_dates", [])
+                    _f144_tag = f"`{_f144_cnt}` 份（最近 {_f144_dates[0]}）" if _f144_cnt > 0 and _f144_dates else f"`{_f144_cnt}` 份"
+                    st.write(f"- **近 30 天高管 Form 4 买卖**：`{sec_rep.form4_count_30d}` 份 | **Form 144 拟减持预告**：{_f144_tag}")
                 if hk_rep:
                     st.markdown("#### 🇭🇰 港股筹码面（HKEX 沽空 + 披露易南向持股）")
                     ss_txt = f"{hk_rep.short_sell_turnover_hkd_m}M HKD" if hk_rep.short_sell_turnover_hkd_m is not None else "当日未上榜"
@@ -831,6 +838,15 @@ if should_render_detail:
                     chg_txt = f"{hk_rep.southbound_5d_chg_pct:+.3f}%" if hk_rep.southbound_5d_chg_pct is not None else "官方日报单日口径"
                     st.write(f"- **数据日期**：`{hk_rep.as_of_date}` | **当日沽空额**：`{ss_txt}`")
                     st.write(f"- **南向持股比例**：`{sb_txt}` | **近 5 日变动**：`{chg_txt}`")
+                    _anns = getattr(hk_rep, "recent_announcements", []) or []
+                    if _anns:
+                        st.markdown("**📜 港交所披露易最新一手官方公告**")
+                        for _a in _anns[:4]:
+                            _ad, _at, _au = _a.get("date", ""), _a.get("title", ""), _a.get("url", "")
+                            if _au:
+                                st.markdown(f"- `{_ad}` [{_at}]({_au})")
+                            else:
+                                st.markdown(f"- `{_ad}` {_at}")
                 for hl in fq_rep.highlights:
                     st.success(f"✅ {hl}")
                 for rf in fq_rep.red_flags:
