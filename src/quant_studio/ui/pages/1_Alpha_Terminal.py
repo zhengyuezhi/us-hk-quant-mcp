@@ -648,7 +648,7 @@ if should_render_detail:
         import importlib as _imp
         import quant_studio.data.stock_events as _ev_mod
 
-        if getattr(_ev_mod, "_STOCK_EVENTS_REV", 0) < 4:
+        if getattr(_ev_mod, "_STOCK_EVENTS_REV", 0) < 5:
             _ev_mod = _imp.reload(_ev_mod)
         ev_cal = _ev_mod.fetch_stock_event_calendar(f_rep.ticker)
         crit_flags = ev_cal.get("critical_blowup_flags") or []
