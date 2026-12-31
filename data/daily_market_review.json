@@ -1,0 +1,448 @@
+{
+  "as_of_date": "2026-12-31",
+  "generated_at_utc": "2026-12-31 02:23 UTC",
+  "regime_title": "弱势普跌防御",
+  "one_line_summary": "今日美港股核心池呈【弱势普跌防御】格局（上涨广度 15.5%，站上 20 日线占比 62.1%）；「港股高股息防御」领跑（5日均涨 +1.5%）；「美国半导体 / AI算力」持续偏弱（5日 -4.4%）。",
+  "indices": [
+    {
+      "symbol": "SPY",
+      "label": "标普500 (SPY)",
+      "last_price": 736.27,
+      "chg_1d_pct": -0.31,
+      "chg_5d_pct": 0.65,
+      "above_ma20": true,
+      "sparkline": [
+        736.65,
+        736.46,
+        736.78,
+        725.71,
+        718.8,
+        722.01,
+        722.39,
+        701.21,
+        703.0,
+        695.16,
+        686.33,
+        693.89,
+        716.8,
+        727.39,
+        731.48,
+        728.7,
+        734.44,
+        740.23,
+        738.58,
+        736.27
+      ]
+    },
+    {
+      "symbol": "QQQ",
+      "label": "纳指100 (QQQ)",
+      "last_price": 674.72,
+      "chg_1d_pct": -0.58,
+      "chg_5d_pct": -0.48,
+      "above_ma20": true,
+      "sparkline": [
+        668.84,
+        665.1,
+        670.99,
+        653.27,
+        643.04,
+        648.6,
+        652.55,
+        631.5,
+        639.45,
+        630.7,
+        625.44,
+        637.83,
+        666.23,
+        676.72,
+        677.99,
+        669.19,
+        677.26,
+        680.84,
+        678.67,
+        674.72
+      ]
+    },
+    {
+      "symbol": "^HSI",
+      "label": "恒生指数 (HSI)",
+      "last_price": 22586.71,
+      "chg_1d_pct": 0.4,
+      "chg_5d_pct": 1.6,
+      "above_ma20": true,
+      "sparkline": [
+        22663.35,
+        22536.62,
+        22272.52,
+        22351.86,
+        22552.78,
+        22443.29,
+        22424.43,
+        22227.41,
+        22332.37,
+        22126.36,
+        21956.81,
+        21872.67,
+        22006.64,
+        22214.8,
+        22230.68,
+        22593.49,
+        22697.41,
+        22383.55,
+        22496.09,
+        22586.71
+      ]
+    }
+  ],
+  "breadth": {
+    "total": 58,
+    "up": 9,
+    "down": 49,
+    "breadth_pct": 15.5,
+    "above_ma20": 36,
+    "trend_breadth_pct": 62.1,
+    "strong_up_3pct": 1,
+    "sharp_down_3pct": 3
+  },
+  "theme_cards": [
+    {
+      "theme_key": "HK_HIGH_DIVIDEND",
+      "theme_cn": "港股高股息防御",
+      "icon": "🛡️",
+      "count": 15,
+      "up_count": 0,
+      "above_ma20_count": 11,
+      "avg_1d_pct": -0.56,
+      "avg_5d_pct": 1.48,
+      "avg_20d_pct": 1.48,
+      "theme_score": 1.07,
+      "leaders": [
+        "0728.HK",
+        "1088.HK",
+        "0939.HK",
+        "0883.HK"
+      ],
+      "role": "主线",
+      "verdict": "AI裁定：核心主线",
+      "color": "green"
+    },
+    {
+      "theme_key": "US_TECH_CORE",
+      "theme_cn": "美股核心科技",
+      "icon": "💻",
+      "count": 13,
+      "up_count": 3,
+      "above_ma20_count": 9,
+      "avg_1d_pct": -0.81,
+      "avg_5d_pct": -0.27,
+      "avg_20d_pct": -1.43,
+      "theme_score": -0.73,
+      "leaders": [
+        "PLTR",
+        "META",
+        "AMZN",
+        "NFLX"
+      ],
+      "role": "次主线",
+      "verdict": "AI裁定：次主线承接",
+      "color": "cyan"
+    },
+    {
+      "theme_key": "HK_HSTECH_CORE",
+      "theme_cn": "港股恒生科技",
+      "icon": "🚀",
+      "count": 15,
+      "up_count": 6,
+      "above_ma20_count": 6,
+      "avg_1d_pct": -0.61,
+      "avg_5d_pct": -2.95,
+      "avg_20d_pct": 0.12,
+      "theme_score": -1.56,
+      "leaders": [
+        "2382.HK",
+        "0268.HK",
+        "2015.HK",
+        "9999.HK"
+      ],
+      "role": "风险方向",
+      "verdict": "AI裁定：负反馈延续",
+      "color": "red"
+    },
+    {
+      "theme_key": "US_SEMICONDUCTORS",
+      "theme_cn": "美国半导体 / AI算力",
+      "icon": "⚡",
+      "count": 15,
+      "up_count": 0,
+      "above_ma20_count": 10,
+      "avg_1d_pct": -1.91,
+      "avg_5d_pct": -4.37,
+      "avg_20d_pct": 1.79,
+      "theme_score": -2.03,
+      "leaders": [
+        "AVGO",
+        "TXN",
+        "SMCI",
+        "AMD"
+      ],
+      "role": "风险方向",
+      "verdict": "AI裁定：负反馈延续",
+      "color": "red"
+    }
+  ],
+  "top_gainers": [
+    {
+      "ticker": "2382.HK",
+      "market": "HK",
+      "theme_key": "HK_HSTECH_CORE",
+      "theme_cn": "港股恒生科技",
+      "last_price": 69.0,
+      "chg_1d_pct": 3.76,
+      "chg_5d_pct": 5.83,
+      "chg_20d_pct": 5.02,
+      "vol_ratio": 0.37,
+      "above_ma20": true,
+      "above_ma50": true,
+      "strength_score": 9.05
+    },
+    {
+      "ticker": "0268.HK",
+      "market": "HK",
+      "theme_key": "HK_HSTECH_CORE",
+      "theme_cn": "港股恒生科技",
+      "last_price": 8.57,
+      "chg_1d_pct": 1.18,
+      "chg_5d_pct": -2.11,
+      "chg_20d_pct": 10.65,
+      "vol_ratio": 0.12,
+      "above_ma20": true,
+      "above_ma50": true,
+      "strength_score": 8.29
+    },
+    {
+      "ticker": "1810.HK",
+      "market": "HK",
+      "theme_key": "HK_HSTECH_CORE",
+      "theme_cn": "港股恒生科技",
+      "last_price": 24.4,
+      "chg_1d_pct": 1.16,
+      "chg_5d_pct": -1.21,
+      "chg_20d_pct": -2.09,
+      "vol_ratio": 0.15,
+      "above_ma20": false,
+      "above_ma50": false,
+      "strength_score": -4.13
+    },
+    {
+      "ticker": "PLTR",
+      "market": "US",
+      "theme_key": "US_TECH_CORE",
+      "theme_cn": "美股核心科技",
+      "last_price": 208.53,
+      "chg_1d_pct": 0.83,
+      "chg_5d_pct": 0.72,
+      "chg_20d_pct": 23.84,
+      "vol_ratio": 0.63,
+      "above_ma20": true,
+      "above_ma50": true,
+      "strength_score": 15.14
+    },
+    {
+      "ticker": "NOW",
+      "market": "US",
+      "theme_key": "US_TECH_CORE",
+      "theme_cn": "美股核心科技",
+      "last_price": 80.25,
+      "chg_1d_pct": 0.79,
+      "chg_5d_pct": 2.11,
+      "chg_20d_pct": -11.5,
+      "vol_ratio": 0.66,
+      "above_ma20": false,
+      "above_ma50": false,
+      "strength_score": -7.28
+    }
+  ],
+  "top_losers": [
+    {
+      "ticker": "MU",
+      "market": "US",
+      "theme_key": "US_SEMICONDUCTORS",
+      "theme_cn": "美国半导体 / AI算力",
+      "last_price": 712.35,
+      "chg_1d_pct": -4.54,
+      "chg_5d_pct": -10.94,
+      "chg_20d_pct": 3.19,
+      "vol_ratio": 0.78,
+      "above_ma20": false,
+      "above_ma50": false,
+      "strength_score": -6.3
+    },
+    {
+      "ticker": "ARM",
+      "market": "US",
+      "theme_key": "US_SEMICONDUCTORS",
+      "theme_cn": "美国半导体 / AI算力",
+      "last_price": 179.79,
+      "chg_1d_pct": -3.92,
+      "chg_5d_pct": -8.83,
+      "chg_20d_pct": 4.94,
+      "vol_ratio": 0.53,
+      "above_ma20": true,
+      "above_ma50": false,
+      "strength_score": -4.65
+    },
+    {
+      "ticker": "UBER",
+      "market": "US",
+      "theme_key": "US_TECH_CORE",
+      "theme_cn": "美股核心科技",
+      "last_price": 58.86,
+      "chg_1d_pct": -3.29,
+      "chg_5d_pct": -2.58,
+      "chg_20d_pct": -10.6,
+      "vol_ratio": 0.94,
+      "above_ma20": false,
+      "above_ma50": false,
+      "strength_score": -9.33
+    },
+    {
+      "ticker": "1024.HK",
+      "market": "HK",
+      "theme_key": "HK_HSTECH_CORE",
+      "theme_cn": "港股恒生科技",
+      "last_price": 21.5,
+      "chg_1d_pct": -2.8,
+      "chg_5d_pct": -5.54,
+      "chg_20d_pct": 3.76,
+      "vol_ratio": 0.15,
+      "above_ma20": false,
+      "above_ma50": false,
+      "strength_score": -3.8
+    },
+    {
+      "ticker": "9888.HK",
+      "market": "HK",
+      "theme_key": "HK_HSTECH_CORE",
+      "theme_cn": "港股恒生科技",
+      "last_price": 56.65,
+      "chg_1d_pct": -2.75,
+      "chg_5d_pct": -9.35,
+      "chg_20d_pct": -12.83,
+      "vol_ratio": 0.2,
+      "above_ma20": false,
+      "above_ma50": false,
+      "strength_score": -12.6
+    }
+  ],
+  "next_day_watch": [
+    "主线承接：关注 0728.HK、1088.HK、0939.HK 能否继续守住 5 日/20 日均线并维持量能配合；",
+    "广度修复：池内上涨家数占比（当前 15.5%）能否继续维持在 50% 以上；",
+    "高低切换：观察次主线龙头是否出现放量突破，确认资金是否向二线核心扩散。"
+  ],
+  "falsification_triggers": [
+    "主线龙头（0728.HK、1088.HK、0939.HK）明日若大幅低开低走并放量跌破 20 日线，立即判定主线逻辑证伪；",
+    "池内单日大跌超 3% 标的（当前 3 只）若显著扩容至 10 只以上，说明风险扩散需降仓；",
+    "弱势方向（AVGO、TXN）未企稳翻多前，严禁抄底补仓。"
+  ],
+  "pool_updates": {
+    "upgraded": [
+      {
+        "ticker": "PLTR",
+        "chg_5d_pct": 0.72,
+        "theme": "美股核心科技"
+      },
+      {
+        "ticker": "0728.HK",
+        "chg_5d_pct": 6.54,
+        "theme": "港股高股息防御"
+      },
+      {
+        "ticker": "2382.HK",
+        "chg_5d_pct": 5.83,
+        "theme": "港股恒生科技"
+      },
+      {
+        "ticker": "1088.HK",
+        "chg_5d_pct": 0.99,
+        "theme": "港股高股息防御"
+      },
+      {
+        "ticker": "0939.HK",
+        "chg_5d_pct": 2.9,
+        "theme": "港股高股息防御"
+      },
+      {
+        "ticker": "AMZN",
+        "chg_5d_pct": 1.62,
+        "theme": "美股核心科技"
+      }
+    ],
+    "hold_watch": [
+      {
+        "ticker": "AVGO",
+        "chg_5d_pct": -0.45,
+        "theme": "美国半导体 / AI算力"
+      },
+      {
+        "ticker": "META",
+        "chg_5d_pct": -0.06,
+        "theme": "美股核心科技"
+      },
+      {
+        "ticker": "0268.HK",
+        "chg_5d_pct": -2.11,
+        "theme": "港股恒生科技"
+      },
+      {
+        "ticker": "0883.HK",
+        "chg_5d_pct": 1.45,
+        "theme": "港股高股息防御"
+      },
+      {
+        "ticker": "0857.HK",
+        "chg_5d_pct": 2.63,
+        "theme": "港股高股息防御"
+      },
+      {
+        "ticker": "1398.HK",
+        "chg_5d_pct": 1.83,
+        "theme": "港股高股息防御"
+      }
+    ],
+    "downgraded": [
+      {
+        "ticker": "0981.HK",
+        "chg_5d_pct": -4.05,
+        "theme": "港股恒生科技"
+      },
+      {
+        "ticker": "9888.HK",
+        "chg_5d_pct": -9.35,
+        "theme": "港股恒生科技"
+      },
+      {
+        "ticker": "AMAT",
+        "chg_5d_pct": -6.2,
+        "theme": "美国半导体 / AI算力"
+      },
+      {
+        "ticker": "UBER",
+        "chg_5d_pct": -2.58,
+        "theme": "美股核心科技"
+      },
+      {
+        "ticker": "LRCX",
+        "chg_5d_pct": -5.18,
+        "theme": "美国半导体 / AI算力"
+      },
+      {
+        "ticker": "9988.HK",
+        "chg_5d_pct": -4.23,
+        "theme": "港股恒生科技"
+      }
+    ]
+  },
+  "risk_level": "中高",
+  "risk_boundary": "市场广度偏弱、负反馈扩散。严禁越跌越补摊平成本，总仓位主动收缩，仅保留极少数站稳均线的防御或核心主线标的。"
+}
