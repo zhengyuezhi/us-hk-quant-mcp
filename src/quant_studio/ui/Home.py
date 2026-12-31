@@ -375,12 +375,7 @@ def _cached_live_geo_radar() -> dict:
 render_section_title("", "准实时风控雷达：金十 × 新浪7×24 × 美国两党/X舆情 × 跨资产黑天鹅", "LIVE · 60S AUTO")
 r_btn_col, r_info_col = st.columns([0.28, 0.72])
 if r_btn_col.button("立即强刷全部实时源", key="btn_refresh_geo_radar"):
-    _cached_live_geo_radar.clear()
-    _cached_cross_asset_pulse.clear()
-    _cached_sina_indices.clear()
-    _cached_hk_southbound.clear()
-    _cached_ns_boards.clear()
-    _cached_live_vix.clear()
+    st.cache_data.clear()
 
 _live_r = _cached_live_geo_radar()
 active_radar = (_live_r if (_live_r and not _live_r.get("_error")) else None) or radar_snap
