@@ -658,7 +658,7 @@ if should_render_detail:
         for pf in ev_cal.get("positive_flags") or []:
             st.success(pf)
         if ev_cal.get("recent_news"):
-            with st.expander(f"查看 {f_rep.ticker} 最新财报 / 解禁 / 暴雷动态（{len(ev_cal['recent_news'])} 条）", expanded=False):
+            with st.expander(f"查看 {_tk_label} 最新财报 / 解禁 / 暴雷动态（{len(ev_cal['recent_news'])} 条）", expanded=False):
                 for n in ev_cal["recent_news"]:
                     st.markdown(f"- `{n.get('time', '')}` {n.get('title', '')}")
     except Exception:
@@ -684,13 +684,13 @@ if should_render_detail:
             )
 
         if f_rep.hard_veto:
-            st.error(f"🚨 **{f_rep.ticker} 触发重大事件避雷熔断，建议仓位已归零**：{f_rep.summary}")
+            st.error(f"🚨 **{_tk_label} 触发重大事件避雷熔断，建议仓位已归零**：{f_rep.summary}")
         elif f_rep.fusion_score >= 35:
-            st.success(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+            st.success(f"**{_tk_label} 综合研判**：{f_rep.summary}")
         elif f_rep.fusion_score <= -35:
-            st.warning(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+            st.warning(f"**{_tk_label} 综合研判**：{f_rep.summary}")
         else:
-            st.info(f"**{f_rep.ticker} 综合研判**：{f_rep.summary}")
+            st.info(f"**{_tk_label} 综合研判**：{f_rep.summary}")
 
         k1, k2, k3, k4, k5, k6 = st.columns(6)
         k1.metric("融合总分", f"{f_rep.fusion_score:+.1f}", f"置信 {f_rep.conviction_pct}%")
