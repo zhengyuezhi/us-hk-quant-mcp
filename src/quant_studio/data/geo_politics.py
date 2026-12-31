@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
+import json
 import logging
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -18,9 +22,11 @@ from quant_studio.data.cn_free_feeds import (
 from quant_studio.data.macro_fred import _fetch_fred_series
 
 logger = logging.getLogger(__name__)
+_GEO_REV = 3
 
 _RSS_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
 _RSS_TTL_SEC = 600.0
+_RETROSPECTIVE_KW = ("looking back", "year in review", "impact on stock markets", "how to trade", "what to know")
 
 _TRUMP_POLICY_KW = (
     "特朗普", "川普", "关税", "白宫", "制裁", "贸易战", "芯片禁令", "出口管制",
@@ -53,32 +59,102 @@ class GeoPoliticalReport(BaseModel):
     sources_used: list[str] = Field(default_factory=list)
 
 
-def _fetch_google_news_rss(query: str, *, limit: int = 12, timeout: int = 6) -> list[dict[str, str]]:
-    """免 Key 拉取 Google News 实时美国政策/特朗普/非农/黑天鹅英文头条（带 10 分钟缓存）。"""
-    now = time.time()
-    cached = _RSS_CACHE.get(query)
-    if cached and (now - cached[0]) < _RSS_TTL_SEC:
-        return list(cached[1])[:limit]
+@lru_cache(maxsize=512)
+def _translate_en_to_zh(text: str) -> str:
+    """免 Key 将英文头条翻译为中文（带进程内缓存，超时或异常时静默保留英文原文）。"""
+    s = (text or "").strip()
+    if not s:
+        return s
+    # 若本身已包含足够中文字符则跳过翻译
+    zh_chars = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    if zh_chars >= 4:
+        return s
+    url = (
+        "https://translate.googleapis.com/translate_a/single?"
+        "client=gtx&sl=en&tl=zh-CN&dt=t&q=" + urllib.parse.quote(s[:240])
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        raw = urllib.request.urlopen(req, timeout=2.5).read().decode("utf-8", errors="ignore")
+        data = json.loads(raw)
+        zh = "".join(seg[0] for seg in (data[0] or []) if seg and seg[0]).strip()
+        return zh or s
+    except Exception:
+        return s
 
-    q = urllib.parse.quote(query)
+
+def _translate_alert_lists(
+    *lists: list[dict[str, str]],
+) -> None:
+    """并发翻译所有英文预警标题（~250ms 完成，且命中缓存后 0ms）。"""
+    targets: list[dict[str, str]] = []
+    for lst in lists:
+        for item in lst:
+            t = str(item.get("title") or "")
+            if sum(1 for ch in t if "\u4e00" <= ch <= "\u9fff") < 4:
+                targets.append(item)
+    if not targets:
+        return
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        translated = list(ex.map(lambda it: _translate_en_to_zh(str(it.get("title") or "")), targets))
+    for item, zh in zip(targets, translated):
+        if zh:
+            item["title"] = zh
+
+
+def _fetch_google_news_rss(
+    query: str,
+    *,
+    limit: int = 12,
+    timeout: int = 6,
+    max_age_days: int = 7,
+) -> list[dict[str, str]]:
+    """免 Key 拉取最近 max_age_days（默认 7 天）内的美国政策/特朗普/非农/黑天鹅英文头条，过滤陈年旧闻。"""
+    cache_key = f"{query}|d={max_age_days}"
+    now = time.time()
+    cached = _RSS_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _RSS_TTL_SEC:
+        return [dict(x) for x in cached[1][:limit]]
+
+    q = urllib.parse.quote(f"{query} when:{max_age_days}d")
     url = f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
     )
-    items: list[dict[str, str]] = []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+    parsed: list[tuple[datetime, dict[str, str]]] = []
     try:
         raw = urllib.request.urlopen(req, timeout=timeout).read()
         root = ET.fromstring(raw)
-        for it in root.findall(".//item")[: max(limit, 15)]:
+        for it in root.findall(".//item")[: max(limit * 2, 18)]:
             title = (it.findtext("title") or "").strip()
             pub = (it.findtext("pubDate") or "").strip()
-            if title:
-                items.append({"time": pub[:22], "title": title, "source": "US Wire / X-News"})
-        _RSS_CACHE[query] = (now, items)
+            if not title:
+                continue
+            low = title.lower()
+            if any(rk in low for rk in _RETROSPECTIVE_KW):
+                continue
+            pub_dt = datetime.now(timezone.utc)
+            time_str = "近期"
+            if pub:
+                try:
+                    pub_dt = parsedate_to_datetime(pub)
+                    if pub_dt.tzinfo is None:
+                        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                    if pub_dt < cutoff:
+                        continue
+                    time_str = pub_dt.strftime("%m-%d %H:%M")
+                except Exception:
+                    time_str = pub[:16]
+            parsed.append((pub_dt, {"time": time_str, "title": title, "source": "US Wire / X-News"}))
+        parsed.sort(key=lambda x: x[0], reverse=True)
+        items = [x[1] for x in parsed]
+        _RSS_CACHE[cache_key] = (now, items)
     except Exception as exc:
         logger.debug("Google News RSS failed (%s): %s", query, exc)
-    return items[:limit]
+        items = []
+    return [dict(x) for x in items[:limit]]
 
 
 def _classify_headlines(
@@ -87,22 +163,93 @@ def _classify_headlines(
     trump_list: list[dict[str, str]] = []
     macro_list: list[dict[str, str]] = []
     swan_list: list[dict[str, str]] = []
-    seen_titles: set[str] = set()
+    seen_sigs: set[str] = set()
 
     for it in raw_items:
         txt = str(it.get("title") or "").strip()
-        if not txt or txt[:45] in seen_titles:
+        # 去重：去掉媒体后缀后按核心词签名去重，避免同一事件被多家媒体重复计分
+        core = re.sub(r"\s*-\s*[^-]+$", "", txt).lower()
+        sig = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", core)[:28]
+        if not txt or not sig or sig in seen_sigs:
             continue
-        seen_titles.add(txt[:45])
+        seen_sigs.add(sig)
         low = txt.lower()
         if any(k in low for k in _BLACK_SWAN_KW):
-            swan_list.append(it)
+            swan_list.append(dict(it))
         if any(k in low for k in _TRUMP_POLICY_KW):
-            trump_list.append(it)
+            trump_list.append(dict(it))
         if any(k in low for k in _MACRO_DATA_KW):
-            macro_list.append(it)
+            macro_list.append(dict(it))
 
     return trump_list[:6], macro_list[:6], swan_list[:6]
+
+
+def _compute_institutional_stress(
+    *,
+    trump_alerts: list[dict[str, str]],
+    macro_alerts: list[dict[str, str]],
+    swan_alerts: list[dict[str, str]],
+    cross_boost: int = 0,
+    vix_val: float | None = None,
+    vix_chg_pct: float | None = None,
+    us_epu_avg30: float | None = None,
+) -> tuple[int, str, float, str]:
+    """
+    华尔街市场锚定型综合风控评分（0 ~ 100）：
+    - 基准分：18（若有 FRED EPU 且偏高则微调）
+    - 市场真金白银定价分（上限 44）：VIX 水平/涨幅 + 跨资产期货/油金汇率共振
+    - 新闻事件分（上限 32）：纯新闻封顶，市场平静时绝不因标题党误报 80+ 高危红灯
+    """
+    base_pts = 18.0
+    if us_epu_avg30 is not None and us_epu_avg30 > 150:
+        base_pts = min(28.0, 18.0 + (us_epu_avg30 - 150.0) / 15.0)
+
+    vix_pts = 0.0
+    if vix_val is not None:
+        if vix_val >= 28.0:
+            vix_pts = 26.0
+        elif vix_val >= 22.0:
+            vix_pts = 16.0
+        elif vix_val >= 18.0:
+            vix_pts = 6.0
+        if vix_chg_pct is not None and vix_chg_pct >= 15.0:
+            vix_pts = min(26.0, vix_pts + 8.0)
+
+    ca_pts = min(18.0, max(0.0, float(cross_boost)))
+    market_pts = min(44.0, vix_pts + ca_pts)
+
+    # 排除跨资产/VIX 自己注入的条数，避免同一异动在市场分和新闻分里双重计分
+    news_swan_cnt = sum(1 for a in swan_alerts if a.get("source") not in ("跨资产共振", "VIX恐慌指数"))
+    news_pts = min(
+        32.0,
+        min(news_swan_cnt, 3) * 6.0 + min(len(trump_alerts), 4) * 2.5 + min(len(macro_alerts), 2) * 2.0,
+    )
+
+    score = int(round(min(100.0, max(12.0, base_pts + market_pts + news_pts))))
+    breakdown = f"基准{int(round(base_pts))} + 市场定价{int(round(market_pts))} + 新闻事件{int(round(news_pts))}"
+
+    # 高危红灯需要「总分 ≥ 70 且 市场真金白银确认（市场分 ≥ 16 或 VIX ≥ 22）」
+    market_confirmed = (market_pts >= 16.0) or (vix_val is not None and vix_val >= 22.0)
+    if score >= 70 and market_confirmed:
+        return (
+            score,
+            "HIGH_ALERT",
+            0.70,
+            f"高危黑天鹅/市场共振预警（{score}/100：{breakdown}），跨资产/VIX 与突发事件同步升级，建议严控仓位。",
+        )
+    if score >= 48:
+        return (
+            score,
+            "ELEVATED",
+            0.85,
+            f"局部政策/地缘扰动升温（{score}/100：{breakdown}），市场整体尚未恐慌但存在隔夜跳空风险，建议控制单票仓位。",
+        )
+    return (
+        score,
+        "NORMAL",
+        1.0,
+        f"宏观与政治风控平稳（{score}/100：{breakdown}），已实时监听 {len(macro_alerts)} 条宏观、{len(trump_alerts)} 条两党/关税及 {len(swan_alerts)} 条突发动态。",
+    )
 
 
 def fetch_geopolitical_report(*, force_refresh: bool = False, include_fred: bool = True) -> GeoPoliticalReport:
@@ -185,12 +332,15 @@ def _fetch_live_radar_fast(*, force_refresh: bool = False) -> GeoPoliticalReport
     except Exception:
         pass
 
+    vix_val: float | None = None
+    vix_chg: float | None = None
     try:
         vix_info = fetch_live_vix_analysis(force_refresh=force_refresh)
         if vix_info:
+            vix_val = float(vix_info["vix"])
+            vix_chg = float(vix_info["chg_pct"])
             sources.append(f"VIX({vix_info['vix']})")
-            if float(vix_info["vix"]) >= 25.0 or float(vix_info["chg_pct"]) >= 15.0:
-                cross_boost += 18
+            if vix_val >= 25.0 or vix_chg >= 15.0:
                 swan_alerts.insert(
                     0,
                     {
@@ -202,30 +352,24 @@ def _fetch_live_radar_fast(*, force_refresh: bool = False) -> GeoPoliticalReport
     except Exception:
         pass
 
-    news_stress = len(swan_alerts) * 14.0 + len(trump_alerts) * 5.0 + min(len(macro_alerts), 4) * 2.5
-    stress_score = int(round(min(100.0, max(12.0, 22.0 + news_stress * 0.6 + cross_boost))))
+    # 自动将英文头条并发翻译为中文（带缓存）
+    _translate_alert_lists(trump_alerts, macro_alerts, swan_alerts)
 
-    risk = "NORMAL"
-    haircut = 1.0
-    notes: list[str] = []
-    if len(swan_alerts) >= 3 or stress_score >= 72:
-        risk, haircut = "HIGH_ALERT", 0.70
-        notes.append(f"准实时政治/黑天鹅风险指数飙升至 {stress_score}/100，检测到高危突发事件，建议严控仓位")
-    elif len(swan_alerts) >= 1 or len(trump_alerts) >= 3 or stress_score >= 50:
-        risk, haircut = "ELEVATED", 0.85
-        notes.append(f"准实时政治/政策波动指数偏高（{stress_score}/100），特朗普政策/关税或重磅宏观扰动增多，谨防隔夜跳空")
-    else:
-        notes.append(
-            f"准实时政治与黑天鹅压力指数 {stress_score}/100（平稳），已实时抓取 {len(macro_alerts)} 条非农/美联储动态、"
-            f"{len(trump_alerts)} 条特朗普/美国政策动态、{len(swan_alerts)} 条黑天鹅预警"
-        )
+    stress_score, risk, haircut, summary_txt = _compute_institutional_stress(
+        trump_alerts=trump_alerts,
+        macro_alerts=macro_alerts,
+        swan_alerts=swan_alerts,
+        cross_boost=cross_boost,
+        vix_val=vix_val,
+        vix_chg_pct=vix_chg,
+    )
 
     return GeoPoliticalReport(
         as_of_date=day_key,
         stress_score=stress_score,
         risk_level=risk,
         position_haircut=haircut,
-        summary="；".join(notes) + "。",
+        summary=summary_txt,
         trump_policy_alerts=trump_alerts,
         macro_event_alerts=macro_alerts,
         black_swan_alerts=swan_alerts,
@@ -302,34 +446,19 @@ def _fetch_geo_cached(hour_key: str) -> GeoPoliticalReport:
 
     trump_alerts, macro_alerts, swan_alerts = _classify_headlines(raw_news)
 
-    # 4. 计算综合政治与黑天鹅压力分（0 ~ 100，彻底告别 N/A）
-    base_score = 22.0
-    if us_avg30 is not None:
-        base_score = min(85.0, max(15.0, (us_avg30 / 300.0) * 70.0))
-    news_stress = len(swan_alerts) * 14.0 + len(trump_alerts) * 5.0 + min(len(macro_alerts), 4) * 2.5
-    stress_score = int(round(min(100.0, max(10.0, base_score + news_stress * 0.6))))
+    _translate_alert_lists(trump_alerts, macro_alerts, swan_alerts)
 
-    risk = "NORMAL"
-    haircut = 1.0
-    notes: list[str] = []
-
-    if (us_avg30 is not None and us_avg30 >= 250) or len(swan_alerts) >= 3 or stress_score >= 72:
-        risk, haircut = "HIGH_ALERT", 0.70
-        notes.append(f"综合政治/黑天鹅风险指数飙升至 {stress_score}/100，检测到高危突发事件或极端关税冲击，建议强制压缩仓位")
-    elif (us_avg30 is not None and us_avg30 >= 180) or len(swan_alerts) >= 1 or len(trump_alerts) >= 3 or stress_score >= 50:
-        risk, haircut = "ELEVATED", 0.85
-        notes.append(f"综合政治/政策波动指数偏高（{stress_score}/100），特朗普政策/关税或重磅宏观数据扰动增多，谨防隔夜跳空")
-
+    # 4. 计算市场锚定型综合政治与黑天鹅压力分（0 ~ 100）
+    stress_score, risk, haircut, summary_txt = _compute_institutional_stress(
+        trump_alerts=trump_alerts,
+        macro_alerts=macro_alerts,
+        swan_alerts=swan_alerts,
+        us_epu_avg30=us_avg30,
+    )
     if cn_epu is not None and cn_epu >= 400:
         risk = "HIGH_ALERT" if risk == "HIGH_ALERT" else "ELEVATED"
         haircut = min(haircut, 0.80)
-        notes.append(f"中国政策不确定性处于高位（{cn_epu}），港股风险溢价承压")
-
-    if not notes:
-        notes.append(
-            f"实时政治与黑天鹅压力指数 {stress_score}/100（正常区间），已监听 {len(macro_alerts)} 条非农/美联储动态、"
-            f"{len(trump_alerts)} 条特朗普/美国政策动态、{len(swan_alerts)} 条黑天鹅预警"
-        )
+        summary_txt += f" 中国政策不确定性偏高（{cn_epu}），港股风险溢价承压。"
 
     return GeoPoliticalReport(
         as_of_date=day_key,
@@ -339,7 +468,7 @@ def _fetch_geo_cached(hour_key: str) -> GeoPoliticalReport:
         stress_score=stress_score,
         risk_level=risk,
         position_haircut=haircut,
-        summary="；".join(notes) + "。",
+        summary=summary_txt,
         trump_policy_alerts=trump_alerts,
         macro_event_alerts=macro_alerts,
         black_swan_alerts=swan_alerts,
