@@ -293,19 +293,22 @@ with q4:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def _cached_live_geo_radar() -> dict:
-    """每 2 分钟自动准实时直拉金十快讯 + US 非农/特朗普/黑天鹅专线（不阻塞等待 FRED，~1 秒完成）。"""
+    """每 60 秒自动准实时直拉金十 + 新浪7×24 + US 两党/X/黑天鹅专线（不阻塞等待 FRED）。"""
     try:
         from datetime import datetime, timezone, timedelta
+        import quant_studio.data.cn_free_feeds as _cn_mod
         import quant_studio.data.geo_politics as _geo_mod
 
-        if "stress_score" not in _geo_mod.GeoPoliticalReport.model_fields:
+        if not hasattr(_cn_mod, "fetch_cross_asset_pulse") or not hasattr(_cn_mod, "fetch_sina_7x24_flash"):
+            importlib.reload(_cn_mod)
+        if not hasattr(_geo_mod, "_fetch_live_radar_fast"):
             _geo_mod = importlib.reload(_geo_mod)
         rep = _geo_mod.fetch_geopolitical_report(force_refresh=False, include_fred=False).model_dump()
         bjt = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%H:%M:%S")
         rep["fetched_bjt"] = bjt
         return rep
-    except Exception:
-        return {}
+    except Exception as exc:
+        return {"_error": str(exc)}
 
 
 # ==================== 第三屏：全球宏观（非农/美联储）× 特朗普政策 × 黑天鹅准实时监听 ====================
@@ -317,7 +320,11 @@ if r_btn_col.button("立即强刷全部实时源", key="btn_refresh_geo_radar"):
     _cached_sina_indices.clear()
     _cached_hk_southbound.clear()
 
-active_radar = _cached_live_geo_radar() or radar_snap
+_live_r = _cached_live_geo_radar()
+active_radar = (_live_r if (_live_r and not _live_r.get("_error")) else None) or radar_snap
+
+if not active_radar and _live_r and _live_r.get("_error"):
+    st.warning(f"实时雷达热重载中（{_live_r['_error']}），请点击左侧「立即强刷全部实时源」重试。")
 
 if active_radar:
     st_score = int(active_radar.get("stress_score", 25))
