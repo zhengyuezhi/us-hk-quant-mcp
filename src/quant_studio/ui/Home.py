@@ -197,33 +197,39 @@ with q4:
     st.page_link("pages/2_Strategy_Lab.py", label="策略历史回测 →", use_container_width=True)
     st.page_link("pages/3_Portfolio_Cockpit.py", label="账户风险压力测试 →", use_container_width=True)
 
-# ==================== 第三屏：全球宏观（非农/美联储）× 特朗普政策 × 黑天鹅实时监听 ====================
-render_section_title("", "实时风控雷达：非农/美联储 · 特朗普与美国政策 · 黑天鹅监听", "LIVE EVENT RADAR")
-r_btn_col, r_info_col = st.columns([0.28, 0.72])
-if r_btn_col.button("立即刷新实时快讯与黑天鹅雷达", key="btn_refresh_geo_radar"):
-    with st.spinner("正在实时拉取金十快讯与美国政策/非农/黑天鹅专线..."):
-        import quant_studio.data.geo_politics as _geo_mod
-        if not hasattr(_geo_mod.GeoPoliticalReport, "model_fields") or "stress_score" not in _geo_mod.GeoPoliticalReport.model_fields:
-            _geo_mod = importlib.reload(_geo_mod)
-        st.session_state["_live_geo_radar"] = _geo_mod.fetch_geopolitical_report(force_refresh=True).model_dump()
-
-active_radar = st.session_state.get("_live_geo_radar") or radar_snap
-if not active_radar:
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_live_geo_radar() -> dict:
+    """每 2 分钟自动准实时直拉金十快讯 + US 非农/特朗普/黑天鹅专线（不阻塞等待 FRED，~1 秒完成）。"""
     try:
+        from datetime import datetime, timezone, timedelta
         import quant_studio.data.geo_politics as _geo_mod
+
         if "stress_score" not in _geo_mod.GeoPoliticalReport.model_fields:
             _geo_mod = importlib.reload(_geo_mod)
-        active_radar = _geo_mod.fetch_geopolitical_report().model_dump()
+        rep = _geo_mod.fetch_geopolitical_report(force_refresh=False, include_fred=False).model_dump()
+        bjt = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%H:%M:%S")
+        rep["fetched_bjt"] = bjt
+        return rep
     except Exception:
-        active_radar = {}
+        return {}
+
+
+# ==================== 第三屏：全球宏观（非农/美联储）× 特朗普政策 × 黑天鹅准实时监听 ====================
+render_section_title("", "准实时风控雷达：金十快讯 · 非农/美联储 · 特朗普政策 · 黑天鹅监听", "LIVE · 2MIN AUTO")
+r_btn_col, r_info_col = st.columns([0.28, 0.72])
+if r_btn_col.button("立即强刷金十与美国快讯", key="btn_refresh_geo_radar"):
+    _cached_live_geo_radar.clear()
+
+active_radar = _cached_live_geo_radar() or radar_snap
 
 if active_radar:
     st_score = int(active_radar.get("stress_score", 25))
     rlvl = str(active_radar.get("risk_level", "NORMAL"))
     haircut_pct = int(round(float(active_radar.get("position_haircut", 1.0)) * 100))
-    srcs = " / ".join(active_radar.get("sources_used") or ["金十数据", "US新闻专线"])
+    srcs = " / ".join(active_radar.get("sources_used") or ["金十实时快讯", "US新闻专线"])
+    ts_str = active_radar.get("fetched_bjt") or active_radar.get("generated_at_utc") or "实时"
     r_info_col.caption(
-        f"政治与黑天鹅风险指数：**{st_score}/100**（状态 `{rlvl}` · 仓位折算 `{haircut_pct}%` · 数据源：{srcs}）"
+        f"每 2 分钟自动同步（本次抓取 `{ts_str} BJT`）｜ 风险指数：**{st_score}/100**（`{rlvl}` · 仓位折算 `{haircut_pct}%` · 来源：{srcs}）"
     )
     if rlvl == "HIGH_ALERT":
         st.error(f"**高危黑天鹅/政策预警** — {active_radar.get('summary', '')}")
