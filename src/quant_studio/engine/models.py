@@ -65,6 +65,9 @@ class BacktestConfig(BaseModel):
     lot_size: int | None = None
     stop_loss_pct: float = Field(default=0.0, ge=0.0, lt=1.0)  # 盘中移动止损比例
     risk_free_rate: float = 0.04
+    impact_coeff: float = Field(default=0.0, ge=0.0)           # Almgren-Chriss 平方根市场冲击系数（如 0.10）
+    max_adv_participation: float = Field(default=0.05, gt=0.0, le=1.0)  # 单日最大占 20 日均量比例
+    short_borrow_rate_annual: float = Field(default=0.01, ge=0.0)       # 融券年化借券费率
 
 
 @dataclass
