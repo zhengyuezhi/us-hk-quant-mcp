@@ -1,6 +1,21 @@
+import importlib
 import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+
+import quant_studio.data.hk_sentiment as _hk_sent_mod
+import quant_studio.data.news_events as _nw_ev_mod
+
+_need_sc_reload = False
+if getattr(_hk_sent_mod, "_HK_SENTIMENT_REV", 0) < 2:
+    importlib.reload(_hk_sent_mod)
+    _need_sc_reload = True
+if getattr(_nw_ev_mod, "_NEWS_EVENTS_REV", 0) < 2:
+    importlib.reload(_nw_ev_mod)
+    _need_sc_reload = True
+if _need_sc_reload:
+    import quant_studio.ui.shared_cache as _sc_mod
+    importlib.reload(_sc_mod)
 
 import pandas as pd
 import plotly.express as px
@@ -633,7 +648,7 @@ if should_render_detail:
         import importlib as _imp
         import quant_studio.data.stock_events as _ev_mod
 
-        if getattr(_ev_mod, "_STOCK_EVENTS_REV", 0) < 3:
+        if getattr(_ev_mod, "_STOCK_EVENTS_REV", 0) < 4:
             _ev_mod = _imp.reload(_ev_mod)
         ev_cal = _ev_mod.fetch_stock_event_calendar(f_rep.ticker)
         crit_flags = ev_cal.get("critical_blowup_flags") or []
@@ -810,9 +825,12 @@ if should_render_detail:
                     st.write(f"- **营收 / 增速**：`{sec_rep.revenue_b}B` (`{sec_rep.revenue_yoy_pct}%`) | **净利润**：`{sec_rep.net_income_b}B` | **ROE**：`{sec_rep.roe_pct}%`")
                     st.write(f"- **近 30 天高管 Form 4 申报**：`{sec_rep.form4_count_30d}` 份")
                 if hk_rep:
-                    st.markdown("#### 🇭🇰 港股筹码面（HKEX 沽空 + 南向资金）")
-                    st.write(f"- **数据日期**：`{hk_rep.as_of_date}` | **当日沽空额**：`{hk_rep.short_sell_turnover_hkd_m}M HKD`")
-                    st.write(f"- **南向持股比例**：`{hk_rep.southbound_hold_ratio_pct}%` | **近 5 日变动**：`{hk_rep.southbound_5d_chg_pct}%`")
+                    st.markdown("#### 🇭🇰 港股筹码面（HKEX 沽空 + 披露易南向持股）")
+                    ss_txt = f"{hk_rep.short_sell_turnover_hkd_m}M HKD" if hk_rep.short_sell_turnover_hkd_m is not None else "当日未上榜"
+                    sb_txt = f"{hk_rep.southbound_hold_ratio_pct}%" if hk_rep.southbound_hold_ratio_pct is not None else "非港股通 / 暂未披露"
+                    chg_txt = f"{hk_rep.southbound_5d_chg_pct:+.3f}%" if hk_rep.southbound_5d_chg_pct is not None else "官方日报单日口径"
+                    st.write(f"- **数据日期**：`{hk_rep.as_of_date}` | **当日沽空额**：`{ss_txt}`")
+                    st.write(f"- **南向持股比例**：`{sb_txt}` | **近 5 日变动**：`{chg_txt}`")
                 for hl in fq_rep.highlights:
                     st.success(f"✅ {hl}")
                 for rf in fq_rep.red_flags:
