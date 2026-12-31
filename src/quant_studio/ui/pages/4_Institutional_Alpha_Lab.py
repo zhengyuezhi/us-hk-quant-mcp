@@ -315,7 +315,7 @@ with tab_fc:
         try:
             import quant_studio.data.stock_events as _ev_mod
 
-            if getattr(_ev_mod, "_STOCK_EVENTS_REV", 0) < 4:
+            if getattr(_ev_mod, "_STOCK_EVENTS_REV", 0) < 5:
                 _ev_mod = importlib.reload(_ev_mod)
             ev_cal = _ev_mod.fetch_stock_event_calendar(sym)
             render_section_title("", f"个股事件日历与暴雷监测 · {format_ticker_label(sym)}", "1MIN LIVE · EARNINGS · LOCKUP · BLOWUP")
