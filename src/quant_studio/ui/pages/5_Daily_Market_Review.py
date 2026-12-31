@@ -10,7 +10,7 @@ from quant_studio.analytics.daily_review_engine import (
     save_daily_review_snapshot,
 )
 from quant_studio.data.cache import MarketDataService
-from quant_studio.screener.universe import UniverseManager
+from quant_studio.screener.universe import UniverseManager, format_ticker_label, get_ticker_name
 from quant_studio.ui.shared_cache import render_admin_gate
 from quant_studio.ui.theme import inject_terminal_theme, render_page_header, style_terminal_chart
 
@@ -247,7 +247,7 @@ with c_up:
     st.markdown('<div class="rv-card-title" style="color:#34D399;">🟢 强势领涨 TOP 5</div>', unsafe_allow_html=True)
     up_df = pd.DataFrame(
         [
-            {"代码": r["ticker"], "现价": r["last_price"], "当日(%)": r["chg_1d_pct"], "量比": r["vol_ratio"]}
+            {"代码": r["ticker"], "名称": get_ticker_name(r["ticker"]), "现价": r["last_price"], "当日(%)": r["chg_1d_pct"]}
             for r in review.get("top_gainers", [])
         ]
     )
@@ -257,7 +257,7 @@ with c_dn:
     st.markdown('<div class="rv-card-title" style="color:#FB7185;">🔴 弱势领跌 TOP 5</div>', unsafe_allow_html=True)
     dn_df = pd.DataFrame(
         [
-            {"代码": r["ticker"], "现价": r["last_price"], "当日(%)": r["chg_1d_pct"], "量比": r["vol_ratio"]}
+            {"代码": r["ticker"], "名称": get_ticker_name(r["ticker"]), "现价": r["last_price"], "当日(%)": r["chg_1d_pct"]}
             for r in review.get("top_losers", [])
         ]
     )
@@ -270,7 +270,7 @@ if t_cards:
     cols_t = st.columns(len(t_cards))
     for col_box, tc in zip(cols_t, t_cards):
         pill_cls = f"rv-{tc.get('color', 'cyan')}"
-        chips = "".join(f'<span class="rv-chip">{tk}</span>' for tk in tc.get("leaders", []))
+        chips = "".join(f'<span class="rv-chip">{format_ticker_label(tk)}</span>' for tk in tc.get("leaders", []))
         col_box.markdown(
             f"""
             <div class="rv-card">
@@ -321,15 +321,15 @@ with r4_l:
 with r4_r:
     pu = review.get("pool_updates", {})
     up_chips = "".join(
-        f"<div class='qs-mono' style='font-size:0.80rem;margin:4px 0;color:#34D399;'>{x['ticker']} ({x['chg_5d_pct']:+.1f}%)</div>"
+        f"<div class='qs-mono' style='font-size:0.78rem;margin:4px 0;color:#34D399;'>{format_ticker_label(x['ticker'])} ({x['chg_5d_pct']:+.1f}%)</div>"
         for x in pu.get("upgraded", [])
     )
     hw_chips = "".join(
-        f"<div class='qs-mono' style='font-size:0.80rem;margin:4px 0;color:#FBBF24;'>{x['ticker']} ({x['chg_5d_pct']:+.1f}%)</div>"
+        f"<div class='qs-mono' style='font-size:0.78rem;margin:4px 0;color:#FBBF24;'>{format_ticker_label(x['ticker'])} ({x['chg_5d_pct']:+.1f}%)</div>"
         for x in pu.get("hold_watch", [])
     )
     dn_chips = "".join(
-        f"<div class='qs-mono' style='font-size:0.80rem;margin:4px 0;color:#FB7185;'>{x['ticker']} ({x['chg_5d_pct']:+.1f}%)</div>"
+        f"<div class='qs-mono' style='font-size:0.78rem;margin:4px 0;color:#FB7185;'>{format_ticker_label(x['ticker'])} ({x['chg_5d_pct']:+.1f}%)</div>"
         for x in pu.get("downgraded", [])
     )
     st.markdown(
