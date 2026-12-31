@@ -34,6 +34,10 @@ _SOUTHBOUND_TTL_SEC = 120.0
 _NS_BOARDS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _NS_BOARDS_TTL_SEC = 300.0
 
+_SINA_IDX_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
+_SINA_FLASH_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
+_SINA_LIVE_TTL_SEC = 120.0
+
 _MACRO_KEYWORDS = (
     "美联储", "鲍威尔", "降息", "加息", "CPI", "PCE", "非农", "美债",
     "关税", "特朗普", "芯片", "半导体", "英伟达", "恒生", "港股", "南向", "汇率", "原油",
@@ -462,3 +466,67 @@ def fetch_north_south_boards(timeout: int = 6, force_refresh: bool = False) -> d
         _NS_BOARDS_CACHE["data"] = result
         return dict(result)
     return dict(_NS_BOARDS_CACHE["data"]) if _NS_BOARDS_CACHE["data"] else result
+
+
+def fetch_sina_live_indices(timeout: int = 4) -> list[dict[str, Any]]:
+    """
+    免 Key 秒级拉取美港三大核心指数实时点位（新浪财经 hq.sinajs.cn，2 分钟缓存）：
+    标普500 (gb_inx)、纳斯达克 (gb_ixic)、恒生指数 (int_hangseng)。
+    """
+    now = time.time()
+    if (now - float(_SINA_IDX_CACHE["ts"])) < _SINA_LIVE_TTL_SEC and _SINA_IDX_CACHE["data"]:
+        return list(_SINA_IDX_CACHE["data"])
+
+    url = "https://hq.sinajs.cn/list=gb_inx,gb_ixic,int_hangseng"
+    headers = {"Referer": "https://finance.sina.com.cn"}
+    out: list[dict[str, Any]] = []
+    try:
+        text = _http_get_bytes(url, headers=headers, timeout=timeout).decode("gb18030", errors="ignore")
+        for line in text.strip().splitlines():
+            m = re.search(r'hq_str_(\w+)="([^"]+)"', line)
+            if not m:
+                continue
+            code, body = m.group(1), m.group(2)
+            parts = body.split(",")
+            if code == "gb_inx" and len(parts) > 2:
+                out.append({"ticker": "SPY", "name": "标普500指数", "last_price": round(float(parts[1]), 2), "chg_1d_pct": round(float(parts[2]), 2), "source": "sina_live"})
+            elif code == "gb_ixic" and len(parts) > 2:
+                out.append({"ticker": "QQQ", "name": "纳斯达克指数", "last_price": round(float(parts[1]), 2), "chg_1d_pct": round(float(parts[2]), 2), "source": "sina_live"})
+            elif code == "int_hangseng" and len(parts) > 3:
+                out.append({"ticker": "^HSI", "name": "恒生指数", "last_price": round(float(parts[1]), 2), "chg_1d_pct": round(float(parts[3]), 2), "source": "sina_live"})
+        if out:
+            _SINA_IDX_CACHE["ts"] = now
+            _SINA_IDX_CACHE["data"] = out
+            return list(out)
+    except Exception as exc:
+        logger.debug("Sina live indices failed: %s", exc)
+    return list(_SINA_IDX_CACHE["data"]) if _SINA_IDX_CACHE["data"] else []
+
+
+def fetch_sina_7x24_flash(limit: int = 25, timeout: int = 5) -> list[FlashNewsItem]:
+    """
+    免 Key 拉取新浪财经 7x24 全球实时快讯（与金十快讯组成双活热备，2 分钟缓存）。
+    """
+    now = time.time()
+    if (now - float(_SINA_FLASH_CACHE["ts"])) < _SINA_LIVE_TTL_SEC and _SINA_FLASH_CACHE["data"]:
+        return list(_SINA_FLASH_CACHE["data"])[:limit]
+
+    url = f"https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size={max(limit, 25)}&zhibo_id=152&tag_id=0&dire=f&dpc=1"
+    headers = {"Referer": "https://finance.sina.com.cn"}
+    try:
+        raw = _http_get_bytes(url, headers=headers, timeout=timeout)
+        payload = json.loads(raw.decode("utf-8", errors="ignore"))
+        rows = (((payload.get("result") or {}).get("data") or {}).get("feed") or {}).get("list") or []
+        items: list[FlashNewsItem] = []
+        for row in rows:
+            txt = re.sub(r"<[^>]+>", "", str(row.get("rich_text") or "")).strip()
+            if not txt:
+                continue
+            items.append(FlashNewsItem(time=str(row.get("create_time") or ""), content=txt, important=False))
+        if items:
+            _SINA_FLASH_CACHE["ts"] = now
+            _SINA_FLASH_CACHE["data"] = items
+            return items[:limit]
+    except Exception as exc:
+        logger.debug("Sina 7x24 flash failed: %s", exc)
+    return list(_SINA_FLASH_CACHE["data"])[:limit]
