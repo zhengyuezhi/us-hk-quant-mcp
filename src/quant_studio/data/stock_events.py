@@ -112,16 +112,18 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         except Exception:
             pass
 
-    # 定向拉取个股动态（解禁/减持/配股/回购/财报/暴雷）
+    # 定向拉取个股动态（解禁/减持/配股/回购/财报/暴雷，带括号精确匹配 5 位港股码与中文名）
     news_items: list[dict[str, str]] = []
     if sym.endswith(".HK"):
-        q_cn = f'"{cn_name}" OR "{sym.replace(".HK", "")}" 解禁 OR 减持 OR 配股 OR 回购 OR 财报 OR 停牌 OR 暴雷 OR 调查'
+        code5 = sym.replace(".HK", "").zfill(5)
+        name_part = f'("{cn_name}" OR "{code5}")' if cn_name != sym else f'"{code5}"'
+        q_cn = f'{name_part} (解禁 OR 减持 OR 配股 OR 回购 OR 财报 OR 停牌 OR 暴雷 OR 调查)'
         news_items.extend(_fetch_stock_rss(q_cn, hl="zh-CN", gl="CN", ceid="CN:zh-Hans", limit=8))
     else:
-        q_en = f'"{sym}" earnings OR lockup OR offering OR buyback OR fraud OR SEC OR delisting OR halt'
+        q_en = f'"{sym}" (earnings OR lockup OR offering OR buyback OR fraud OR SEC OR delisting OR halt)'
         news_items.extend(_fetch_stock_rss(q_en, hl="en-US", gl="US", ceid="US:en", limit=8))
         if cn_name != sym:
-            news_items.extend(_fetch_stock_rss(f'"{cn_name}" 财报 OR 减持 OR 回购 OR 调查 OR 暴雷', limit=4))
+            news_items.extend(_fetch_stock_rss(f'"{cn_name}" (财报 OR 解禁 OR 减持 OR 回购 OR 调查 OR 暴雷)', limit=4))
 
     seen: set[str] = set()
     dedup_news: list[dict[str, str]] = []
