@@ -13,7 +13,8 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-from quant_studio.config.markets import normalize_ticker
+from quant_studio.config.markets import get_market_rule, normalize_ticker
+from quant_studio.data.base import StockSnapshot
 from quant_studio.ops.health_monitor import ProviderHealthMonitor
 
 try:
@@ -56,6 +57,7 @@ class MarketDataService:
     """支持冷热增量拼接、Yahoo 401/429 冷却熔断、腾讯/新浪/AkShare/Stooq 多源热备与数据质量门禁。"""
 
     _mem_cache: dict[tuple[str, str, str], tuple[float, pd.DataFrame]] = {}
+    _snap_cache: dict[str, tuple[float, StockSnapshot]] = {}
     _yf_cooldown_until: float = 0.0
 
     def __init__(self, max_retries: int = 2, base_backoff: float = 0.8) -> None:
@@ -444,6 +446,61 @@ class MarketDataService:
     ) -> pd.DataFrame:
         """兼容历史行情快捷调用别名。"""
         return self.get_ohlcv(ticker, period=period, interval=interval, force_refresh=force_refresh)
+
+    def get_snapshot(self, ticker: str, force_refresh: bool = False) -> StockSnapshot:
+        """获取美股/港股最新行情快照（带 60s 内存缓存 + 腾讯/新浪实时源 + OHLCV 收盘价兜底）。"""
+        sym = normalize_ticker(ticker)
+        now = time.time()
+        cached = self._snap_cache.get(sym)
+        if not force_refresh and cached is not None and (now - cached[0]) < 60.0:
+            return cached[1]
+
+        rule = get_market_rule(sym)
+        name = sym
+        try:
+            from quant_studio.screener.universe import get_ticker_name
+            cn_name = get_ticker_name(sym)
+            if cn_name and cn_name != sym:
+                name = cn_name
+        except Exception:
+            pass
+
+        price: float | None = None
+        week52_high: float | None = None
+        week52_low: float | None = None
+
+        # 1) 优先尝试免 Key 腾讯/新浪实时行情（毫秒级）
+        if fetch_realtime_quote is not None:
+            try:
+                q = fetch_realtime_quote(sym)
+                if q and q.get("price"):
+                    price = float(q["price"])
+                    if q.get("name") and name == sym:
+                        name = str(q["name"])
+            except Exception:
+                pass
+
+        # 2) 若实时源缺失，回退到多源 OHLCV 最新收盘价
+        if price is None or price <= 0:
+            try:
+                df = self.get_ohlcv(sym, period="1y")
+                if df is not None and not df.empty:
+                    price = float(df["Close"].iloc[-1])
+                    week52_high = float(df["High"].max())
+                    week52_low = float(df["Low"].min())
+            except Exception:
+                pass
+
+        snap = StockSnapshot(
+            ticker=sym,
+            name=name,
+            currency=rule.currency,
+            current_price=price,
+            week52_high=week52_high,
+            week52_low=week52_low,
+        )
+        self._snap_cache[sym] = (now, snap)
+        return snap
 
     def get_ohlcv_with_health(
         self,
