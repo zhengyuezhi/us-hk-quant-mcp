@@ -2,8 +2,8 @@ name: Black Swan & Macro Event Alert Monitor (Feishu Trigger-Only)
 
 on:
   schedule:
-    # 交易时段每 5 分钟静默巡检一次（09:00-17:00 BJT 港股 + 21:00-05:00 BJT 美股），同类警报 60 分钟去重防刷屏
-    - cron: "*/5 1-9,13-21 * * 1-5"
+    # 适配私有仓库免费 2000 分钟/月额度：交易时段每 15 分钟静默巡检一次（月耗 ~650 分钟，留足 50%+ 余量），同类警报 60 分钟去重防刷屏
+    - cron: "*/15 1-9,13-21 * * 1-5"
   workflow_dispatch:
 
 permissions:
@@ -24,6 +24,7 @@ jobs:
       - name: Check live Jin10 + US Trump/NFP/Black-Swan radar
         env:
           PYTHONPATH: src
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
         run: python -m quant_studio.jobs.black_swan_alert
       - name: Persist anti-spam cooldown state to data-snapshots branch
