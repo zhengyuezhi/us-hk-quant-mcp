@@ -9,7 +9,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pydantic import BaseModel, Field
 
-from quant_studio.data.cn_free_feeds import fetch_jin10_macro_flash
+from quant_studio.data.cn_free_feeds import fetch_jin10_macro_flash, fetch_sina_7x24_flash
 from quant_studio.data.macro_fred import _fetch_fred_series
 
 logger = logging.getLogger(__name__)
@@ -139,6 +139,21 @@ def _fetch_live_radar_fast(*, force_refresh: bool = False) -> GeoPoliticalReport
     except Exception as exc:
         logger.debug("Jin10 fast feed error: %s", exc)
 
+    try:
+        sina_flashes = fetch_sina_7x24_flash(limit=25, timeout=4)
+        if sina_flashes:
+            sources.append("新浪7×24快讯")
+            for f in sina_flashes:
+                raw_news.append(
+                    {
+                        "time": str(f.time)[-8:] if f.time else "",
+                        "title": f.content[:150],
+                        "source": "新浪财经",
+                    }
+                )
+    except Exception as exc:
+        logger.debug("Sina 7x24 fast feed error: %s", exc)
+
     rss_trump = _fetch_google_news_rss("Trump OR White House OR tariff OR trade war OR sanctions", limit=8, timeout=4)
     rss_dem = _fetch_google_news_rss("US Democrats OR Senate OR Congress OR debt ceiling OR China tech bill", limit=8, timeout=4)
     rss_x = _fetch_google_news_rss("site:x.com Trump OR Fed OR tariff OR Democrats OR stock market", limit=6, timeout=4)
@@ -206,7 +221,7 @@ def _fetch_geo_cached(hour_key: str) -> GeoPoliticalReport:
     except Exception as exc:
         logger.debug("FRED CHNMAINLANDEPU unavailable: %s", exc)
 
-    # 2. 金十数据实时快讯（涵盖非农、CPI、美联储、特朗普、港股政策与突发黑天鹅）
+    # 2. 金十数据 + 新浪 7×24 双活实时快讯（涵盖非农、CPI、美债、美联储、特朗普、港股政策与突发黑天鹅）
     raw_news: list[dict[str, str]] = []
     try:
         flashes = fetch_jin10_macro_flash(limit=35, only_macro_relevant=False, timeout=5)
@@ -222,6 +237,21 @@ def _fetch_geo_cached(hour_key: str) -> GeoPoliticalReport:
                 )
     except Exception as exc:
         logger.debug("Jin10 feed error: %s", exc)
+
+    try:
+        sina_flashes = fetch_sina_7x24_flash(limit=25, timeout=5)
+        if sina_flashes:
+            sources.append("新浪7×24快讯")
+            for f in sina_flashes:
+                raw_news.append(
+                    {
+                        "time": str(f.time)[-8:] if f.time else "",
+                        "title": f.content[:140],
+                        "source": "新浪财经",
+                    }
+                )
+    except Exception as exc:
+        logger.debug("Sina 7x24 feed error: %s", exc)
 
     # 3. 实时美国政策/特朗普/民主党/国会/X舆情/非农/黑天鹅英文专线（Google News RSS，零 Key）
     rss_trump = _fetch_google_news_rss("Trump OR White House OR tariff OR trade war OR sanctions", limit=8)
