@@ -5,6 +5,7 @@ from pydantic import BaseModel
 import yfinance as yf
 
 from quant_studio.config.markets import normalize_ticker
+from quant_studio.data.alt_fundamentals import fetch_nasdaq_earnings_date, fetch_tencent_valuation
 from quant_studio.data.yf_guard import safe_yf_info
 
 logger = logging.getLogger(__name__)
@@ -39,23 +40,27 @@ def _clean_num(val, scale: float = 1.0, digits: int = 2) -> float | None:
 @lru_cache(maxsize=256)
 def _fetch_cached(symbol: str, day_key: str) -> FundamentalProfile:
     info = safe_yf_info(yf.Ticker(symbol))
-    if not info:
+    alt_val = fetch_tencent_valuation(symbol)
+
+    if not info and not alt_val:
         return FundamentalProfile(ticker=symbol)
 
-    raw_div = info.get("trailingAnnualDividendYield")
+    raw_div = info.get("trailingAnnualDividendYield") if info else None
     if raw_div is not None:
         div_pct = _clean_num(raw_div, scale=100.0)
     else:
-        raw_div_alt = info.get("dividendYield")
+        raw_div_alt = info.get("dividendYield") if info else None
         if raw_div_alt is not None and float(raw_div_alt) > 1.0:
             div_pct = _clean_num(raw_div_alt, scale=1.0)
-        else:
+        elif raw_div_alt is not None:
             div_pct = _clean_num(raw_div_alt, scale=100.0)
+        else:
+            div_pct = alt_val.get("dividend_yield_pct")
 
     next_date_str = None
     days_to = None
     warning = None
-    ts = info.get("earningsTimestampStart") or info.get("earningsTimestamp")
+    ts = (info.get("earningsTimestampStart") or info.get("earningsTimestamp")) if info else None
     if ts:
         try:
             e_date = datetime.fromtimestamp(int(ts), tz=timezone.utc).date()
@@ -69,15 +74,23 @@ def _fetch_cached(symbol: str, day_key: str) -> FundamentalProfile:
         except Exception:
             pass
 
+    if next_date_str is None and not symbol.endswith(".HK"):
+        n_days, n_date = fetch_nasdaq_earnings_date(symbol)
+        if n_date is not None and n_days is not None and -1 <= n_days <= 120:
+            next_date_str = n_date
+            days_to = n_days
+            if 0 <= n_days <= 7:
+                warning = f"临近财报（{next_date_str}，仅剩 {n_days} 天），谨防业绩公布引发大幅跳空"
+
     return FundamentalProfile(
         ticker=symbol,
-        market_cap_b=_clean_num(info.get("marketCap"), scale=1e-9, digits=2),
-        pe_ttm=_clean_num(info.get("trailingPE")),
-        forward_pe=_clean_num(info.get("forwardPE")),
-        pb=_clean_num(info.get("priceToBook")),
-        roe_pct=_clean_num(info.get("returnOnEquity"), scale=100.0),
+        market_cap_b=_clean_num(info.get("marketCap"), scale=1e-9, digits=2) if info.get("marketCap") else alt_val.get("market_cap_b"),
+        pe_ttm=_clean_num(info.get("trailingPE")) if info.get("trailingPE") else alt_val.get("pe_ttm"),
+        forward_pe=_clean_num(info.get("forwardPE")) if info else None,
+        pb=_clean_num(info.get("priceToBook")) if info.get("priceToBook") else alt_val.get("pb"),
+        roe_pct=_clean_num(info.get("returnOnEquity"), scale=100.0) if info else None,
         dividend_yield_pct=div_pct,
-        revenue_growth_pct=_clean_num(info.get("revenueGrowth"), scale=100.0),
+        revenue_growth_pct=_clean_num(info.get("revenueGrowth"), scale=100.0) if info else None,
         next_earnings_date=next_date_str,
         days_to_earnings=days_to,
         earnings_warning=warning,
