@@ -171,8 +171,29 @@ if _top_sb and abs(float(_top_sb.get("total_net_buy_yi", 0.0))) >= 80.0:
 if _urgent_msgs:
     st.error("**🚨 实时核心异动提醒（最影响当前走势）**：" + "  ｜  ".join(_urgent_msgs))
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_live_vix() -> dict | None:
+    try:
+        import quant_studio.data.cn_free_feeds as _cn_mod
+
+        if not hasattr(_cn_mod, "fetch_live_vix_analysis"):
+            _cn_mod = importlib.reload(_cn_mod)
+        return _cn_mod.fetch_live_vix_analysis()
+    except Exception:
+        return None
+
+
 # ==================== 第一屏：今天大盘能买吗？ ====================
+vix_live = _cached_live_vix()
 summary_line = rev_snap.get("one_line_summary") or "当前市场数据已同步，可先查看下方三大指数涨跌与精选关注清单。"
+vix_line_html = ""
+if vix_live:
+    vix_line_html = (
+        f'<div style="font-size:0.84rem;color:#E2E8F0;margin-top:8px;padding-top:8px;'
+        f'border-top:1px solid rgba(148,163,184,0.16);">'
+        f'<b>VIX 恐慌指数 {vix_live["vix"]:.2f}（{vix_live["chg_pct"]:+.2f}% · {vix_live["zone"]}）</b>：{vix_live["advice"]}'
+        f'</div>'
+    )
 st.markdown(
     f"""
     <div style="background:{weather_bg};border:1px solid {weather_color}55;border-left:4px solid {weather_color};
@@ -186,6 +207,7 @@ st.markdown(
         <div style="font-size:0.88rem;color:#CBD5E1;margin-top:6px;line-height:1.55;">
             {summary_line}
         </div>
+        {vix_line_html}
     </div>
     """,
     unsafe_allow_html=True,
@@ -227,18 +249,27 @@ def _cached_cross_asset_pulse() -> dict:
         return {}
 
 
-# 三大宽基指数（优先新浪秒级实时，离线回退快照）+ 港股通南向资金实时净流入一眼看懂
+# 三大宽基指数（优先新浪秒级实时，离线回退快照）+ VIX恐慌指数 + 港股通南向资金实时净流入一眼看懂
 idx_items = _cached_sina_indices() or (rev_snap.get("indices") or [])
 sb_flow = _cached_hk_southbound()
 if idx_items:
-    extra_cols = 2 if sb_flow else 1
+    extra_cols = 1 + (1 if vix_live else 0) + (1 if sb_flow else 0)
     ic = st.columns(len(idx_items) + extra_cols)
     for col, item in zip(ic, idx_items):
         chg = float(item.get("chg_1d_pct", 0.0))
         tag = "新浪实时" if item.get("source") == "sina_live" else "今日"
         col.metric(item.get("name", item.get("ticker", "")), f"{item.get('last_price', 0):,.2f}", f"{tag} {chg:+.2f}%")
+    cursor = len(idx_items)
+    if vix_live:
+        ic[cursor].metric(
+            "VIX 恐慌指数",
+            f"{vix_live['vix']:.2f}",
+            f"{vix_live['chg_pct']:+.2f}% · {vix_live['zone'].split('（')[0]}",
+            delta_color="inverse",
+        )
+        cursor += 1
     if sb_flow:
-        ic[len(idx_items)].metric(
+        ic[cursor].metric(
             "港股通南向今日净流入",
             f"{sb_flow['total_net_buy_yi']:+.2f} 亿",
             f"沪 {sb_flow['sh2hk_net_buy_yi']:+.1f}亿 / 深 {sb_flow['sz2hk_net_buy_yi']:+.1f}亿",
@@ -349,6 +380,7 @@ if r_btn_col.button("立即强刷全部实时源", key="btn_refresh_geo_radar"):
     _cached_sina_indices.clear()
     _cached_hk_southbound.clear()
     _cached_ns_boards.clear()
+    _cached_live_vix.clear()
 
 _live_r = _cached_live_geo_radar()
 active_radar = (_live_r if (_live_r and not _live_r.get("_error")) else None) or radar_snap
