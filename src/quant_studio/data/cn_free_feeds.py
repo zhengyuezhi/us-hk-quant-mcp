@@ -36,7 +36,8 @@ _NS_BOARDS_TTL_SEC = 300.0
 
 _SINA_IDX_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
 _SINA_FLASH_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
-_SINA_LIVE_TTL_SEC = 120.0
+_CROSS_ASSET_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_SINA_LIVE_TTL_SEC = 60.0
 
 _MACRO_KEYWORDS = (
     "美联储", "鲍威尔", "降息", "加息", "CPI", "PCE", "非农", "美债",
@@ -530,3 +531,97 @@ def fetch_sina_7x24_flash(limit: int = 25, timeout: int = 5) -> list[FlashNewsIt
     except Exception as exc:
         logger.debug("Sina 7x24 flash failed: %s", exc)
     return list(_SINA_FLASH_CACHE["data"])[:limit]
+
+
+def fetch_cross_asset_pulse(timeout: int = 4, force_refresh: bool = False) -> dict[str, Any]:
+    """
+    免 Key 秒级拉取 4 大正交跨资产领先指标（新浪财经单请求 ~150ms，60 秒缓存 + 自动重试兜底）：
+    1) 汇率流动性：离岸人民币 (USD/CNH) + 美元指数 (DXY)
+    2) 美股盘前先导：纳指100期货 (NQ) + 标普500期货 (ES)
+    3) 港股/中概夜盘先导：恒指期货 (HSI) + 富时A50期指 (CHA50)
+    4) 避险与通胀投票：纽约黄金 (GC) + 纽约原油 (CL)
+    同时自动计算跨资产避险共振预警（真黑天鹅验证）。
+    """
+    now = time.time()
+    if not force_refresh and (now - float(_CROSS_ASSET_CACHE["ts"])) < _SINA_LIVE_TTL_SEC and _CROSS_ASSET_CACHE["data"]:
+        return dict(_CROSS_ASSET_CACHE["data"])
+
+    url = "https://hq.sinajs.cn/list=fx_susdcnh,DINIW,hf_NQ,hf_ES,hf_HSI,hf_CHA50CFD,hf_GC,hf_CL"
+    headers = {"Referer": "https://finance.sina.com.cn"}
+    items: dict[str, dict[str, Any]] = {}
+
+    for attempt in range(2):
+        try:
+            text = _http_get_bytes(url, headers=headers, timeout=timeout).decode("gb18030", errors="ignore")
+            for line in text.strip().splitlines():
+                m = re.search(r'hq_str_(\w+)="([^"]+)"', line)
+                if not m:
+                    continue
+                code, body = m.group(1), m.group(2)
+                parts = body.split(",")
+                if code in ("fx_susdcnh", "DINIW") and len(parts) > 8:
+                    px = float(parts[1] or 0.0)
+                    prev = float(parts[3] or 0.0)
+                    chg = round(((px / prev) - 1.0) * 100.0, 2) if prev > 0 else 0.0
+                    lbl = "离岸人民币" if code == "fx_susdcnh" else "美元指数 DXY"
+                    items[code] = {"name": lbl, "price": round(px, 4 if code == "fx_susdcnh" else 2), "chg_pct": chg, "time": parts[0]}
+                elif code.startswith("hf_") and len(parts) > 8:
+                    px = float(parts[0] or 0.0)
+                    prev = float(parts[7] or parts[8] or 0.0)
+                    chg = round(((px / prev) - 1.0) * 100.0, 2) if prev > 0 else 0.0
+                    name_map = {
+                        "hf_NQ": "纳指期货",
+                        "hf_ES": "标普期货",
+                        "hf_HSI": "恒指期货",
+                        "hf_CHA50CFD": "富时A50期指",
+                        "hf_GC": "纽约黄金",
+                        "hf_CL": "纽约原油",
+                    }
+                    items[code] = {"name": name_map.get(code, code), "price": round(px, 2), "chg_pct": chg, "time": parts[6]}
+            if items:
+                break
+        except Exception as exc:
+            logger.debug("Sina cross-asset attempt %d failed: %s", attempt + 1, exc)
+            if attempt == 0:
+                time.sleep(0.3)
+
+    if not items and _CROSS_ASSET_CACHE["data"]:
+        return dict(_CROSS_ASSET_CACHE["data"])
+
+    # 跨资产共振风控判断（用真金白银价格验证新闻真伪）
+    alerts: list[str] = []
+    risk_boost = 0
+    gc_chg = float((items.get("hf_GC") or {}).get("chg_pct", 0.0))
+    cl_chg = float((items.get("hf_CL") or {}).get("chg_pct", 0.0))
+    nq_chg = float((items.get("hf_NQ") or {}).get("chg_pct", 0.0))
+    hsi_chg = float((items.get("hf_HSI") or {}).get("chg_pct", 0.0))
+    cnh_chg = float((items.get("fx_susdcnh") or {}).get("chg_pct", 0.0))
+    dxy_chg = float((items.get("DINIW") or {}).get("chg_pct", 0.0))
+
+    if gc_chg >= 1.5 and nq_chg <= -1.0:
+        alerts.append(f"🚨 避险黑天鹅共振：纽约黄金急涨 {gc_chg:+.2f}% 且纳指期货下挫 {nq_chg:+.2f}%，市场正在真金白银定价风险事件！")
+        risk_boost += 22
+    if cl_chg >= 3.0:
+        alerts.append(f"⚠️ 通胀/地缘能源冲击：纽约原油飙升 {cl_chg:+.2f}%，警惕通胀预期抬头压制美股科技估值。")
+        risk_boost += 10
+    if abs(nq_chg) >= 1.2:
+        direction = "大幅高开预期" if nq_chg > 0 else "显著低开承压"
+        alerts.append(f"美股盘前先导：纳指期货 {nq_chg:+.2f}%（{direction}）。")
+        if nq_chg <= -1.5:
+            risk_boost += 10
+    if abs(hsi_chg) >= 1.2:
+        direction = "偏强" if hsi_chg > 0 else "偏弱承压"
+        alerts.append(f"港股期指先导：恒指期货 {hsi_chg:+.2f}%（次日港股开盘{direction}）。")
+    if cnh_chg >= 0.45 or dxy_chg >= 0.60:
+        alerts.append(f"⚠️ 汇率流动性收紧：离岸人民币 {cnh_chg:+.2f}% / 美元指数 {dxy_chg:+.2f}%，港股与中概外资易承压。")
+        risk_boost += 8
+
+    res = {
+        "items": items,
+        "resonance_alerts": alerts,
+        "risk_boost": risk_boost,
+    }
+    if items:
+        _CROSS_ASSET_CACHE["ts"] = now
+        _CROSS_ASSET_CACHE["data"] = res
+    return res
