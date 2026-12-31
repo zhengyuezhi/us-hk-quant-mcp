@@ -2,8 +2,10 @@ name: Daily Institutional Precompute (Render/Streamlit Zero-OOM Cache)
 
 on:
   schedule:
-    - cron: "30 22 * * 1-5"   # UTC 22:30 = 北京时间次日 06:30（美股盘后，冬/夏令时均已收盘落稳）
-    - cron: "45 8 * * 1-5"    # UTC 08:45 = 北京时间当日 16:45（港股盘后 45 分钟数据落稳）
+    # 港股盘中 + 盘后每 2 小时刷新：北京时间 10:30 / 12:30 / 14:30 / 16:30
+    - cron: "30 2,4,6,8 * * 1-5"
+    # 美股盘中 + 盘后每 2 小时刷新：北京时间 22:30 / 00:30 / 02:30 / 05:30
+    - cron: "30 14,16,18,21 * * 1-5"
   workflow_dispatch:
 
 permissions:
