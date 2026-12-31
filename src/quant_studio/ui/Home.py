@@ -361,7 +361,7 @@ def _cached_live_geo_radar() -> dict:
 
         if not hasattr(_cn_mod, "fetch_cross_asset_pulse") or not hasattr(_cn_mod, "fetch_sina_7x24_flash"):
             importlib.reload(_cn_mod)
-        if not hasattr(_geo_mod, "_fetch_live_radar_fast"):
+        if not hasattr(_geo_mod, "_fetch_live_radar_fast") or getattr(_geo_mod, "_GEO_REV", 0) < 3:
             _geo_mod = importlib.reload(_geo_mod)
         rep = _geo_mod.fetch_geopolitical_report(force_refresh=False, include_fred=False).model_dump()
         bjt = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%H:%M:%S")
