@@ -143,7 +143,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def _cached_hk_southbound() -> dict | None:
     try:
         import quant_studio.data.cn_free_feeds as _cn_mod
@@ -155,7 +155,7 @@ def _cached_hk_southbound() -> dict | None:
         return None
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def _cached_sina_indices() -> list[dict]:
     try:
         import quant_studio.data.cn_free_feeds as _cn_mod
@@ -184,6 +184,36 @@ if idx_items:
             f"沪 {sb_flow['sh2hk_net_buy_yi']:+.1f}亿 / 深 {sb_flow['sz2hk_net_buy_yi']:+.1f}亿",
         )
     ic[-1].metric("核心股上涨比例", f"{up_ratio:.0f}%", "超过 55% 才算偏强")
+
+# 全球跨资产秒级领先指标条（汇率 · 美股盘前期货 · 港股夜期 · 黄金原油，每 60 秒自动更新）
+ca_pulse = _cached_cross_asset_pulse()
+ca_items = ca_pulse.get("items") or {}
+if ca_items:
+    order_keys = ["fx_susdcnh", "DINIW", "hf_NQ", "hf_ES", "hf_HSI", "hf_CHA50CFD", "hf_GC", "hf_CL"]
+    cells = []
+    for k in order_keys:
+        it = ca_items.get(k)
+        if not it:
+            continue
+        chg = float(it.get("chg_pct", 0.0))
+        c_col = "#34D399" if chg > 0 else ("#FB7185" if chg < 0 else "#94A3B8")
+        cells.append(
+            f'<div style="background:rgba(15,23,42,0.72);border:1px solid rgba(148,163,184,0.12);'
+            f'border-radius:8px;padding:8px 10px;">'
+            f'<div style="font-size:0.70rem;color:#94A3B8;">{it["name"]}</div>'
+            f'<div class="qs-mono" style="font-size:0.94rem;font-weight:700;color:#F8FAFC;margin-top:2px;">{it["price"]}</div>'
+            f'<div class="qs-mono" style="font-size:0.74rem;font-weight:600;color:{c_col};">{chg:+.2f}%</div>'
+            f'</div>'
+        )
+    if cells:
+        st.markdown(
+            f'<div style="display:grid;grid-template-columns:repeat({len(cells)},1fr);gap:8px;margin:10px 0 6px 0;">'
+            + "".join(cells)
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+    for ca_alert in ca_pulse.get("resonance_alerts") or []:
+        st.warning(ca_alert)
 
 # ==================== 第二屏：我想做什么？直接点按钮直达 ====================
 render_section_title("", "你想做什么？直接点下面进入", "QUICK START")
@@ -230,7 +260,19 @@ with q4:
     st.page_link("pages/2_Strategy_Lab.py", label="策略历史回测 →", use_container_width=True)
     st.page_link("pages/3_Portfolio_Cockpit.py", label="账户风险压力测试 →", use_container_width=True)
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_cross_asset_pulse() -> dict:
+    try:
+        import quant_studio.data.cn_free_feeds as _cn_mod
+
+        if not hasattr(_cn_mod, "fetch_cross_asset_pulse"):
+            _cn_mod = importlib.reload(_cn_mod)
+        return _cn_mod.fetch_cross_asset_pulse(timeout=4)
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=60, show_spinner=False)
 def _cached_live_geo_radar() -> dict:
     """每 2 分钟自动准实时直拉金十快讯 + US 非农/特朗普/黑天鹅专线（不阻塞等待 FRED，~1 秒完成）。"""
     try:
@@ -248,10 +290,13 @@ def _cached_live_geo_radar() -> dict:
 
 
 # ==================== 第三屏：全球宏观（非农/美联储）× 特朗普政策 × 黑天鹅准实时监听 ====================
-render_section_title("", "准实时风控雷达：金十快讯 · 非农/美联储 · 特朗普政策 · 黑天鹅监听", "LIVE · 2MIN AUTO")
+render_section_title("", "准实时风控雷达：金十 × 新浪7×24 × 美国两党/X舆情 × 跨资产黑天鹅", "LIVE · 60S AUTO")
 r_btn_col, r_info_col = st.columns([0.28, 0.72])
-if r_btn_col.button("立即强刷金十与美国快讯", key="btn_refresh_geo_radar"):
+if r_btn_col.button("立即强刷全部实时源", key="btn_refresh_geo_radar"):
     _cached_live_geo_radar.clear()
+    _cached_cross_asset_pulse.clear()
+    _cached_sina_indices.clear()
+    _cached_hk_southbound.clear()
 
 active_radar = _cached_live_geo_radar() or radar_snap
 
