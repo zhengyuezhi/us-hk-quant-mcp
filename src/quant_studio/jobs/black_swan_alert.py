@@ -48,6 +48,27 @@ def main() -> None:
         direction = "巨额净流入" if val > 0 else "巨额净流出"
         triggers.append(f"港股通南向资金今日{direction} {val:+.2f} 亿元（沪 {sb['sh2hk_net_buy_yi']:+.1f}亿 / 深 {sb['sz2hk_net_buy_yi']:+.1f}亿）")
 
+    # 4. 顺手巡检 Render MCP 容器存活、内存 (512MB红线>=80%) 与 CPU 负载告警
+    render_health_url = os.getenv("RENDER_HEALTH_URL", "https://us-hk-quant-mcp.onrender.com/health").strip()
+    if render_health_url:
+        try:
+            import requests
+
+            r_h = requests.get(render_health_url, timeout=8)
+            if r_h.status_code != 200:
+                triggers.append(f"🔥 Render MCP 服务健康检查异常（HTTP {r_h.status_code}），请检查服务状态！")
+            else:
+                hd = r_h.json()
+                mem_pct = float(hd.get("mem_pct") or 0.0)
+                rss_mb = float(hd.get("rss_mb") or 0.0)
+                cpu_load = float(hd.get("cpu_load_1m") or 0.0)
+                if mem_pct >= 80.0:
+                    triggers.append(f"🔥 Render MCP 内存告警：当前 {rss_mb:.1f} MB / 512 MB（{mem_pct:.1f}%），临近 OOM 上限！")
+                if cpu_load >= 1.5:
+                    triggers.append(f"🔥 Render MCP CPU 负载过高：1分钟负载 {cpu_load:.2f}，响应可能变慢！")
+        except Exception as exc:
+            triggers.append(f"🔥 Render MCP 服务无法连接/超时（{str(exc)[:60]}），可能正在重启或异常！")
+
     # 检查最新实时快讯中是否命中 Tier-0 立即推送关键词
     tier0_news = []
     for bucket in (rep.black_swan_alerts, rep.macro_event_alerts, rep.trump_policy_alerts):
