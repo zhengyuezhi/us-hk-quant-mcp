@@ -55,7 +55,40 @@ register_institutional_v2_tools(mcp)
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(request):
-    return JSONResponse({"status": "ok", "version": "2.0.0"})
+    rss_mb = 0.0
+    try:
+        # Linux 容器精确读取当前进程物理内存 VmRSS (kB)
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    rss_mb = round(float(line.split()[1]) / 1024.0, 1)
+                    break
+    except Exception:
+        try:
+            import resource, sys
+            r_max = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            rss_mb = round(r_max / (1024.0 * 1024.0) if sys.platform == "darwin" else r_max / 1024.0, 1)
+        except Exception:
+            rss_mb = 0.0
+
+    load_1m = 0.0
+    try:
+        load_1m = round(float(os.getloadavg()[0]), 2)
+    except Exception:
+        load_1m = 0.0
+
+    mem_limit_mb = float(os.environ.get("RENDER_MEM_LIMIT_MB", "512"))
+    mem_pct = round((rss_mb / mem_limit_mb) * 100.0, 1) if mem_limit_mb > 0 else 0.0
+    return JSONResponse(
+        {
+            "status": "ok",
+            "version": "2.5.0",
+            "rss_mb": rss_mb,
+            "mem_limit_mb": mem_limit_mb,
+            "mem_pct": mem_pct,
+            "cpu_load_1m": load_1m,
+        }
+    )
 
 
 # ==================== 原有 12 个核心工具（完整保留，兼容旧版 Muse 指令） ====================
