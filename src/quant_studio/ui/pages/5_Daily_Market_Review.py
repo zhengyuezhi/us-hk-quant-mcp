@@ -170,7 +170,7 @@ render_page_header(
 
 bar_l, bar_r = st.columns([4.5, 1.1])
 bar_l.caption(f"🕒 快照更新时间：`{review.get('generated_at_utc', 'N/A')}` ｜ 配色标准：🟢 国际绿涨 / 🔴 国际红跌")
-if bar_r.button("🔄 刷新实时复盘", use_container_width=True):
+if bar_r.button("🔄 刷新实时复盘", width="stretch"):
     st.session_state["_force_refresh_review"] = True
     st.rerun()
 
@@ -224,7 +224,7 @@ with r1_r:
             x=0.5, y=0.5, showarrow=False, font=dict(size=15, color="#F8FAFC"),
         )
         donut.update_layout(showlegend=False, margin=dict(l=4, r=4, t=10, b=4))
-        st.plotly_chart(style_terminal_chart(donut, height=175), use_container_width=True)
+        st.plotly_chart(style_terminal_chart(donut, height=175), width="stretch")
     with ic3:
         st.markdown(
             f"""
@@ -257,7 +257,7 @@ with c_sec:
             for t in review.get("theme_cards", [])
         ]
     )
-    st.dataframe(sec_df, use_container_width=True, hide_index=True)
+    st.dataframe(sec_df, width="stretch", hide_index=True)
 
 with c_up:
     st.markdown('<div class="rv-card-title" style="color:#34D399;">🟢 强势领涨 TOP 5</div>', unsafe_allow_html=True)
@@ -267,7 +267,7 @@ with c_up:
             for r in review.get("top_gainers", [])
         ]
     )
-    st.dataframe(up_df, use_container_width=True, hide_index=True)
+    st.dataframe(up_df, width="stretch", hide_index=True)
 
 with c_dn:
     st.markdown('<div class="rv-card-title" style="color:#FB7185;">🔴 弱势领跌 TOP 5</div>', unsafe_allow_html=True)
@@ -277,7 +277,7 @@ with c_dn:
             for r in review.get("top_losers", [])
         ]
     )
-    st.dataframe(dn_df, use_container_width=True, hide_index=True)
+    st.dataframe(dn_df, width="stretch", hide_index=True)
 
 # ==================== ROW 3: 4. 主线 / 次主线 / 观察 / 风险方向 4 宫格 ====================
 st.markdown('<div class="rv-card-title" style="margin-top:8px;">4. 主线 / 次主线 / 观察 / 风险方向轮动裁定</div>', unsafe_allow_html=True)
