@@ -37,10 +37,10 @@ try:
 except Exception:
     fetch_jin10_macro_flash = None  # type: ignore
 
-st.set_page_config(page_title="Quant Studio Pro · Institutional Desk", page_icon="◆", layout="wide")
+st.set_page_config(page_title="Quant Studio Pro · 美港股投研主页", page_icon="◆", layout="wide")
 inject_terminal_theme()
 
-# 强门禁校验：放在数据拉取之前，未通过密码直接拦截
+# 强门禁校验：未通过口令直接拦截
 render_admin_gate(sidebar_key="home_admin_pwd", require_login=True)
 
 
@@ -83,7 +83,7 @@ def _load_active_price_alerts() -> list[dict]:
         return []
 
 
-# ==================== 1. 毫秒级首屏：直读 data-snapshots 预计算快照（零阻塞） ====================
+# ==================== 毫秒级直读云端快照（零阻塞、零专业术语压迫感） ====================
 inst_snap = load_json_snapshot("institutional_snapshot.json") or {}
 rev_snap = load_json_snapshot("daily_market_review.json") or {}
 rd = ForwardPaperTracker().evaluate_readiness()
@@ -91,142 +91,169 @@ rd = ForwardPaperTracker().evaluate_readiness()
 cm = inst_snap.get("combined_metrics") or {}
 bm = inst_snap.get("combined_benchmark_metrics") or {}
 tw = inst_snap.get("combined_target_weights_pct") or {}
-regime_title = rev_snap.get("regime_title") or "INSTITUTIONAL DESK"
 breadth = rev_snap.get("breadth") or {}
 up_ratio = float(breadth.get("up_ratio_pct", 50.0)) if breadth else 50.0
+updated_at = rev_snap.get("generated_at_utc") or inst_snap.get("generated_at_utc") or "自动同步中"
 
-badge_lvl = "green" if up_ratio >= 58 else ("amber" if up_ratio >= 40 else "red")
+# 用大白话翻译市场天气与建议总仓位
+if up_ratio >= 58.0:
+    weather_tag = "偏暖 · 可分批买"
+    weather_headline = "大盘环境偏暖：可以按计划分批买，总仓位建议控制在 70% ~ 80% 以内"
+    weather_color = "#10B981"
+    weather_bg = "rgba(16, 185, 129, 0.10)"
+    badge_lvl = "green"
+elif up_ratio >= 40.0:
+    weather_tag = "震荡 · 别追高"
+    weather_headline = "大盘震荡分化：只低吸不追高，总仓位建议控制在 50% ~ 60% 以内"
+    weather_color = "#F59E0B"
+    weather_bg = "rgba(245, 158, 11, 0.10)"
+    badge_lvl = "amber"
+else:
+    weather_tag = "偏冷 · 多看少动"
+    weather_headline = "大盘偏弱防守：管住手保本金，少开新仓，总仓位建议压在 30% ~ 40% 以内"
+    weather_color = "#F43F5E"
+    weather_bg = "rgba(244, 63, 94, 0.10)"
+    badge_lvl = "red"
+
 render_page_header(
-    title="US-HK Quant Studio Pro · 机构投研指挥舱",
-    subtitle="60/40 双因子 HERC 防抱团轮动 × 三重障碍策略预测 × 盘后正式复盘 × 模拟盘 OMS 准入",
-    badge_text=f"{regime_title} · SNAPSHOT {inst_snap.get('generated_at_utc', 'LIVE')}",
+    title="美港股智能投研主页 · Quant Studio",
+    subtitle=f"每天自动刷新 4 次（最近更新：{updated_at}）· 10 秒看懂今天能不能买、重点看哪几只、怎么操作",
+    badge_text=f"今日天气：{weather_tag}",
     badge_level=badge_lvl,
 )
 
-st.caption(f"MARKET SESSION  |  {MarketCalendar.format_dual_session_banner()}")
+# ==================== 第一屏：今天大盘能买吗？ ====================
+summary_line = rev_snap.get("one_line_summary") or "当前市场数据已同步，可先查看下方三大指数涨跌与精选关注清单。"
+st.markdown(
+    f"""
+    <div style="background:{weather_bg};border:1px solid {weather_color}55;border-left:4px solid {weather_color};
+                border-radius:12px;padding:16px 20px;margin-bottom:16px;">
+        <div style="font-size:0.74rem;font-weight:700;color:{weather_color};letter-spacing:0.8px;text-transform:uppercase;">
+            TODAY'S ACTION · 今天大盘能不能买？
+        </div>
+        <div style="font-size:1.15rem;font-weight:700;color:#F8FAFC;margin-top:5px;">
+            {weather_headline}
+        </div>
+        <div style="font-size:0.88rem;color:#CBD5E1;margin-top:6px;line-height:1.55;">
+            {summary_line}
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
-# 核心 5 联机构级 KPI（毫秒级直出）
-k1, k2, k3, k4, k5 = st.columns(5)
-k1.metric("60/40 策略年化", f"{cm.get('cagr_pct', 0):+.2f}%", f"基准 {bm.get('cagr_pct', 0):+.2f}%")
-k2.metric("夏普比率 (Sharpe)", f"{cm.get('sharpe', 0):.2f}", f"基准 {bm.get('sharpe', 0):.2f}")
-k3.metric("信息比率 (IR)", f"{cm.get('information_ratio', 0):.2f}", f"超额 {cm.get('active_return_ann_pct', 0):+.2f}%")
-k4.metric("市场上涨广度", f"{up_ratio:.1f}%", regime_title)
-k5.metric("Tier-2 模拟盘进度", f"{rd.trading_days_tracked}/{rd.required_trading_days} 天", f"{rd.progress_pct:.0f}%")
+# 三大宽基指数一眼看懂
+idx_items = rev_snap.get("indices") or []
+if idx_items:
+    ic = st.columns(len(idx_items) + 1)
+    for col, item in zip(ic, idx_items):
+        chg = float(item.get("chg_1d_pct", 0.0))
+        col.metric(item.get("name", item.get("ticker", "")), f"{item.get('last_price', 0):,.2f}", f"今日 {chg:+.2f}%")
+    ic[-1].metric("核心股上涨比例", f"{up_ratio:.0f}%", "超过 55% 才算偏强")
 
-if rev_snap.get("one_line_summary"):
-    st.info(f"**今日盘面总收口** — {rev_snap['one_line_summary']}")
+# ==================== 第二屏：我想做什么？直接点按钮直达 ====================
+render_section_title("", "你想做什么？直接点下面进入", "QUICK START")
 
-# 2. 双栏 Bento 核心区：左侧 60/40 精选配置矩阵，右侧宽基指数与工作台快捷入口
-left_col, right_col = st.columns([1.35, 1.0])
+q1, q2, q3, q4 = st.columns(4)
+with q1:
+    st.markdown(
+        '<div class="qs-nav-card" style="border-color:rgba(56,189,248,0.40);margin-bottom:8px;">'
+        '<h4>1. 查一只股票能不能买</h4>'
+        '<p>输入股票代码和本金，直接告诉你<b>能不能买、买几股、最多亏多少、什么价卖出</b>，还能批量查你手里的持仓。</p>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    st.page_link("pages/4_Institutional_Alpha_Lab.py", label="去查股算仓 / 持仓巡检 →", use_container_width=True)
 
-with left_col:
-    render_section_title("", "今日 60/40 防抱团配置清单", "INSTANT ALLOCATION")
-    if tw:
-        matrix_rows = [
-            {"ticker": tk, "name": get_ticker_name(tk), "weight": w}
-            for tk, w in list(tw.items())[:8]
-        ]
-        render_buy_list_matrix(matrix_rows)
-    else:
-        st.caption("正在等待云端首次预计算快照写入 data-snapshots 分支。")
+with q2:
+    st.markdown(
+        '<div class="qs-nav-card" style="margin-bottom:8px;">'
+        '<h4>2. 看今天收盘复盘</h4>'
+        '<p>30 秒看懂今天美港股<b>谁涨谁跌、资金在炒哪个板块、明天重点盯什么</b>，不用自己翻几十条新闻。</p>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    st.page_link("pages/5_Daily_Market_Review.py", label="去看每日收盘复盘 →", use_container_width=True)
 
-with right_col:
-    render_section_title("", "核心宽基实时快照", "INDEX PULSE")
-    idx_items = rev_snap.get("indices") or []
-    if idx_items:
-        ic = st.columns(len(idx_items))
-        for col, item in zip(ic, idx_items):
-            chg = float(item.get("chg_1d_pct", 0.0))
-            col.metric(item.get("name", item.get("ticker", "")), f"{item.get('last_price', 0):,.2f}", f"{chg:+.2f}%")
+with q3:
+    st.markdown(
+        '<div class="qs-nav-card" style="margin-bottom:8px;">'
+        '<h4>3. 看 K 线买点 & 设提醒</h4>'
+        '<p>在 K 线图上自动画出<b>买点区、止损线、止盈目标</b>，还能一键订阅飞书到价提醒，到了买点自动喊你。</p>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    st.page_link("pages/1_Alpha_Terminal.py", label="去看 K 线买点与盯盘 →", use_container_width=True)
 
-    render_section_title("", "机构工作台导航", "WORKBENCHES")
-    nav_items = [
-        ("Institutional Alpha Lab", "小白 4 问算仓 · 杠杆 ETF 防呆 · 持仓批量巡检 · 树状 HERC · OMS 准入台"),
-        ("Daily Market Review", "美港股每日正式收复盘一图流：市场广度、板块资金主线、次日证伪预警"),
-        ("Alpha Terminal / Strategy Lab", "单票融合交易执行单、K 线买卖点画线、Walk-Forward 防过拟合寻优"),
+with q4:
+    st.markdown(
+        '<div class="qs-nav-card" style="margin-bottom:8px;">'
+        '<h4>4. 进阶：回测与风险体检</h4>'
+        '<p>想验证某个策略过去几年赚不赚钱，或者测一下你整个账户遇到暴跌会亏多少时，点这里进入。</p>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    st.page_link("pages/2_Strategy_Lab.py", label="策略历史回测 →", use_container_width=True)
+    st.page_link("pages/3_Portfolio_Cockpit.py", label="账户风险压力测试 →", use_container_width=True)
+
+# ==================== 第三屏：今天重点看哪几只股票？ ====================
+render_section_title("", "今日精选关注清单（美股 60% + 港股 40% · 自动防抱团）", "TODAY'S WATCHLIST")
+st.caption(
+    "系统每天自动从美港股优质蓝筹中筛出趋势较强、且不会全都挤在同一板块的候选股（单只上限 15% 防踩雷）。"
+    "想看其中某只今天具体买几股、什么价买、跌到哪止损，点上方「去查股算仓」即可。"
+)
+if tw:
+    matrix_rows = [
+        {"ticker": tk, "name": get_ticker_name(tk), "weight": w}
+        for tk, w in list(tw.items())[:8]
     ]
-    for title_txt, desc_txt in nav_items:
-        st.markdown(
-            f'<div class="qs-nav-card" style="margin-bottom:10px;"><h4>{title_txt}</h4><p>{desc_txt}</p></div>',
-            unsafe_allow_html=True,
-        )
+    render_buy_list_matrix(matrix_rows)
+else:
+    st.caption("正在等待云端快照同步。")
 
-# ==================== 3. 按需加载：深度实时宏观温度计 & 3年无前视 HMM 状态机 ====================
-st.divider()
-render_section_title("", "深度实时宏观温度计 & 3 年无前视 HMM 状态机（按需加载，不阻塞首屏）", "ON-DEMAND LIVE MACRO")
+# ==================== 底部折叠区：专业量化指标与实时宏观（不干扰小白阅读） ====================
+with st.expander("专业量化指标与实时宏观数据（进阶用户展开查看）", expanded=False):
+    st.caption(f"当前市场时段：{MarketCalendar.format_dual_session_banner()}")
+    p1, p2, p3, p4 = st.columns(4)
+    p1.metric("60/40 策略年化", f"{cm.get('cagr_pct', 0):+.2f}%", f"基准 {bm.get('cagr_pct', 0):+.2f}%")
+    p2.metric("夏普比率 (Sharpe)", f"{cm.get('sharpe', 0):.2f}", f"基准 {bm.get('sharpe', 0):.2f}")
+    p3.metric("信息比率 (IR)", f"{cm.get('information_ratio', 0):.2f}", f"超额 {cm.get('active_return_ann_pct', 0):+.2f}%")
+    p4.metric("前向模拟盘打卡", f"{rd.trading_days_tracked}/{rd.required_trading_days} 天", f"{rd.progress_pct:.0f}%")
 
-if st.button("加载实时宏观温度计、3 年 HMM 概率演化与金十快讯", type="primary"):
-    st.session_state["_home_load_live_macro"] = True
+    if st.button("加载实时宏观温度计、3 年 HMM 概率演化与金十快讯"):
+        st.session_state["_home_load_live_macro"] = True
 
-if st.session_state.get("_home_load_live_macro", False):
-    with st.spinner("正在拉取实时宏观指标、拟合 SPY/HSI 无前视 HMM 状态机..."):
-        regime = cached_market_regime()
-        geo = cached_geo_report()
-        hmm_spy, hmm_hsi = None, None
-        try:
-            hmm_spy = cached_hmm_regime("SPY", period="3y")
-        except Exception:
-            pass
-        try:
-            hmm_hsi = cached_hmm_regime("^HSI", period="3y")
-        except Exception:
-            pass
+    if st.session_state.get("_home_load_live_macro", False):
+        with st.spinner("正在拉取实时宏观指标、拟合 SPY/HSI 无前视 HMM 状态机..."):
+            regime = cached_market_regime()
+            geo = cached_geo_report()
+            hmm_spy, hmm_hsi = None, None
+            try:
+                hmm_spy = cached_hmm_regime("SPY", period="3y")
+            except Exception:
+                pass
+            try:
+                hmm_hsi = cached_hmm_regime("^HSI", period="3y")
+            except Exception:
+                pass
 
-    hmm_mults = [x.position_multiplier for x in (hmm_spy, hmm_hsi) if x is not None]
-    hmm_avg_mult = float(sum(hmm_mults) / len(hmm_mults)) if hmm_mults else regime.position_multiplier
-    core_mult = 0.55 * regime.position_multiplier + 0.45 * hmm_avg_mult
-    final_mult = round(max(0.25, min(1.0, core_mult * geo.position_haircut)), 2)
+        render_system_health_bar(macro_snapshot_path="data/macro_snapshot.json")
+        r1, r2, r3, r4 = st.columns(4)
+        r1.metric("VIX 恐慌指数", f"{regime.vix_level}" if regime.vix_level is not None else "N/A", regime.regime)
+        r2.metric("HMM 状态 (SPY)", f"{hmm_spy.current_state if hmm_spy else 'N/A'}", f"HSI: {hmm_hsi.current_state}" if hmm_hsi else None)
+        if regime.macro:
+            r3.metric("10Y 美债利率", f"{regime.macro.us10y_yield_pct}%" if regime.macro.us10y_yield_pct is not None else "N/A")
+        else:
+            r3.metric("10Y 美债利率", "N/A")
+        r4.metric("政策不确定性 (EPU)", f"{geo.us_epu_30d_avg}" if geo.us_epu_30d_avg is not None else "N/A", geo.risk_level)
 
-    render_system_health_bar(macro_snapshot_path="data/macro_snapshot.json")
+        flashes = _cached_jin10_flashes(limit=8)
+        if flashes:
+            st.markdown("**实时宏观快讯（金十）**")
+            for item in flashes[:5]:
+                t_str = str(item["time"])[-8:] if item["time"] else ""
+                st.markdown(f"- `{t_str}` {item['content']}")
 
-    r1, r2, r3, r4, r5 = st.columns(5)
-    r1.metric("融合总仓位上限", f"{int(final_mult * 100)}%", f"规则 {int(regime.position_multiplier * 100)}% / HMM {int(hmm_avg_mult * 100)}%")
-    r2.metric("HMM 主导状态 (SPY)", f"{hmm_spy.current_state if hmm_spy else 'N/A'}", f"HSI: {hmm_hsi.current_state}" if hmm_hsi else None)
-    r3.metric("VIX 恐慌指数", f"{regime.vix_level}" if regime.vix_level is not None else "N/A", regime.regime)
-    if regime.macro:
-        m = regime.macro
-        r4.metric(
-            "10Y 美债 / 信用利差",
-            f"{m.us10y_yield_pct}%" if m.us10y_yield_pct is not None else "N/A",
-            f"HY利差 {m.hy_credit_spread_pct}%" if m.hy_credit_spread_pct is not None else None,
-            delta_color="inverse",
-        )
-    else:
-        r4.metric("10Y 美债 / 信用利差", "N/A", "数据暂不可用")
-    r5.metric("政策不确定性 (EPU)", f"{geo.us_epu_30d_avg}" if geo.us_epu_30d_avg is not None else "N/A", geo.risk_level, delta_color="inverse")
-
-    flashes = _cached_jin10_flashes(limit=8)
-    alert_rows = _load_active_price_alerts()
-    f_col, a_col = st.columns([1.25, 1.0])
-    with f_col:
-        with st.expander(f"实时宏观快讯（金十 · {len(flashes)} 条）", expanded=False):
-            if flashes:
-                for item in flashes:
-                    t_str = str(item["time"])[-8:] if item["time"] else ""
-                    st.markdown(f"`{t_str}` {item['content']}")
-            else:
-                st.caption("当前暂无可用宏观快讯。")
-    with a_col:
-        with st.expander(f"已订阅飞书到价盯盘（{len(alert_rows)} 只标的）", expanded=False):
-            if alert_rows:
-                st.dataframe(pd.DataFrame(alert_rows), use_container_width=True, hide_index=True)
-            else:
-                st.caption("暂无订阅标的。")
-
-    left, right = st.columns([1.05, 1.35])
-    with left:
-        idx_rows = [
-            {
-                "宽基指数": x.name,
-                "最新点位": x.last_price,
-                "年线 MA200": x.ma200,
-                "状态": "年线上方" if x.above_ma200 else ("年线下方" if x.above_ma200 is False else "未知"),
-                "20日涨跌": f"{x.change_20d_pct:+.2f}%" if x.change_20d_pct is not None else "N/A",
-            }
-            for x in regime.indices
-        ]
-        st.dataframe(pd.DataFrame(idx_rows), use_container_width=True, hide_index=True)
-    with right:
         if hmm_spy is not None:
             hdf = hmm_spy.history_df.tail(252)
             fig = go.Figure()
@@ -234,7 +261,7 @@ if st.session_state.get("_home_load_live_macro", False):
             fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_neutral"], stackgroup="one", name="震荡分化%", line=dict(color="#F59E0B", width=1)))
             fig.add_trace(go.Scatter(x=hdf.index, y=hdf["p_bear"], stackgroup="one", name="高波防御%", line=dict(color="#F43F5E", width=1)))
             fig.update_layout(title="SPY 无前视 HMM 状态概率演化（近 1 年）", yaxis_title="后验概率 (%)", yaxis=dict(range=[0, 100]))
-            st.plotly_chart(style_terminal_chart(fig, height=310), use_container_width=True)
+            st.plotly_chart(style_terminal_chart(fig, height=300), use_container_width=True)
 
 st.markdown("---")
 render_glossary_and_disclaimer()
