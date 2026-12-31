@@ -2,10 +2,11 @@ name: Daily Institutional Precompute (Render/Streamlit Zero-OOM Cache)
 
 on:
   schedule:
-    # 港股盘中 + 盘后每 2 小时刷新：北京时间 10:30 / 12:30 / 14:30 / 16:30
-    - cron: "30 2,4,6,8 * * 1-5"
-    # 美股盘中 + 盘后每 2 小时刷新：北京时间 22:30 / 00:30 / 02:30 / 05:30
-    - cron: "30 14,16,18,21 * * 1-5"
+    # 每日 3 个黄金决策节点刷新（兼顾时效与 Render Free 不频繁重建）：
+    # 06:15 BJT (美股盘后落稳) / 12:15 BJT (港股午休半日复盘) / 16:30 BJT (港股正式收盘)
+    - cron: "15 22 * * 1-5"
+    - cron: "15 4 * * 1-5"
+    - cron: "30 8 * * 1-5"
   workflow_dispatch:
 
 permissions:
