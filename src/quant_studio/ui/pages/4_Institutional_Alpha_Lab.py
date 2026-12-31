@@ -311,6 +311,36 @@ with tab_fc:
             ev_fig.update_layout(title="可解释证据归因（各因子对胜率的边际贡献 %）", xaxis_title="胜率边际影响 (%)")
             st.plotly_chart(style_terminal_chart(ev_fig, height=290), use_container_width=True)
 
+        # 个股事件日历与风险动态（财报日 · 除息日 · 解禁/减持/配股/回购监测）
+        try:
+            from quant_studio.data.stock_events import fetch_stock_event_calendar
+
+            ev_cal = fetch_stock_event_calendar(sym)
+            render_section_title("", f"个股事件日历与动态监测 · {format_ticker_label(sym)}", "EARNINGS · LOCKUP · NEWS")
+            ec1, ec2, ec3 = st.columns(3)
+            e_days = ev_cal.get("earnings_days")
+            ec1.metric(
+                "下次财报日",
+                ev_cal.get("earnings_date") or "暂未披露",
+                f"距今 {e_days} 天" if e_days is not None else "请交叉核对公告",
+            )
+            ec2.metric("下次除权除息日", ev_cal.get("ex_dividend_date") or "近期无除息")
+            ec3.metric(
+                "解禁/减持/配股风险扫描",
+                f"{len(ev_cal.get('risk_flags') or [])} 条预警",
+                "命中高风险公告" if ev_cal.get("risk_flags") else "未见近期异常",
+            )
+            for rf in ev_cal.get("risk_flags") or []:
+                st.warning(rf)
+            for pf in ev_cal.get("positive_flags") or []:
+                st.success(pf)
+            if ev_cal.get("recent_news"):
+                with st.expander(f"查看 {format_ticker_label(sym)} 最新事件与公告动态（{len(ev_cal['recent_news'])} 条）", expanded=False):
+                    for n in ev_cal["recent_news"]:
+                        st.markdown(f"- `{n.get('time', '')}` {n.get('title', '')}")
+        except Exception:
+            pass
+
     # 4. 小白高频刚需：「我的持仓批量巡检」
     st.divider()
     render_section_title("", "我的持仓批量巡检（浮盈亏 · 移动止损 · 互斥对冲检测）", "HOLDINGS PATROL")
