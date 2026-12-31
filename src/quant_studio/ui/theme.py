@@ -384,40 +384,30 @@ def render_buy_list_matrix(rows: list[dict]) -> None:
         bar_pct = min(100.0, max(4.0, (w / max_w) * 100.0))
         tier = '<span class="qs-tier-core">CORE · 核心重仓</span>' if w >= 10.0 else '<span class="qs-tier-sat">SATELLITE · 卫星配置</span>'
         tr_html.append(
-            f"""
-            <tr>
-                <td class="qs-mono" style="font-weight:700;color:#F8FAFC;">{tk}</td>
-                <td style="color:#CBD5E1;font-weight:500;">{name}</td>
-                <td>{mkt_pill}</td>
-                <td>
-                    <span class="qs-bar-track"><span class="qs-bar-fill" style="width:{bar_pct:.1f}%;"></span></span>
-                    <span class="qs-mono" style="font-weight:700;color:#F8FAFC;">{w:.2f}%</span>
-                </td>
-                <td>{tier}</td>
-            </tr>
-            """
+            f'<tr>'
+            f'<td class="qs-mono" style="font-weight:700;color:#F8FAFC;">{tk}</td>'
+            f'<td style="color:#CBD5E1;font-weight:500;">{name}</td>'
+            f'<td>{mkt_pill}</td>'
+            f'<td><span class="qs-bar-track"><span class="qs-bar-fill" style="width:{bar_pct:.1f}%;"></span></span>'
+            f'<span class="qs-mono" style="font-weight:700;color:#F8FAFC;">{w:.2f}%</span></td>'
+            f'<td>{tier}</td>'
+            f'</tr>'
         )
-    st.markdown(
-        f"""
-        <div class="qs-matrix-wrap">
-            <table class="qs-matrix-table">
-                <thead>
-                    <tr>
-                        <th>Ticker · 代码</th>
-                        <th>Company · 公司名称</th>
-                        <th>Market · 市场</th>
-                        <th>Target Weight · 建议仓位</th>
-                        <th>Allocation Tier · 仓位分级</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {''.join(tr_html)}
-                </tbody>
-            </table>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    html = (
+        '<div class="qs-matrix-wrap">'
+        '<table class="qs-matrix-table">'
+        '<thead><tr>'
+        '<th>Ticker · 代码</th>'
+        '<th>Company · 公司名称</th>'
+        '<th>Market · 市场</th>'
+        '<th>Target Weight · 建议仓位</th>'
+        '<th>Allocation Tier · 仓位分级</th>'
+        '</tr></thead>'
+        f'<tbody>{"".join(tr_html)}</tbody>'
+        '</table>'
+        '</div>'
     )
+    st.markdown(html, unsafe_allow_html=True)
 
 
 def render_quant_ticket_card(
