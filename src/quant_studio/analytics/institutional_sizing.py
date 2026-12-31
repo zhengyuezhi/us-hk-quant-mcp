@@ -158,12 +158,23 @@ def compute_psr_dsr(
 def fetch_upcoming_earnings_days(ticker: str) -> tuple[int | None, str | None]:
     """获取距离下次财报的天数（非交易日计自然日）与日期字符串。
 
-    说明：Yahoo 免费源对美股覆盖相对稳定，对部分港股常返回空值，缺失时请交叉核对港交所披露易。
+    说明：受全局 Yahoo Crumb 401 熔断保护；云端共享 IP 触发 401 时立即降级，避免反复刷屏拖慢响应。
     """
+    from quant_studio.data.yf_guard import is_crumb_error, is_yf_crumb_blocked, trip_yf_crumb_breaker
+
+    if is_yf_crumb_blocked():
+        return None, None
+
     today = datetime.now(tz=timezone.utc).date()
     try:
         tk = yf.Ticker(ticker)
-        cal = getattr(tk, "calendar", None)
+        cal = None
+        try:
+            cal = getattr(tk, "calendar", None)
+        except Exception as exc:
+            if is_crumb_error(exc):
+                trip_yf_crumb_breaker(900.0)
+                return None, None
         candidates: list = []
 
         if isinstance(cal, dict):
@@ -185,7 +196,17 @@ def fetch_upcoming_earnings_days(ticker: str) -> tuple[int | None, str | None]:
                 continue
 
         if not future_dates:
-            ed_df = tk.get_earnings_dates(limit=4)
+            from quant_studio.data.yf_guard import is_crumb_error, is_yf_crumb_blocked, trip_yf_crumb_breaker
+
+            if not is_yf_crumb_blocked():
+                try:
+                    ed_df = tk.get_earnings_dates(limit=4)
+                except Exception as exc:
+                    if is_crumb_error(exc):
+                        trip_yf_crumb_breaker(900.0)
+                    ed_df = None
+            else:
+                ed_df = None
             if ed_df is not None and not ed_df.empty:
                 for ts in ed_df.index:
                     try:
