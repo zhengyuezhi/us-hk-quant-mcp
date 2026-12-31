@@ -566,10 +566,16 @@ if should_render_detail:
     )
 
     # ==================== 置顶：一屏直白交易执行单 (Action Ticket) ====================
+    import importlib as _imp_u
+    import quant_studio.screener.universe as _u_mod
+
+    if not hasattr(_u_mod, "_fetch_sina_cn_name"):
+        _u_mod = _imp_u.reload(_u_mod)
+    _tk_label = _u_mod.format_ticker_label(ticket.ticker)
     with st.container(border=True):
         h_col, btn_col = st.columns([3.4, 1.2])
         src_tag = f"（已联动 {ticket.holding_source}）" if ticket.holding_source else ""
-        h_col.markdown(f"### 🎯 {ticket.ticker} · {horizon_label} · {ticket.mode}{src_tag}：{ticket.headline}")
+        h_col.markdown(f"### 🎯 {_tk_label} · {horizon_label} · {ticket.mode}{src_tag}：{ticket.headline}")
 
         existing_alert = get_alert(ticket.ticker)
         if existing_alert is None:
