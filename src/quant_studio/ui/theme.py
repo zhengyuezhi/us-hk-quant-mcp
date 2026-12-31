@@ -161,6 +161,95 @@ TERMINAL_CSS = """
     .qs-badge-red .qs-dot { background: #F43F5E; box-shadow: 0 0 8px #F43F5E; }
 
     /* 8. 导航卡片与执行票据卡片 */
+    .qs-matrix-wrap {
+        background: linear-gradient(160deg, rgba(13, 19, 33, 0.94) 0%, rgba(8, 12, 22, 0.98) 100%);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        border-radius: 12px;
+        overflow: hidden;
+        margin: 8px 0 18px 0;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.36);
+    }
+    .qs-matrix-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.85rem;
+    }
+    .qs-matrix-table th {
+        text-align: left;
+        padding: 11px 16px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.7px;
+        color: #64748B;
+        background: rgba(15, 23, 42, 0.85);
+        border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .qs-matrix-table td {
+        padding: 11px 16px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.07);
+        color: #E2E8F0;
+        vertical-align: middle;
+    }
+    .qs-matrix-table tr:last-child td { border-bottom: none; }
+    .qs-matrix-table tbody tr:hover { background: rgba(56, 189, 248, 0.06); }
+    .qs-pill-us {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.70rem;
+        font-weight: 600;
+        color: #38BDF8;
+        background: rgba(56, 189, 248, 0.12);
+        border: 1px solid rgba(56, 189, 248, 0.28);
+    }
+    .qs-pill-hk {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.70rem;
+        font-weight: 600;
+        color: #FBBF24;
+        background: rgba(245, 158, 11, 0.12);
+        border: 1px solid rgba(245, 158, 11, 0.28);
+    }
+    .qs-tier-core {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 6px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        color: #34D399;
+        background: rgba(16, 185, 129, 0.12);
+        border: 1px solid rgba(16, 185, 129, 0.28);
+    }
+    .qs-tier-sat {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 6px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        color: #94A3B8;
+        background: rgba(148, 163, 184, 0.10);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+    }
+    .qs-bar-track {
+        width: 110px;
+        height: 6px;
+        background: rgba(148, 163, 184, 0.14);
+        border-radius: 999px;
+        overflow: hidden;
+        display: inline-block;
+        vertical-align: middle;
+        margin-right: 10px;
+    }
+    .qs-bar-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #0EA5E9 0%, #34D399 100%);
+    }
     .qs-nav-card {
         background: linear-gradient(155deg, rgba(16, 22, 36, 0.85) 0%, rgba(11, 15, 25, 0.92) 100%);
         border: 1px solid rgba(148, 163, 184, 0.14);
@@ -272,8 +361,61 @@ def render_page_header(title: str, subtitle: str, badge_text: str = "", badge_le
 
 def render_section_title(icon: str, title: str, tag: str = "") -> None:
     tag_html = f'<span class="qs-section-tag">{tag}</span>' if tag else ""
+    prefix = f"{icon} " if icon else ""
     st.markdown(
-        f'<div class="qs-section-bar"><span class="qs-section-title">{icon} {title}</span>{tag_html}</div>',
+        f'<div class="qs-section-bar"><span class="qs-section-title">{prefix}{title}</span>{tag_html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_buy_list_matrix(rows: list[dict]) -> None:
+    """渲染华尔街机构级 60/40 精选配置矩阵（代码 + 中文名 + 美港徽章 + 权重进度条 + 角色分级）。"""
+    if not rows:
+        return
+    max_w = max((float(r.get("weight", 0.0)) for r in rows), default=15.0)
+    max_w = max(max_w, 15.0)
+    tr_html = []
+    for r in rows:
+        tk = str(r.get("ticker", ""))
+        name = str(r.get("name", tk))
+        is_hk = tk.endswith(".HK")
+        mkt_pill = '<span class="qs-pill-hk">HK · 港股</span>' if is_hk else '<span class="qs-pill-us">US · 美股</span>'
+        w = float(r.get("weight", 0.0))
+        bar_pct = min(100.0, max(4.0, (w / max_w) * 100.0))
+        tier = '<span class="qs-tier-core">CORE · 核心重仓</span>' if w >= 10.0 else '<span class="qs-tier-sat">SATELLITE · 卫星配置</span>'
+        tr_html.append(
+            f"""
+            <tr>
+                <td class="qs-mono" style="font-weight:700;color:#F8FAFC;">{tk}</td>
+                <td style="color:#CBD5E1;font-weight:500;">{name}</td>
+                <td>{mkt_pill}</td>
+                <td>
+                    <span class="qs-bar-track"><span class="qs-bar-fill" style="width:{bar_pct:.1f}%;"></span></span>
+                    <span class="qs-mono" style="font-weight:700;color:#F8FAFC;">{w:.2f}%</span>
+                </td>
+                <td>{tier}</td>
+            </tr>
+            """
+        )
+    st.markdown(
+        f"""
+        <div class="qs-matrix-wrap">
+            <table class="qs-matrix-table">
+                <thead>
+                    <tr>
+                        <th>Ticker · 代码</th>
+                        <th>Company · 公司名称</th>
+                        <th>Market · 市场</th>
+                        <th>Target Weight · 建议仓位</th>
+                        <th>Allocation Tier · 仓位分级</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {''.join(tr_html)}
+                </tbody>
+            </table>
+        </div>
+        """,
         unsafe_allow_html=True,
     )
 
