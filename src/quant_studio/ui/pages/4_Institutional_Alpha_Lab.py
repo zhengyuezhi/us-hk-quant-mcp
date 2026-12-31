@@ -16,7 +16,11 @@ from quant_studio.analytics.evidence_forecaster import (
 )
 from quant_studio.analytics.hrp import compute_hrp_weights, compute_vol_target_leverage
 from quant_studio.config.markets import get_market_rule, normalize_ticker
-from quant_studio.data.cache import MarketDataService
+import quant_studio.data.cache as _cache_mod
+
+if not hasattr(_cache_mod.MarketDataService, "get_snapshot"):
+    _cache_mod = importlib.reload(_cache_mod)
+MarketDataService = _cache_mod.MarketDataService
 from quant_studio.data.provider_registry import MarketDataProviderRouter
 from quant_studio.execution_oms import (
     ForwardPaperTracker,
@@ -128,6 +132,7 @@ with tab_fc:
     custom_tk = f2.text_input(
         "或输入任意代码",
         value=picked if picked != "（自定义输入）" else "NVDA",
+        key=f"alpha_custom_tk_{picked}",
         placeholder="如 NVDA / AAPL / 0700.HK",
     )
     raw_ticker = custom_tk.strip() or (picked if picked != "（自定义输入）" else "NVDA")
@@ -151,24 +156,31 @@ with tab_fc:
         sym = normalize_ticker(raw_ticker)
         rule = get_market_rule(sym)
         uni_name = "ALL_HK" if sym.endswith(".HK") else "ALL_US"
-        with st.spinner(f"正在加载 {uni_name} 截面池并拟合 {sym} 的无前视三重障碍预测模型..."):
-            ds = MarketDataService()
-            pool = dict(_load_universe_ohlcv(uni_name, period="3y"))
-            if sym not in pool:
-                df_sym = ds.get_ohlcv(sym, period="3y")
-                if df_sym is not None and len(df_sym) >= 160:
-                    pool[sym] = df_sym
-            bm_df = ds.get_ohlcv(rule.benchmark_symbol, period="3y")
+        with st.spinner(f"正在加载 {uni_name} 截面池并拟合 {format_ticker_label(sym)} 的无前视三重障碍预测模型..."):
+            try:
+                ds = MarketDataService()
+                pool = dict(_load_universe_ohlcv(uni_name, period="3y"))
+                if sym not in pool:
+                    df_sym = ds.get_ohlcv(sym, period="3y")
+                    if df_sym is not None and len(df_sym) >= 160:
+                        pool[sym] = df_sym
+                if sym not in pool:
+                    st.error(f"未能获取到 `{sym}` 足够的 3 年历史行情（需至少 160 个交易日），请检查代码是否正确。")
+                    st.stop()
+                bm_df = ds.get_ohlcv(rule.benchmark_symbol, period="3y")
 
-            fc = EvidenceBasedForecaster(horizon_days=horizon_d, tp_atr_mult=tp_atr, sl_atr_mult=sl_atr)
-            rep = fc.forecast_from_frames(sym, pool, bm_df, benchmark_symbol=rule.benchmark_symbol)
-            plan = compute_beginner_action_plan(
-                rep,
-                budget=user_budget,
-                max_loss_pct_of_budget=max_loss_pct,
-                already_holding=already_holding,
-                avg_cost=avg_cost if already_holding else None,
-            )
+                fc = EvidenceBasedForecaster(horizon_days=horizon_d, tp_atr_mult=tp_atr, sl_atr_mult=sl_atr)
+                rep = fc.forecast_from_frames(sym, pool, bm_df, benchmark_symbol=rule.benchmark_symbol)
+                plan = compute_beginner_action_plan(
+                    rep,
+                    budget=user_budget,
+                    max_loss_pct_of_budget=max_loss_pct,
+                    already_holding=already_holding,
+                    avg_cost=avg_cost if already_holding else None,
+                )
+            except Exception as exc:
+                st.error(f"诊断 `{sym}` 时发生异常：{exc}")
+                st.stop()
 
         # 黄金三段式输出（信息零重复）：1) 傻瓜算仓 4 KPI -> 2) 小白 4 问直答 -> 3) 仪表盘与价格锥图
         st.success(f"**{plan['headline']}** — {plan['coach_advice']}")
@@ -219,7 +231,14 @@ with tab_fc:
             cone = go.Figure()
             cone.add_trace(
                 go.Bar(
-                    x=["止损线 (-1.5ATR)", "Conformal P10", "当前价", "Conformal P50", "止盈线 (+2.0ATR)", "Conformal P90"],
+                    x=[
+                        f"止损线 (-{sl_atr:.2g}ATR)",
+                        "Conformal P10",
+                        "当前价",
+                        "Conformal P50",
+                        f"止盈线 (+{tp_atr:.2g}ATR)",
+                        "Conformal P90",
+                    ],
                     y=[rep.stop_loss_price, rep.p10_price, rep.last_price, rep.p50_price, rep.take_profit_price, rep.p90_price],
                     marker_color=["#F43F5E", "#FB7185", "#94A3B8", "#38BDF8", "#10B981", "#34D399"],
                     text=[
@@ -229,7 +248,7 @@ with tab_fc:
                     textposition="outside",
                 )
             )
-            cone.update_layout(title=f"{rep.ticker} 未来 {horizon_d} 日 Conformal 价格区间与策略防线", yaxis_title=rule.currency)
+            cone.update_layout(title=f"{format_ticker_label(rep.ticker)} 未来 {horizon_d} 日 Conformal 价格区间与策略防线", yaxis_title=rule.currency)
             st.plotly_chart(style_terminal_chart(cone, height=300), use_container_width=True)
 
         # 证据归因水平柱状图
@@ -303,7 +322,7 @@ with tab_alpha:
                 latest_scores = comp.loc[latest_dt].dropna().sort_values(ascending=False)
                 fig = go.Figure(
                     go.Bar(
-                        x=latest_scores.head(top_k).index.tolist(),
+                        x=[format_ticker_label(t) for t in latest_scores.head(top_k).index.tolist()],
                         y=latest_scores.head(top_k).values.round(3),
                         marker_color="#38BDF8",
                         text=[f"{v:+.2f}" for v in latest_scores.head(top_k).values],
@@ -325,16 +344,17 @@ with tab_herc:
     target_vol = st.slider("组合年化波动率目标 (%)", 8, 30, 16) / 100.0
 
     if st.button("对比 Dendrogram HERC vs Midpoint HRP", type="primary"):
-        tks = [x.strip() for x in tickers_txt.split(",") if x.strip()]
-        ds = MarketDataService()
-        close_map = {}
-        for tk in tks:
-            try:
-                df = ds.get_ohlcv(tk, period="2y")
-                if df is not None and len(df) >= 60:
-                    close_map[tk] = df["Close"]
-            except Exception:
-                continue
+        tks = [normalize_ticker(x.strip()) for x in tickers_txt.split(",") if x.strip()]
+        with st.spinner("正在拉取组合历史行情并计算 Dendrogram HERC 配权..."):
+            ds = MarketDataService()
+            close_map = {}
+            for tk in tks:
+                try:
+                    df = ds.get_ohlcv(tk, period="2y")
+                    if df is not None and len(df) >= 60:
+                        close_map[tk] = df["Close"]
+                except Exception:
+                    continue
 
         if len(close_map) < 3:
             st.error("至少需要 3 只有效标的。")
@@ -351,8 +371,22 @@ with tab_herc:
             k3.metric("有效标的数量", str(len(close_map)))
 
             bar = go.Figure()
-            bar.add_trace(go.Bar(name="Dendrogram HERC (%)", x=w_herc.index.tolist(), y=(w_herc * 100).round(2), marker_color="#38BDF8"))
-            bar.add_trace(go.Bar(name="Midpoint HRP (%)", x=w_mid.index.tolist(), y=(w_mid * 100).round(2), marker_color="#64748B"))
+            bar.add_trace(
+                go.Bar(
+                    name="Dendrogram HERC (%)",
+                    x=[format_ticker_label(t) for t in w_herc.index.tolist()],
+                    y=(w_herc * 100).round(2),
+                    marker_color="#38BDF8",
+                )
+            )
+            bar.add_trace(
+                go.Bar(
+                    name="Midpoint HRP (%)",
+                    x=[format_ticker_label(t) for t in w_mid.index.tolist()],
+                    y=(w_mid * 100).round(2),
+                    marker_color="#64748B",
+                )
+            )
             bar.update_layout(barmode="group", title="树状分叉 HERC vs 机械中点 HRP 权重对比", yaxis_title="权重 (%)")
             st.plotly_chart(style_terminal_chart(bar, height=340), use_container_width=True)
 
@@ -379,8 +413,32 @@ with tab_recon:
         act_df = st.data_editor(sample_act, num_rows="dynamic", use_container_width=True)
 
     if st.button("执行实盘滑点对账", type="primary"):
-        exp_recs = [ExecutionRecord(**row) for row in exp_df.dropna().to_dict(orient="records")]
-        act_recs = [ExecutionRecord(**row) for row in act_df.dropna().to_dict(orient="records")]
+        try:
+            exp_recs = [
+                ExecutionRecord(
+                    trade_date=str(row["trade_date"]),
+                    ticker=normalize_ticker(str(row["ticker"])),
+                    side=str(row["side"]).upper(),
+                    shares=int(float(row["shares"])),
+                    price=float(row["price"]),
+                    fees=float(row["fees"]),
+                )
+                for row in exp_df.dropna().to_dict(orient="records")
+            ]
+            act_recs = [
+                ExecutionRecord(
+                    trade_date=str(row["trade_date"]),
+                    ticker=normalize_ticker(str(row["ticker"])),
+                    side=str(row["side"]).upper(),
+                    shares=int(float(row["shares"])),
+                    price=float(row["price"]),
+                    fees=float(row["fees"]),
+                )
+                for row in act_df.dropna().to_dict(orient="records")
+            ]
+        except Exception as exc:
+            st.error(f"成交记录格式有误，请检查空行或数值列：{exc}")
+            st.stop()
         rep = reconcile_executions(exp_recs, act_recs)
         st.info(rep.verdict)
         m1, m2, m3 = st.columns(3)
@@ -420,25 +478,31 @@ with tab_oms:
         if not snap_p.exists():
             st.warning("尚未生成预计算快照 data/institutional_snapshot.json。")
         else:
-            snap_data = json.loads(snap_p.read_text(encoding="utf-8"))
-            tgt_w = snap_data.get("combined_target_weights_pct") or {}
-            gate = PreTradeRiskGate(OMSPreTradeRiskConfig(max_single_weight_pct=float(oms_max_w)))
-            broker = PaperBrokerAdapter(initial_cash=oms_cash, risk_gate=gate)
-            ds = MarketDataService()
-            px_map = {}
-            for tk in tgt_w:
-                try:
-                    s = ds.get_snapshot(tk)
-                    if s.current_price:
-                        px_map[tk] = float(s.current_price)
-                except Exception:
-                    continue
-            orders, warns = broker.generate_rebalance_orders(tgt_w, px_map)
-            fills = broker.submit_orders(orders, dry_run=oms_dry)
+            with st.spinner("正在拉取最新报价并执行事前硬风控校验..."):
+                snap_data = json.loads(snap_p.read_text(encoding="utf-8"))
+                tgt_w = snap_data.get("combined_target_weights_pct") or {}
+                gate = PreTradeRiskGate(OMSPreTradeRiskConfig(max_single_weight_pct=float(oms_max_w)))
+                broker = PaperBrokerAdapter(initial_cash=oms_cash, risk_gate=gate)
+                ds = MarketDataService()
+                px_map = {}
+                for tk in tgt_w:
+                    try:
+                        s = ds.get_snapshot(tk)
+                        if s.current_price and s.current_price > 0:
+                            px_map[tk] = float(s.current_price)
+                    except Exception:
+                        continue
+                orders, warns = broker.generate_rebalance_orders(tgt_w, px_map)
+                fills = broker.submit_orders(orders, dry_run=oms_dry)
             for w_msg in warns:
                 st.warning(w_msg)
             if orders:
-                st.dataframe(pd.DataFrame([o.__dict__ for o in orders]), use_container_width=True, hide_index=True)
+                order_rows = []
+                for o in orders:
+                    row = dict(o.__dict__)
+                    row["公司名称"] = get_ticker_name(o.ticker)
+                    order_rows.append(row)
+                st.dataframe(pd.DataFrame(order_rows), use_container_width=True, hide_index=True)
             else:
                 st.caption("当前持仓已接近目标权重，无需调仓。")
             if fills:
