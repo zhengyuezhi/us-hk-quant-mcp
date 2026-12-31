@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from quant_studio.data.cn_free_feeds import (
     fetch_cross_asset_pulse,
     fetch_jin10_macro_flash,
+    fetch_live_vix_analysis,
     fetch_sina_7x24_flash,
 )
 from quant_studio.data.macro_fred import _fetch_fred_series
@@ -171,7 +172,7 @@ def _fetch_live_radar_fast(*, force_refresh: bool = False) -> GeoPoliticalReport
 
     trump_alerts, macro_alerts, swan_alerts = _classify_headlines(raw_news)
 
-    # 跨资产真金白银共振验证（黄金/原油/纳指期货/汇率）
+    # 跨资产真金白银共振验证（黄金/原油/纳指期货/汇率）+ VIX 恐慌指数联动
     cross_boost = 0
     try:
         ca = fetch_cross_asset_pulse(timeout=4, force_refresh=force_refresh)
@@ -181,6 +182,23 @@ def _fetch_live_radar_fast(*, force_refresh: bool = False) -> GeoPoliticalReport
         for msg in ca.get("resonance_alerts") or []:
             if "黑天鹅" in msg or "冲击" in msg:
                 swan_alerts.insert(0, {"time": "实时", "title": msg, "source": "跨资产共振"})
+    except Exception:
+        pass
+
+    try:
+        vix_info = fetch_live_vix_analysis(force_refresh=force_refresh)
+        if vix_info:
+            sources.append(f"VIX({vix_info['vix']})")
+            if float(vix_info["vix"]) >= 25.0 or float(vix_info["chg_pct"]) >= 15.0:
+                cross_boost += 18
+                swan_alerts.insert(
+                    0,
+                    {
+                        "time": "实时",
+                        "title": f"⚠️ VIX 恐慌指数异动：{vix_info['vix']}（{vix_info['chg_pct']:+.2f}% · {vix_info['zone']}）— {vix_info['advice']}",
+                        "source": "VIX恐慌指数",
+                    },
+                )
     except Exception:
         pass
 
