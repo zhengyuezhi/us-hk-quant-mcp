@@ -155,15 +155,28 @@ def _cached_hk_southbound() -> dict | None:
         return None
 
 
-# 三大宽基指数 + 港股通南向资金实时净流入一眼看懂
-idx_items = rev_snap.get("indices") or []
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_sina_indices() -> list[dict]:
+    try:
+        import quant_studio.data.cn_free_feeds as _cn_mod
+
+        if not hasattr(_cn_mod, "fetch_sina_live_indices"):
+            _cn_mod = importlib.reload(_cn_mod)
+        return _cn_mod.fetch_sina_live_indices(timeout=4)
+    except Exception:
+        return []
+
+
+# 三大宽基指数（优先新浪秒级实时，离线回退快照）+ 港股通南向资金实时净流入一眼看懂
+idx_items = _cached_sina_indices() or (rev_snap.get("indices") or [])
 sb_flow = _cached_hk_southbound()
 if idx_items:
     extra_cols = 2 if sb_flow else 1
     ic = st.columns(len(idx_items) + extra_cols)
     for col, item in zip(ic, idx_items):
         chg = float(item.get("chg_1d_pct", 0.0))
-        col.metric(item.get("name", item.get("ticker", "")), f"{item.get('last_price', 0):,.2f}", f"今日 {chg:+.2f}%")
+        tag = "新浪实时" if item.get("source") == "sina_live" else "今日"
+        col.metric(item.get("name", item.get("ticker", "")), f"{item.get('last_price', 0):,.2f}", f"{tag} {chg:+.2f}%")
     if sb_flow:
         ic[len(idx_items)].metric(
             "港股通南向今日净流入",
