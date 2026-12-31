@@ -65,17 +65,21 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         return dict(cached[1])
 
     cn_name = get_ticker_name(sym)
-    earnings_days, earnings_date = fetch_upcoming_earnings_days(sym)
+    from quant_studio.analytics.evidence_forecaster import LEVERAGED_ETF_CATALOG
+
+    is_etf = sym in LEVERAGED_ETF_CATALOG or sym in {"SPY", "QQQ", "SOXX", "SMH", "FXI", "XBI", "2800.HK", "3033.HK"}
+    earnings_days, earnings_date = (None, None) if is_etf else fetch_upcoming_earnings_days(sym)
 
     ex_div_date: str | None = None
-    try:
-        cal = getattr(yf.Ticker(sym), "calendar", None)
-        if isinstance(cal, dict):
-            raw_ex = cal.get("Ex-Dividend Date")
-            if raw_ex is not None:
-                ex_div_date = str(pd.Timestamp(raw_ex).date())
-    except Exception:
-        pass
+    if not is_etf:
+        try:
+            cal = getattr(yf.Ticker(sym), "calendar", None)
+            if isinstance(cal, dict):
+                raw_ex = cal.get("Ex-Dividend Date")
+                if raw_ex is not None:
+                    ex_div_date = str(pd.Timestamp(raw_ex).date())
+        except Exception:
+            pass
 
     # 定向拉取个股动态（解禁/减持/配股/回购/财报）
     news_items: list[dict[str, str]] = []
