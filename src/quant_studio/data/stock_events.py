@@ -15,6 +15,7 @@ import yfinance as yf
 
 from quant_studio.analytics.institutional_sizing import fetch_upcoming_earnings_days
 from quant_studio.config.markets import normalize_ticker
+from quant_studio.data.yf_guard import is_crumb_error, is_yf_crumb_blocked, safe_yf_info, trip_yf_crumb_breaker
 from quant_studio.screener.universe import get_ticker_name
 
 logger = logging.getLogger(__name__)
@@ -188,15 +189,17 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
             tk_obj = None
 
         if tk_obj is not None:
-            # 1) 独立获取除权除息日（避免 calendar 404 中断后续 IPO 解禁日计算）
-            try:
-                cal = getattr(tk_obj, "calendar", None)
-                if isinstance(cal, dict):
-                    raw_ex = cal.get("Ex-Dividend Date")
-                    if raw_ex is not None:
-                        ex_div_date = str(pd.Timestamp(raw_ex).date())
-            except Exception:
-                pass
+            # 1) 独立获取除权除息日（受全局 Crumb 熔断保护，避免 401 刷屏或中断后续 IPO 解禁日计算）
+            if not is_yf_crumb_blocked():
+                try:
+                    cal = getattr(tk_obj, "calendar", None)
+                    if isinstance(cal, dict):
+                        raw_ex = cal.get("Ex-Dividend Date")
+                        if raw_ex is not None:
+                            ex_div_date = str(pd.Timestamp(raw_ex).date())
+                except Exception as exc:
+                    if is_crumb_error(exc):
+                        trip_yf_crumb_breaker(900.0)
 
             # 2) 独立获取上市首日：优先直连 Yahoo v8 chart meta.firstTradeDate（150ms、免版本差异与404），兜底 history_metadata / info
             first_trade_raw = None
@@ -220,12 +223,7 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
 
             info_d = None
             if first_trade_raw is None:
-                try:
-                    raw_info = getattr(tk_obj, "info", None)
-                    if isinstance(raw_info, dict):
-                        info_d = raw_info
-                except Exception:
-                    pass
+                info_d = safe_yf_info(tk_obj) or None
 
             lockup_info = _compute_ipo_lockup_info(sym, info_d, first_trade_raw=first_trade_raw)
 
