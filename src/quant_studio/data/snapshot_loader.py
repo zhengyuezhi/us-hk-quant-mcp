@@ -18,6 +18,21 @@ _DEFAULT_BRANCH = os.getenv("QS_SNAPSHOT_BRANCH", "data-snapshots").strip()
 _RAW_CACHE: dict[str, tuple[float, str]] = {}
 
 
+def _get_github_token() -> str:
+    tok = os.getenv("GITHUB_TOKEN", "").strip() or os.getenv("QS_GITHUB_TOKEN", "").strip()
+    if tok:
+        return tok
+    try:
+        import streamlit as st
+
+        tok = str(st.secrets.get("GITHUB_TOKEN", "") or st.secrets.get("QS_GITHUB_TOKEN", "")).strip()
+        if tok:
+            return tok
+    except Exception:
+        pass
+    return ""
+
+
 def _fetch_remote_text(filename: str, ttl_sec: int = 300) -> str | None:
     if os.getenv("QS_DISABLE_REMOTE_SNAPSHOTS", "").strip() in {"1", "true", "TRUE"}:
         return None
@@ -27,8 +42,12 @@ def _fetch_remote_text(filename: str, ttl_sec: int = 300) -> str | None:
         return cached[1]
 
     url = f"https://raw.githubusercontent.com/{_DEFAULT_REPO}/{_DEFAULT_BRANCH}/data/{filename}"
+    headers = {"Accept": "application/json, text/plain"}
+    tok = _get_github_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     try:
-        resp = requests.get(url, timeout=3.5, headers={"Accept": "application/json, text/plain"})
+        resp = requests.get(url, timeout=3.5, headers=headers)
         if resp.status_code == 200 and resp.text.strip():
             _RAW_CACHE[filename] = (now, resp.text)
             return resp.text
