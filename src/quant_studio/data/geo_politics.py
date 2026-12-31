@@ -19,7 +19,9 @@ _RSS_TTL_SEC = 600.0
 
 _TRUMP_POLICY_KW = (
     "特朗普", "川普", "关税", "白宫", "制裁", "贸易战", "芯片禁令", "出口管制",
+    "民主党", "共和党", "国会", "参议院", "众议院", "政府关门", "债务上限", "法案", "推特",
     "trump", "tariff", "tariffs", "white house", "sanction", "trade war", "export control", "truth social",
+    "democrat", "democrats", "senate", "congress", "shutdown", "debt ceiling", "bipartisan", "twitter", "x.com",
 )
 _MACRO_DATA_KW = (
     "非农", "失业率", "cpi", "pce", "通胀", "美联储", "鲍威尔", "降息", "加息", "美债", "fomc", "gdp",
@@ -137,11 +139,15 @@ def _fetch_live_radar_fast(*, force_refresh: bool = False) -> GeoPoliticalReport
     except Exception as exc:
         logger.debug("Jin10 fast feed error: %s", exc)
 
-    rss_trump = _fetch_google_news_rss("Trump tariff OR White House OR trade war OR sanctions", limit=10, timeout=4)
-    rss_macro = _fetch_google_news_rss("US nonfarm payrolls OR CPI OR Federal Reserve OR market crash", limit=10, timeout=4)
-    if rss_trump or rss_macro:
-        sources.append("US实时新闻/X舆情")
+    rss_trump = _fetch_google_news_rss("Trump OR White House OR tariff OR trade war OR sanctions", limit=8, timeout=4)
+    rss_dem = _fetch_google_news_rss("US Democrats OR Senate OR Congress OR debt ceiling OR China tech bill", limit=8, timeout=4)
+    rss_x = _fetch_google_news_rss("site:x.com Trump OR Fed OR tariff OR Democrats OR stock market", limit=6, timeout=4)
+    rss_macro = _fetch_google_news_rss("US nonfarm payrolls OR CPI OR Federal Reserve OR market crash", limit=8, timeout=4)
+    if rss_trump or rss_dem or rss_x or rss_macro:
+        sources.append("US两党/国会/X舆情专线")
         raw_news.extend(rss_trump)
+        raw_news.extend(rss_dem)
+        raw_news.extend(rss_x)
         raw_news.extend(rss_macro)
 
     trump_alerts, macro_alerts, swan_alerts = _classify_headlines(raw_news)
@@ -217,12 +223,16 @@ def _fetch_geo_cached(hour_key: str) -> GeoPoliticalReport:
     except Exception as exc:
         logger.debug("Jin10 feed error: %s", exc)
 
-    # 3. 实时美国政策/特朗普/非农/黑天鹅英文专线（Google News RSS，零 Key）
-    rss_trump = _fetch_google_news_rss("Trump tariff OR White House OR trade war OR sanctions", limit=10)
-    rss_macro = _fetch_google_news_rss("US nonfarm payrolls OR CPI OR Federal Reserve OR market crash", limit=10)
-    if rss_trump or rss_macro:
-        sources.append("US实时新闻/X舆情")
+    # 3. 实时美国政策/特朗普/民主党/国会/X舆情/非农/黑天鹅英文专线（Google News RSS，零 Key）
+    rss_trump = _fetch_google_news_rss("Trump OR White House OR tariff OR trade war OR sanctions", limit=8)
+    rss_dem = _fetch_google_news_rss("US Democrats OR Senate OR Congress OR debt ceiling OR China tech bill", limit=8)
+    rss_x = _fetch_google_news_rss("site:x.com Trump OR Fed OR tariff OR Democrats OR stock market", limit=6)
+    rss_macro = _fetch_google_news_rss("US nonfarm payrolls OR CPI OR Federal Reserve OR market crash", limit=8)
+    if rss_trump or rss_dem or rss_x or rss_macro:
+        sources.append("US两党/国会/X舆情专线")
         raw_news.extend(rss_trump)
+        raw_news.extend(rss_dem)
+        raw_news.extend(rss_x)
         raw_news.extend(rss_macro)
 
     trump_alerts, macro_alerts, swan_alerts = _classify_headlines(raw_news)
