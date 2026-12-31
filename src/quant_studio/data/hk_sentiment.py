@@ -14,8 +14,15 @@ logger = logging.getLogger(__name__)
 
 HKEX_SHORT_SELL_URL = "https://www.hkex.com.hk/eng/stat/smstat/ssturnover/ncms/MSHTMAIN.HTM"
 HKEX_SOUTHBOUND_HOLD_URL = "https://www3.hkexnews.hk/sdw/search/mutualmarket.aspx?t=hk"
+HKEX_STOCKLIST_URL = "https://www1.hkexnews.hk/ncms/script/eds/activestock_sehk_c.json"
+HKEX_TITLE_SEARCH_URL = (
+    "https://www1.hkexnews.hk/search/titleSearchServlet.do?"
+    "sortDir=0&sortByOptions=DateTime&category=0&market=SEHK&stockId={sid}"
+    "&documentType=-1&fromDate={from_date}&toDate={to_date}&title=&searchType=0"
+    "&t1code=-2&t2Gcode=-2&t2code=-2&rowRange={limit}&lang=C"
+)
 DEFAULT_CACHE_PATH = Path("data/hk_flow_cache.json")
-_HK_SENTIMENT_REV = 2
+_HK_SENTIMENT_REV = 3
 
 
 class HKSentimentSnapshot(BaseModel):
@@ -26,6 +33,7 @@ class HKSentimentSnapshot(BaseModel):
     southbound_hold_ratio_pct: float | None = None
     southbound_5d_chg_pct: float | None = None
     signal_note: str = "暂无最新港股筹码数据"
+    recent_announcements: list[dict[str, str]] = []
 
 
 def _hk_code_5digit(ticker: str) -> str:
@@ -171,6 +179,58 @@ def _get_hkex_southbound_cached(day_key: str) -> tuple[str | None, dict[str, dic
         return None, {}
 
 
+@lru_cache(maxsize=2)
+def _get_hkex_stockid_map(day_key: str) -> dict[str, int]:
+    """按交易日缓存港交所披露易全市场 16,000+ 港股代码 -> stockId 映射。"""
+    try:
+        req = urllib.request.Request(
+            HKEX_STOCKLIST_URL,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; QuantStudioPro/1.0)"},
+        )
+        raw = urllib.request.urlopen(req, timeout=10).read().decode("utf-8", errors="ignore")
+        rows = json.loads(raw)
+        return {
+            str(x.get("c", "")).zfill(5): int(x["i"])
+            for x in rows
+            if x.get("c") and x.get("i") is not None
+        }
+    except Exception as exc:
+        logger.debug("HKEX stocklist fetch failed: %s", exc)
+        return {}
+
+
+@lru_cache(maxsize=128)
+def fetch_hkex_announcements(code5: str, day_key: str, limit: int = 5) -> list[dict[str, str]]:
+    """直连港交所披露易官方公告接口，返回最新一手公告（标题、日期、官方 PDF 直链）。"""
+    sid = _get_hkex_stockid_map(day_key).get(code5)
+    if not sid:
+        return []
+    try:
+        now = datetime.now(tz=timezone.utc)
+        to_date = now.strftime("%Y%m%d")
+        from_date = f"{now.year - 1}{now.strftime('%m%d')}"
+        url = HKEX_TITLE_SEARCH_URL.format(sid=sid, from_date=from_date, to_date=to_date, limit=limit)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; QuantStudioPro/1.0)"})
+        payload = json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="ignore"))
+        raw_res = payload.get("result")
+        if not raw_res or raw_res == "null":
+            return []
+        items = json.loads(raw_res) if isinstance(raw_res, str) else raw_res
+        out: list[dict[str, str]] = []
+        for it in (items or [])[:limit]:
+            title = re.sub(r"\s+", " ", str(it.get("TITLE") or "")).strip()
+            dt = str(it.get("DATE_TIME") or "").strip()
+            link = str(it.get("FILE_LINK") or "").strip()
+            if link and link.startswith("/"):
+                link = f"https://www1.hkexnews.hk{link}"
+            if title:
+                out.append({"date": dt, "title": title, "url": link})
+        return out
+    except Exception as exc:
+        logger.debug("HKEX announcements fetch failed for %s: %s", code5, exc)
+        return []
+
+
 @lru_cache(maxsize=128)
 def _fetch_live_single_cached(sym: str, day_key: str) -> HKSentimentSnapshot:
     as_of_hkex, short_map = _get_hkex_short_sell_cached(day_key)
@@ -181,7 +241,9 @@ def _fetch_live_single_cached(sym: str, day_key: str) -> HKSentimentSnapshot:
     sb = dict(sb_map.get(code5, {}))
     if not sb:
         sb = fetch_eastmoney_southbound_single(code5)
-    return _build_snapshot(sym, as_of, ss, sb)
+    snap = _build_snapshot(sym, as_of, ss, sb)
+    snap.recent_announcements = fetch_hkex_announcements(code5, day_key, limit=5)
+    return snap
 
 
 def sync_hk_sentiment_cache(tickers: list[str], cache_path: Path = DEFAULT_CACHE_PATH) -> dict:
@@ -233,12 +295,16 @@ def load_hk_sentiment(
             item = (raw.get("items") or {}).get(sym)
             if item:
                 snap = HKSentimentSnapshot(**item)
-                if snap.southbound_hold_ratio_pct is None and live_fallback:
+                if live_fallback:
                     day_key = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
-                    _, sb_map = _get_hkex_southbound_cached(day_key)
-                    sb_live = sb_map.get(_hk_code_5digit(sym), {})
-                    if sb_live.get("southbound_hold_ratio_pct") is not None:
-                        snap.southbound_hold_ratio_pct = sb_live["southbound_hold_ratio_pct"]
+                    code5 = _hk_code_5digit(sym)
+                    if snap.southbound_hold_ratio_pct is None:
+                        _, sb_map = _get_hkex_southbound_cached(day_key)
+                        sb_live = sb_map.get(code5, {})
+                        if sb_live.get("southbound_hold_ratio_pct") is not None:
+                            snap.southbound_hold_ratio_pct = sb_live["southbound_hold_ratio_pct"]
+                    if not snap.recent_announcements:
+                        snap.recent_announcements = fetch_hkex_announcements(code5, day_key, limit=5)
                 return snap
         except Exception:
             pass
