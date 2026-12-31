@@ -662,11 +662,20 @@ def get_daily_market_review(use_precomputed_cache: bool = True) -> dict:
     )
 
     rev_path = _Path("data/daily_market_review.json")
-    if use_precomputed_cache and rev_path.exists():
+    if use_precomputed_cache:
         try:
-            return {"source": "precomputed_snapshot", **json.loads(rev_path.read_text(encoding="utf-8"))}
+            from quant_studio.data.snapshot_loader import load_json_snapshot
+
+            snap = load_json_snapshot("daily_market_review.json", local_path=rev_path)
+            if snap:
+                return {"source": "precomputed_snapshot", **snap}
         except Exception:
             pass
+        if rev_path.exists():
+            try:
+                return {"source": "precomputed_snapshot", **json.loads(rev_path.read_text(encoding="utf-8"))}
+            except Exception:
+                pass
 
     all_tks = list(dict.fromkeys(UniverseManager.resolve("ALL_US") + UniverseManager.resolve("ALL_HK")))
     ohlcv_map = {}
