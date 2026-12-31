@@ -622,6 +622,42 @@ if should_render_detail:
                 st.markdown(f"- {rule}")
 
     # ==================== 分支渲染：极简直白模式 vs 专业投研模式 ====================
+    # 1 分钟准实时个股事件日历与暴雷/解禁监测（直白与专业双模式均可见）
+    try:
+        import importlib as _imp
+        import quant_studio.data.stock_events as _ev_mod
+
+        if not hasattr(_ev_mod, "_BLOWUP_CRITICAL_KW"):
+            _ev_mod = _imp.reload(_ev_mod)
+        ev_cal = _ev_mod.fetch_stock_event_calendar(f_rep.ticker)
+        crit_flags = ev_cal.get("critical_blowup_flags") or []
+        risk_flags = ev_cal.get("risk_flags") or []
+        e_days = ev_cal.get("earnings_days")
+        ec1, ec2, ec3 = st.columns(3)
+        ec1.metric(
+            "下次财报日",
+            ev_cal.get("earnings_date") or "暂未披露",
+            f"距今 {e_days} 天" if e_days is not None else "ETF或暂无披露",
+        )
+        ec2.metric("下次除权除息日", ev_cal.get("ex_dividend_date") or "近期无除息")
+        ec3.metric(
+            "暴雷 / 解禁 / 减持扫描",
+            f"{len(crit_flags)} 红牌 / {len(risk_flags)} 提醒",
+            "高危暴雷预警" if crit_flags else ("命中解禁/减持/配股" if risk_flags else "未见异常"),
+        )
+        for cf in crit_flags:
+            st.error(f"**重大暴雷熔断警报**：{cf}")
+        for rf in risk_flags:
+            st.warning(rf)
+        for pf in ev_cal.get("positive_flags") or []:
+            st.success(pf)
+        if ev_cal.get("recent_news"):
+            with st.expander(f"查看 {f_rep.ticker} 最新财报 / 解禁 / 暴雷动态（{len(ev_cal['recent_news'])} 条）", expanded=False):
+                for n in ev_cal["recent_news"]:
+                    st.markdown(f"- `{n.get('time', '')}` {n.get('title', '')}")
+    except Exception:
+        pass
+
     if view_mode == "⚡ 直白决策模式":
         fig_simple = _build_candlestick_fig(dir_rep, intra_iv, ticket=ticket, show_ticket_levels=True)
         st.plotly_chart(style_terminal_chart(fig_simple, height=460), width="stretch")
