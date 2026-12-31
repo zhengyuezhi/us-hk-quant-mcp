@@ -1,3 +1,4 @@
+import importlib
 import json
 from pathlib import Path
 
@@ -24,7 +25,13 @@ from quant_studio.execution_oms import (
     PreTradeRiskGate,
 )
 from quant_studio.portfolio.reconciliation import ExecutionRecord, reconcile_executions
-from quant_studio.screener.universe import UniverseManager, format_ticker_label, get_ticker_name
+import quant_studio.screener.universe as _universe_mod
+
+if not hasattr(_universe_mod, "format_ticker_label"):
+    _universe_mod = importlib.reload(_universe_mod)
+UniverseManager = _universe_mod.UniverseManager
+format_ticker_label = _universe_mod.format_ticker_label
+get_ticker_name = _universe_mod.get_ticker_name
 from quant_studio.ui.shared_cache import render_admin_gate
 from quant_studio.ui.theme import (
     inject_terminal_theme,
