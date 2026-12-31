@@ -38,7 +38,9 @@ jobs:
         run: python scripts/run_institutional_precompute.py
       - name: Optional Feishu daily brief push (when FEISHU_WEBHOOK_URL secret is set)
         env:
+          PYTHONPATH: src
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
         run: |
           if [ -n "$FEISHU_WEBHOOK_URL" ]; then
             python -m quant_studio.jobs.daily_feishu_brief || echo "Feishu push skipped with non-fatal error"
