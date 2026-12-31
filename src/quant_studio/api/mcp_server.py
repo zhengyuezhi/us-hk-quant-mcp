@@ -9,6 +9,11 @@ from starlette.responses import JSONResponse
 from quant_studio.analyzer.profiler import StockAnalyzer
 from quant_studio.analyzer.regime import MarketRegimeAnalyzer
 from quant_studio.analytics.directional_signal import DirectionalSignalEngine
+from quant_studio.analytics.cross_sectional_alpha import (
+    audit_subfactors_monotonicity,
+    run_market_split_dual_factor_rotation,
+)
+from quant_studio.analytics.evidence_forecaster import EvidenceBasedForecaster
 from quant_studio.analytics.factor_research import FactorResearchEngine
 from quant_studio.analytics.forecaster import FiveDayForecaster
 from quant_studio.analytics.fusion_engine import FusionSignalEngine
@@ -407,6 +412,282 @@ def calculate_position_size(
         "upcoming_earnings": {"days_left": earn_days, "date": earn_date},
         "notes": ticket.notes,
     }
+
+
+@mcp.tool()
+def run_institutional_dual_factor_rotation(
+    market: str = "BOTH",
+    w_mom120: float = 0.70,
+    w_lowvol60: float = 0.30,
+    top_k: int = 6,
+    keep_k: int = 12,
+    rebalance_days: int = 20,
+    oos_days: int = 500,
+    use_precomputed_cache: bool = True,
+) -> dict:
+    """
+    机构级美港分市场双因子截面轮动 + 树状分叉 HERC 配权（严格无前视 T+1 + 实盘费率）：
+    - market: "US"（美股核心+半导体池对标 SPY）| "HK"（恒科+港股红利池对标 HSI）| "BOTH"（60%美股 + 40%港股联合对标 60/40 基准）
+    - use_precomputed_cache=True 且使用默认参数时，优先秒读 GitHub Actions 离线预计算快照（保护 Render Free 512MB 内存不超时）。
+    - 返回最新目标持仓权重、基准相对超额收益/信息比率 IR/Jensen Alpha 及 4 因子截面 Rank IC 审计。
+    """
+    from dataclasses import asdict as _asdict
+    from pathlib import Path as _Path
+    from quant_studio.analytics.metrics import compute_performance_metrics
+    from quant_studio.analytics.oos_validator import _strip_tz_index
+
+    mkt_key = market.strip().upper()
+    if mkt_key not in ("US", "HK", "BOTH"):
+        raise ValueError("market 参数仅支持 'US'、'HK' 或 'BOTH'")
+
+    is_default = (
+        abs(w_mom120 - 0.70) < 1e-6
+        and abs(w_lowvol60 - 0.30) < 1e-6
+        and top_k == 6
+        and keep_k == 12
+        and rebalance_days == 20
+        and oos_days == 500
+    )
+    snap_path = _Path("data/institutional_snapshot.json")
+    if use_precomputed_cache and is_default and snap_path.exists():
+        try:
+            snap = json.loads(snap_path.read_text(encoding="utf-8"))
+            if mkt_key == "BOTH":
+                return {"source": "precomputed_snapshot", **snap}
+            if mkt_key == "US" and "us_leg" in snap:
+                return {"source": "precomputed_snapshot", "market": "US", **snap["us_leg"]}
+            if mkt_key == "HK" and "hk_leg" in snap:
+                return {"source": "precomputed_snapshot", "market": "HK", **snap["hk_leg"]}
+        except Exception:
+            pass
+
+    def _run_one(universe_name: str, bench_sym: str) -> dict:
+        tks = UniverseManager.resolve(universe_name)
+        ohlcv_map = {}
+        for tk in tks:
+            try:
+                df = data_service.get_ohlcv(tk, period="3y")
+                if df is not None and len(df) >= 200:
+                    ohlcv_map[tk] = df
+            except Exception:
+                continue
+        bm_df = data_service.get_ohlcv(bench_sym, period="3y")
+        bm_close = _strip_tz_index(bm_df)["Close"]
+        bm_ret = bm_close.pct_change().fillna(0.0)
+
+        res = run_market_split_dual_factor_rotation(
+            ohlcv_map,
+            bm_ret,
+            w_mom120=w_mom120,
+            w_lowvol60=w_lowvol60,
+            top_k=top_k,
+            keep_k=keep_k,
+            rebalance_days=rebalance_days,
+            oos_days=oos_days,
+        )
+        audits = audit_subfactors_monotonicity(ohlcv_map, forward_days=20, n_quantiles=5, min_icir=0.10)
+        return {
+            "valid_tickers": len(ohlcv_map),
+            "benchmark": bench_sym,
+            "strategy_metrics": res["strategy_metrics"],
+            "benchmark_metrics": res["benchmark_metrics"],
+            "avg_oneway_turnover_pct": res["avg_oneway_turnover_pct"],
+            "latest_target_weights_pct": res["latest_weights"],
+            "subfactor_ic_audit": {k: _asdict(v) for k, v in audits.items()},
+            "_daily_returns": res["daily_returns"],
+            "_bench_returns": bm_ret,
+        }
+
+    if mkt_key == "US":
+        r = _run_one("ALL_US", "SPY")
+        r.pop("_daily_returns", None)
+        r.pop("_bench_returns", None)
+        return {"market": "US", **r}
+
+    if mkt_key == "HK":
+        r = _run_one("ALL_HK", "^HSI")
+        r.pop("_daily_returns", None)
+        r.pop("_bench_returns", None)
+        return {"market": "HK", **r}
+
+    us_r = _run_one("ALL_US", "SPY")
+    hk_r = _run_one("ALL_HK", "^HSI")
+
+    idx = us_r["_daily_returns"].index.union(hk_r["_daily_returns"].index).sort_values()
+    s_us = us_r["_daily_returns"].reindex(idx).fillna(0.0)
+    s_hk = hk_r["_daily_returns"].reindex(idx).fillna(0.0)
+    b_us = us_r["_bench_returns"].reindex(idx).fillna(0.0)
+    b_hk = hk_r["_bench_returns"].reindex(idx).fillna(0.0)
+
+    comb_ret = 0.60 * s_us + 0.40 * s_hk
+    comb_bm = 0.60 * b_us + 0.40 * b_hk
+    comb_eq = 100_000.0 * (1.0 + comb_ret).cumprod()
+    comb_bm_eq = 100_000.0 * (1.0 + comb_bm).cumprod()
+
+    combined_weights: dict[str, float] = {}
+    for tk, w in us_r["latest_target_weights_pct"].items():
+        combined_weights[tk] = round(w * 0.60, 2)
+    for tk, w in hk_r["latest_target_weights_pct"].items():
+        combined_weights[tk] = round(w * 0.40, 2)
+
+    for leg in (us_r, hk_r):
+        leg.pop("_daily_returns", None)
+        leg.pop("_bench_returns", None)
+
+    return {
+        "market": "BOTH (60% US / 40% HK)",
+        "combined_metrics": compute_performance_metrics(comb_eq, comb_ret, [], benchmark_ret=comb_bm),
+        "combined_benchmark_metrics": compute_performance_metrics(comb_bm_eq, comb_bm, []),
+        "combined_target_weights_pct": dict(sorted(combined_weights.items(), key=lambda x: x[1], reverse=True)),
+        "us_leg": us_r,
+        "hk_leg": hk_r,
+    }
+
+
+@mcp.tool()
+def forecast_stock_with_evidence(
+    ticker: str,
+    horizon_days: int = 20,
+    tp_atr_mult: float = 2.0,
+    sl_atr_mult: float = 1.5,
+) -> dict:
+    """
+    有据可查、绑定策略的机构级股票预测工具（Triple-Barrier 三重障碍胜率 + 残差动量 + Conformal 价格带）：
+    - 使用所属市场全池（ALL_US 或 ALL_HK）做严格无前视截面联合训练，显著降低单票过拟合；
+    - 输出在 (+tp_atr_mult*ATR 止盈 / -sl_atr_mult*ATR 止损 / horizon_days 日) 策略下的真实胜率、策略期望值 R、
+      [P10, P50, P90] 价格带、具体止损/止盈价位，以及精确的特征归因依据（Top 支撑依据 + Top 风险反证）。
+    """
+    from dataclasses import asdict as _asdict
+    from quant_studio.config.markets import get_market_rule
+
+    sym = normalize_ticker(ticker)
+    rule = get_market_rule(sym)
+    uni_name = "ALL_HK" if sym.endswith(".HK") else "ALL_US"
+    pool_tks = list(dict.fromkeys([sym] + UniverseManager.resolve(uni_name)))
+
+    stock_map = {}
+    for tk in pool_tks:
+        try:
+            df = data_service.get_ohlcv(tk, period="3y")
+            if df is not None and len(df) >= 160:
+                stock_map[tk] = df
+        except Exception:
+            continue
+
+    bm_df = data_service.get_ohlcv(rule.benchmark_symbol, period="3y")
+    forecaster = EvidenceBasedForecaster(
+        horizon_days=horizon_days,
+        tp_atr_mult=tp_atr_mult,
+        sl_atr_mult=sl_atr_mult,
+    )
+    rep = forecaster.forecast_from_frames(sym, stock_map, bm_df, benchmark_symbol=rule.benchmark_symbol)
+    return _asdict(rep)
+
+
+@mcp.tool()
+def generate_rebalance_orders_oms(
+    target_weights_json: str,
+    account_cash: float = 100_000.0,
+    max_single_weight_pct: float = 20.0,
+    dry_run: bool = True,
+) -> dict:
+    """
+    统一 OMS 调仓指令生成与事前硬风控检查（支持 Dry-Run 预演或写入本地模拟盘账本）：
+    - target_weights_json: 目标持仓权重 JSON，如 '{"NVDA": 15.0, "0700.HK": 12.0}'
+    - 自动执行事前硬风控（单票上限、现金安全垫、港股 100 股一手取整、先卖后买），返回可直接核对的指令列表。
+    """
+    from dataclasses import asdict as _asdict
+    from quant_studio.execution_oms import (
+        OMSPreTradeRiskConfig,
+        PaperBrokerAdapter,
+        PreTradeRiskGate,
+    )
+
+    raw_w = json.loads(target_weights_json)
+    if not isinstance(raw_w, dict) or not raw_w:
+        raise ValueError("target_weights_json 必须为非空 JSON 字典，如 '{\"NVDA\": 15.0}'")
+
+    gate = PreTradeRiskGate(OMSPreTradeRiskConfig(max_single_weight_pct=max_single_weight_pct))
+    broker = PaperBrokerAdapter(initial_cash=account_cash, risk_gate=gate)
+    state = broker.get_account_state()
+
+    all_tks = sorted(set(state.positions.keys()) | {normalize_ticker(k) for k in raw_w.keys()})
+    prices: dict[str, float] = {}
+    for tk in all_tks:
+        try:
+            snap = data_service.get_snapshot(tk)
+            if snap.current_price:
+                prices[tk] = float(snap.current_price)
+        except Exception:
+            continue
+
+    orders, warnings = broker.generate_rebalance_orders(raw_w, prices)
+    fills = broker.submit_orders(orders, dry_run=dry_run)
+    return {
+        "mode": "DRY_RUN" if dry_run else "PAPER_EXECUTED",
+        "account_cash_after": round(broker.get_account_state().cash, 2),
+        "risk_warnings": warnings,
+        "orders": [_asdict(o) for o in orders],
+        "fills": [_asdict(f) for f in fills],
+    }
+
+
+@mcp.tool()
+def get_tier2_forward_readiness_audit() -> dict:
+    """查看 Tier-2 前向模拟盘实盘准入进度（交易日数、前向超额、实盘滑点 bps、风控零违规）与多数据源路由状态。"""
+    from dataclasses import asdict as _asdict
+    from quant_studio.data.provider_registry import MarketDataProviderRouter
+    from quant_studio.execution_oms import ForwardPaperTracker
+
+    tracker = ForwardPaperTracker()
+    readiness = tracker.evaluate_readiness()
+    router_status = MarketDataProviderRouter().status()
+    return {
+        "tier2_readiness": _asdict(readiness),
+        "data_provider_router": _asdict(router_status),
+    }
+
+
+@mcp.tool()
+def get_daily_market_review(use_precomputed_cache: bool = True) -> dict:
+    """
+    获取美港股《每日正式收复盘》结构化战报：
+    含一句话总收口、SPY/QQQ/HSI 盘型与市场广度、板块与个股 TOP5、主线/次主线/观察/风险方向裁定、
+    次日三大观察与证伪预警条件、股票池三色更新（新补入/保留观察/降级风险）及参与边界。
+    """
+    from pathlib import Path as _Path
+    from quant_studio.analytics.daily_review_engine import (
+        build_daily_market_review,
+        save_daily_review_snapshot,
+    )
+
+    rev_path = _Path("data/daily_market_review.json")
+    if use_precomputed_cache and rev_path.exists():
+        try:
+            return {"source": "precomputed_snapshot", **json.loads(rev_path.read_text(encoding="utf-8"))}
+        except Exception:
+            pass
+
+    all_tks = list(dict.fromkeys(UniverseManager.resolve("ALL_US") + UniverseManager.resolve("ALL_HK")))
+    ohlcv_map = {}
+    for tk in all_tks:
+        try:
+            df = data_service.get_ohlcv(tk, period="6mo")
+            if df is not None and len(df) >= 25:
+                ohlcv_map[tk] = df
+        except Exception:
+            continue
+    idx_map = {}
+    for bm in ("SPY", "QQQ", "^HSI"):
+        try:
+            df = data_service.get_ohlcv(bm, period="6mo")
+            if df is not None and len(df) >= 10:
+                idx_map[bm] = df
+        except Exception:
+            continue
+    payload = build_daily_market_review(ohlcv_map, idx_map)
+    save_daily_review_snapshot(payload, rev_path)
+    return {"source": "live_computed", **payload}
 
 
 class APIKeyMiddleware(BaseHTTPMiddleware):
