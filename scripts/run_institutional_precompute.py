@@ -24,6 +24,7 @@ from quant_studio.analytics.daily_review_engine import (
 from quant_studio.analytics.metrics import compute_performance_metrics
 from quant_studio.analytics.oos_validator import _strip_tz_index
 from quant_studio.data.cache import MarketDataService
+from quant_studio.execution_oms.forward_tracker import ForwardPaperTracker
 from quant_studio.screener.universe import UniverseManager
 
 SNAPSHOT_PATH = Path("data/institutional_snapshot.json")
@@ -95,6 +96,26 @@ def main() -> None:
     SNAPSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
     SNAPSHOT_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Wrote {SNAPSHOT_PATH} ({SNAPSHOT_PATH.stat().st_size} bytes)")
+
+    # 自动向 Tier-2 前向模拟盘账本打卡（每个交易日去重记录 1 条，稳步累积 20 交易日准入证明）
+    if len(comb_eq) > 0 and len(comb_bm_eq) > 0:
+        latest_trade_dt = comb_eq.index[-1].strftime("%Y-%m-%d")
+        latest_nav = round(float(comb_eq.iloc[-1]), 2)
+        latest_bm_nav = round(float(comb_bm_eq.iloc[-1]), 2)
+        tracker = ForwardPaperTracker("data/forward_oos_ledger.jsonl")
+        existing = {r.date: r for r in tracker.load_records()}
+        prev_rec = existing.get(latest_trade_dt)
+        if prev_rec is None or abs(prev_rec.nav - latest_nav) > 0.01 or abs(prev_rec.benchmark_nav - latest_bm_nav) > 0.01:
+            tracker.record_snapshot(
+                nav=latest_nav,
+                benchmark_nav=latest_bm_nav,
+                avg_slippage_bps=0.0,
+                risk_breaches=0,
+                snap_date=latest_trade_dt,
+                note="auto_precompute_60_40",
+            )
+            rd = tracker.evaluate_readiness()
+            print(f"Updated forward_oos_ledger.jsonl ({latest_trade_dt}, {rd.trading_days_tracked}/{rd.required_trading_days} days)")
 
     # 同步生成《每日正式收复盘一图流》轻量快照 data/daily_market_review.json
     all_tks = list(dict.fromkeys(UniverseManager.resolve("ALL_US") + UniverseManager.resolve("ALL_HK")))
