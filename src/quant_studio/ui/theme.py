@@ -1,130 +1,242 @@
 import plotly.graph_objects as go
 import streamlit as st
 
+TERMINAL_COLORWAY = ["#38BDF8", "#10B981", "#F59E0B", "#F43F5E", "#A78BFA", "#2DD4BF"]
+
 TERMINAL_CSS = """
 <style>
-    /* 1. 压缩顶部冗余留白，提升信息密度 */
-    .block-container {
-        padding-top: 1.6rem !important;
-        padding-bottom: 2rem !important;
-        max-width: 96% !important;
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
+    /* 1. 深邃黑曜石量化终端底色 + 顶部微弱冷光氛围 */
+    .stApp {
+        background-color: #060911 !important;
+        background-image:
+            radial-gradient(ellipse 65% 40% at 88% 0%, rgba(56, 189, 248, 0.08), transparent 60%),
+            radial-gradient(ellipse 50% 35% at 10% 5%, rgba(99, 102, 241, 0.07), transparent 55%);
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+        color: #E2E8F0;
     }
 
-    /* 2. 全局等宽数字（价格/涨跌幅垂直对齐） */
-    [data-testid="stMetricValue"], [data-testid="stMetricDelta"], .stDataFrame {
+    /* 压缩顶部留白，最大化机构屏效 */
+    .block-container {
+        padding-top: 1.4rem !important;
+        padding-bottom: 2.2rem !important;
+        max-width: 97% !important;
+    }
+
+    /* 2. 全局等宽数字（价格、收益率、IC 垂直严格对齐） */
+    [data-testid="stMetricValue"], [data-testid="stMetricDelta"], .stDataFrame, .qs-mono {
+        font-family: 'JetBrains Mono', 'SF Mono', Menlo, monospace !important;
         font-variant-numeric: tabular-nums !important;
     }
 
-    /* 3. 将原生 st.metric 改造为机构终端 KPI 卡片 */
+    /* 3. 毛玻璃发光细边框 KPI 卡片 */
     div[data-testid="stMetric"] {
-        background: linear-gradient(145deg, #131722 0%, #171C28 100%);
-        border: 1px solid #232938;
-        border-radius: 10px;
-        padding: 14px 16px;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
-        transition: border-color 0.2s ease, transform 0.15s ease;
+        background: linear-gradient(155deg, rgba(16, 22, 36, 0.88) 0%, rgba(11, 15, 25, 0.94) 100%);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        border-top: 1px solid rgba(56, 189, 248, 0.28);
+        border-radius: 12px;
+        padding: 15px 18px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+        transition: border-color 0.2s ease, transform 0.18s ease, box-shadow 0.2s ease;
     }
     div[data-testid="stMetric"]:hover {
-        border-color: #2962FF;
-        transform: translateY(-1px);
+        border-color: rgba(56, 189, 248, 0.55);
+        transform: translateY(-2px);
+        box-shadow: 0 12px 28px rgba(56, 189, 248, 0.10);
     }
     div[data-testid="stMetric"] label {
-        color: #848E9C !important;
-        font-size: 0.80rem !important;
-        font-weight: 500 !important;
-        letter-spacing: 0.3px;
+        color: #94A3B8 !important;
+        font-size: 0.76rem !important;
+        font-weight: 600 !important;
+        text-transform: uppercase;
+        letter-spacing: 0.6px;
     }
     div[data-testid="stMetricValue"] {
-        color: #F0F3FA !important;
-        font-size: 1.55rem !important;
+        color: #F8FAFC !important;
+        font-size: 1.52rem !important;
         font-weight: 700 !important;
     }
 
-    /* 4. 侧边栏深色边框与导航美化 */
+    /* 4. 侧边栏深色玻璃质感 */
     section[data-testid="stSidebar"] {
-        background-color: #0E121A !important;
-        border-right: 1px solid #1E2433 !important;
+        background: linear-gradient(180deg, #090D16 0%, #060911 100%) !important;
+        border-right: 1px solid rgba(148, 163, 184, 0.12) !important;
     }
 
-    /* 5. 标签页改为现代下划线极简风 */
+    /* 5. 现代分段式胶囊标签页 */
     .stTabs [data-baseweb="tab-list"] {
-        gap: 8px;
-        border-bottom: 1px solid #1E2433;
+        gap: 6px;
+        background: rgba(15, 23, 42, 0.55);
+        padding: 5px;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.12);
     }
     .stTabs [data-baseweb="tab"] {
         background-color: transparent !important;
-        border-radius: 6px 6px 0 0;
-        padding: 8px 16px;
-        color: #848E9C;
-        font-weight: 600;
+        border-radius: 7px !important;
+        padding: 8px 16px !important;
+        color: #94A3B8 !important;
+        font-weight: 600 !important;
+        font-size: 0.86rem !important;
+        transition: all 0.18s ease;
     }
     .stTabs [aria-selected="true"] {
-        color: #FFFFFF !important;
-        border-bottom: 2px solid #2962FF !important;
-        background-color: rgba(41, 98, 255, 0.08) !important;
+        color: #F8FAFC !important;
+        background: linear-gradient(135deg, rgba(56, 189, 248, 0.22) 0%, rgba(37, 99, 235, 0.25) 100%) !important;
+        border: 1px solid rgba(56, 189, 248, 0.40) !important;
+        box-shadow: 0 2px 12px rgba(56, 189, 248, 0.15);
     }
 
-    /* 6. 主按钮霓虹微光质感 */
+    /* 6. 主操作按钮：电光蓝渐变质感 */
     button[kind="primary"] {
-        background: linear-gradient(90deg, #2962FF 0%, #1E53E5 100%) !important;
-        border: none !important;
+        background: linear-gradient(135deg, #0EA5E9 0%, #2563EB 100%) !important;
+        border: 1px solid rgba(125, 211, 252, 0.35) !important;
         border-radius: 8px !important;
         font-weight: 600 !important;
-        box-shadow: 0 2px 10px rgba(41, 98, 255, 0.35);
+        letter-spacing: 0.3px;
+        box-shadow: 0 4px 16px rgba(14, 165, 233, 0.28);
+        transition: all 0.18s ease !important;
+    }
+    button[kind="primary"]:hover {
+        filter: brightness(1.1);
+        transform: translateY(-1px);
+        box-shadow: 0 6px 20px rgba(14, 165, 233, 0.40);
     }
 
-    /* 7. 自定义状态徽章与区块标题 */
+    /* 7. 终端顶部指挥栏 + 呼吸状态灯 */
+    @keyframes qs-pulse {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.45; transform: scale(0.85); }
+    }
     .qs-header-bar {
         display: flex;
         justify-content: space-between;
         align-items: center;
-        padding: 14px 20px;
+        padding: 16px 22px;
         margin-bottom: 18px;
-        background: linear-gradient(90deg, #131722 0%, #1A2236 100%);
-        border: 1px solid #232938;
-        border-left: 4px solid #2962FF;
-        border-radius: 10px;
+        background: linear-gradient(120deg, rgba(15, 23, 42, 0.92) 0%, rgba(17, 29, 52, 0.85) 100%);
+        backdrop-filter: blur(14px);
+        border: 1px solid rgba(56, 189, 248, 0.20);
+        border-left: 4px solid #38BDF8;
+        border-radius: 12px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.38);
     }
     .qs-title {
-        font-size: 1.45rem;
+        font-size: 1.42rem;
         font-weight: 700;
-        color: #FFFFFF;
+        color: #F8FAFC;
+        letter-spacing: -0.3px;
         margin: 0;
     }
     .qs-subtitle {
-        font-size: 0.85rem;
-        color: #848E9C;
-        margin-top: 4px;
+        font-size: 0.83rem;
+        color: #94A3B8;
+        margin-top: 5px;
     }
     .qs-badge {
-        display: inline-block;
-        padding: 4px 10px;
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 6px 13px;
         border-radius: 999px;
-        font-size: 0.78rem;
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.77rem;
         font-weight: 600;
         letter-spacing: 0.4px;
     }
-    .qs-badge-green { background: rgba(0, 200, 83, 0.15); color: #00E676; border: 1px solid rgba(0, 200, 83, 0.35); }
-    .qs-badge-amber { background: rgba(255, 171, 0, 0.15); color: #FFD740; border: 1px solid rgba(255, 171, 0, 0.35); }
-    .qs-badge-red   { background: rgba(255, 23, 68, 0.15); color: #FF5252; border: 1px solid rgba(255, 23, 68, 0.35); }
+    .qs-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        animation: qs-pulse 2.2s infinite ease-in-out;
+    }
+    .qs-badge-green { background: rgba(16, 185, 129, 0.14); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.38); }
+    .qs-badge-green .qs-dot { background: #10B981; box-shadow: 0 0 8px #10B981; }
+    .qs-badge-amber { background: rgba(245, 158, 11, 0.14); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.38); }
+    .qs-badge-amber .qs-dot { background: #F59E0B; box-shadow: 0 0 8px #F59E0B; }
+    .qs-badge-red   { background: rgba(244, 63, 94, 0.14);  color: #FB7185; border: 1px solid rgba(244, 63, 94, 0.38); }
+    .qs-badge-red .qs-dot { background: #F43F5E; box-shadow: 0 0 8px #F43F5E; }
 
+    /* 8. 导航卡片与执行票据卡片 */
     .qs-nav-card {
-        background: #131722;
-        border: 1px solid #232938;
-        border-radius: 10px;
-        padding: 14px 16px;
+        background: linear-gradient(155deg, rgba(16, 22, 36, 0.85) 0%, rgba(11, 15, 25, 0.92) 100%);
+        border: 1px solid rgba(148, 163, 184, 0.14);
+        border-radius: 12px;
+        padding: 16px 18px;
         height: 100%;
+        transition: border-color 0.2s ease, transform 0.18s ease;
+    }
+    .qs-nav-card:hover {
+        border-color: rgba(56, 189, 248, 0.45);
+        transform: translateY(-2px);
     }
     .qs-nav-card h4 {
         margin: 0 0 6px 0;
-        font-size: 0.95rem;
-        color: #F0F3FA;
+        font-size: 0.96rem;
+        color: #F8FAFC;
     }
     .qs-nav-card p {
         margin: 0;
         font-size: 0.82rem;
-        color: #848E9C;
-        line-height: 1.45;
+        color: #94A3B8;
+        line-height: 1.5;
+    }
+    .qs-ticket {
+        background: linear-gradient(145deg, rgba(15, 23, 42, 0.92) 0%, rgba(9, 14, 26, 0.96) 100%);
+        border: 1px solid rgba(56, 189, 248, 0.25);
+        border-radius: 12px;
+        padding: 16px 20px;
+        margin: 10px 0 14px 0;
+    }
+    .qs-ticket-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 12px;
+        margin-top: 10px;
+    }
+    .qs-ticket-cell {
+        background: rgba(30, 41, 59, 0.42);
+        border: 1px solid rgba(148, 163, 184, 0.12);
+        border-radius: 8px;
+        padding: 10px 12px;
+    }
+    .qs-ticket-label {
+        font-size: 0.72rem;
+        color: #94A3B8;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+    }
+    .qs-ticket-val {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 1.12rem;
+        font-weight: 700;
+        color: #F8FAFC;
+        margin-top: 3px;
+    }
+    .qs-section-bar {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 14px 0 10px 0;
+        padding-bottom: 6px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+    }
+    .qs-section-title {
+        font-size: 1.02rem;
+        font-weight: 700;
+        color: #F8FAFC;
+    }
+    .qs-section-tag {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.70rem;
+        color: #38BDF8;
+        background: rgba(56, 189, 248, 0.12);
+        border: 1px solid rgba(56, 189, 248, 0.25);
+        padding: 2px 8px;
+        border-radius: 999px;
     }
 
     /* 隐藏底部 Made with Streamlit */
@@ -134,16 +246,16 @@ TERMINAL_CSS = """
 
 
 def inject_terminal_theme() -> None:
-    """在每个页面开头调用，注入机构级暗黑金融终端样式。"""
+    """在每个页面开头调用，注入机构级暗黑毛玻璃金融终端样式。"""
     st.markdown(TERMINAL_CSS, unsafe_allow_html=True)
 
 
 def render_page_header(title: str, subtitle: str, badge_text: str = "", badge_level: str = "green") -> None:
-    """渲染统一的终端顶部标题栏。"""
+    """渲染统一的机构终端顶部指挥栏（含呼吸状态灯）。"""
     badge_html = ""
     if badge_text:
         cls = f"qs-badge qs-badge-{badge_level}"
-        badge_html = f'<span class="{cls}">{badge_text}</span>'
+        badge_html = f'<span class="{cls}"><span class="qs-dot"></span>{badge_text}</span>'
     st.markdown(
         f"""
         <div class="qs-header-bar">
@@ -158,18 +270,141 @@ def render_page_header(title: str, subtitle: str, badge_text: str = "", badge_le
     )
 
 
+def render_section_title(icon: str, title: str, tag: str = "") -> None:
+    tag_html = f'<span class="qs-section-tag">{tag}</span>' if tag else ""
+    st.markdown(
+        f'<div class="qs-section-bar"><span class="qs-section-title">{icon} {title}</span>{tag_html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_quant_ticket_card(
+    ticker: str,
+    action: str,
+    entry_price: float,
+    stop_loss: float,
+    take_profit: float,
+    expected_value_r: float,
+    risk_scale: float,
+    summary: str = "",
+) -> None:
+    """渲染机构级交易执行票据（Action Ticket）。"""
+    sl_pct = ((stop_loss / max(entry_price, 1e-9)) - 1.0) * 100.0
+    tp_pct = ((take_profit / max(entry_price, 1e-9)) - 1.0) * 100.0
+    st.markdown(
+        f"""
+        <div class="qs-ticket">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+                <div style="font-weight:700;font-size:1.05rem;color:#F8FAFC;">
+                    ⚡ 策略执行票据 · <span class="qs-mono" style="color:#38BDF8;">{ticker}</span>
+                </div>
+                <div style="font-weight:600;font-size:0.88rem;color:#E2E8F0;">{action}</div>
+            </div>
+            <div style="font-size:0.82rem;color:#94A3B8;margin-top:6px;">{summary}</div>
+            <div class="qs-ticket-grid">
+                <div class="qs-ticket-cell">
+                    <div class="qs-ticket-label">参考现价 / 仓位系数</div>
+                    <div class="qs-ticket-val">{entry_price:.3f} <span style="font-size:0.78rem;color:#38BDF8;">({risk_scale*100:.0f}%)</span></div>
+                </div>
+                <div class="qs-ticket-cell">
+                    <div class="qs-ticket-label">止损位 (-1.5 ATR)</div>
+                    <div class="qs-ticket-val" style="color:#FB7185;">{stop_loss:.3f} <span style="font-size:0.78rem;">({sl_pct:+.1f}%)</span></div>
+                </div>
+                <div class="qs-ticket-cell">
+                    <div class="qs-ticket-label">止盈位 (+2.0 ATR)</div>
+                    <div class="qs-ticket-val" style="color:#34D399;">{take_profit:.3f} <span style="font-size:0.78rem;">({tp_pct:+.1f}%)</span></div>
+                </div>
+                <div class="qs-ticket-cell">
+                    <div class="qs-ticket-label">策略期望值 (EV)</div>
+                    <div class="qs-ticket-val" style="color:{'#34D399' if expected_value_r > 0 else '#FB7185'};">{expected_value_r:+.3f} R</div>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_beginner_4q_card(
+    ticker: str,
+    last_price: float,
+    win_prob_pct: float,
+    expected_value_r: float,
+    risk_scale: float,
+    stop_loss: float,
+    take_profit: float,
+    horizon_days: int,
+    top_reason: str = "",
+    top_risk: str = "",
+) -> None:
+    """面向小白/非专业投资者的「4 问直答」卡片：能不能买/加仓、什么时候买、什么时候卖、为什么。"""
+    if risk_scale >= 0.65 and win_prob_pct >= 58.0:
+        can_add = "🟢 可以买 / 可按计划分批加仓"
+        can_add_color = "#34D399"
+        buy_timing = f"现价 {last_price:.2f} 附近可先买一半，若回踩到 {last_price * 0.975:.2f} ~ {last_price * 0.99:.2f} 可补齐"
+    elif risk_scale > 0.0:
+        can_add = "🟡 只能轻仓试探，暂不建议重仓加仓"
+        can_add_color = "#FBBF24"
+        buy_timing = f"别追高，优先等回踩至 {last_price * 0.965:.2f} ~ {last_price * 0.985:.2f} 再分批低吸"
+    else:
+        can_add = "🔴 暂时别买，也别盲目补仓/加仓"
+        can_add_color = "#FB7185"
+        buy_timing = f"当前胜算偏低，先观望；等趋势企稳或站稳 {last_price * 1.03:.2f} 上方再重新评估"
+
+    tp1 = last_price + (take_profit - last_price) * 0.55
+    sell_timing = (
+        f"涨到 {tp1:.2f} 先落袋一半，主目标 {take_profit:.2f} 止盈；"
+        f"若跌破 {stop_loss:.2f} 必须果断止损（最长拿 {horizon_days} 个交易日）"
+    )
+
+    st.markdown(
+        f"""
+        <div class="qs-ticket" style="border-color: rgba(16, 185, 129, 0.35);">
+            <div style="font-weight:700;font-size:1.05rem;color:#F8FAFC;margin-bottom:10px;">
+                🧭 小白 4 问直答 · <span class="qs-mono" style="color:#38BDF8;">{ticker}</span>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px;">
+                <div class="qs-ticket-cell">
+                    <div class="qs-ticket-label">1. 现在能不能买 / 能不能加仓？</div>
+                    <div style="font-size:0.96rem;font-weight:700;color:{can_add_color};margin-top:4px;">{can_add}</div>
+                    <div style="font-size:0.78rem;color:#94A3B8;margin-top:4px;">建议仓位强度：{risk_scale*100:.0f}%（历史先触及止盈概率 {win_prob_pct:.1f}%）</div>
+                </div>
+                <div class="qs-ticket-cell">
+                    <div class="qs-ticket-label">2. 什么时候买最合适？</div>
+                    <div style="font-size:0.86rem;color:#E2E8F0;margin-top:4px;line-height:1.45;">{buy_timing}</div>
+                </div>
+                <div class="qs-ticket-cell">
+                    <div class="qs-ticket-label">3. 什么时候卖（止盈 & 止损底线）？</div>
+                    <div style="font-size:0.86rem;color:#E2E8F0;margin-top:4px;line-height:1.45;">{sell_timing}</div>
+                </div>
+                <div class="qs-ticket-cell">
+                    <div class="qs-ticket-label">4. 为什么给出这个建议（核心依据）？</div>
+                    <div style="font-size:0.83rem;color:#CBD5E1;margin-top:4px;line-height:1.45;">
+                        ✅ <b>最大加分项</b>：{top_reason or '趋势与动量共振'}<br/>
+                        ⚠️ <b>最大风险点</b>：{top_risk or '注意控制单票仓位与财报波动'}
+                    </div>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def style_terminal_chart(fig: go.Figure, height: int = 420) -> go.Figure:
-    """统一所有 Plotly 图表为 TradingView 暗黑金融风格。"""
+    """统一所有 Plotly 图表为机构级暗夜金融终端风格。"""
     fig.update_layout(
         template="plotly_dark",
+        colorway=TERMINAL_COLORWAY,
         paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="#131722",
+        plot_bgcolor="rgba(11, 16, 28, 0.85)",
         height=height,
-        margin=dict(l=12, r=12, t=42, b=12),
-        font=dict(color="#D1D4DC", size=12),
+        margin=dict(l=14, r=14, t=44, b=14),
+        font=dict(family="Inter, JetBrains Mono, sans-serif", color="#CBD5E1", size=12),
         hovermode="x unified",
+        hoverlabel=dict(bgcolor="rgba(15, 23, 42, 0.95)", bordercolor="#38BDF8", font_color="#F8FAFC"),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, bgcolor="rgba(0,0,0,0)"),
-        xaxis=dict(gridcolor="#1E2433", zerolinecolor="#2A3142"),
-        yaxis=dict(gridcolor="#1E2433", zerolinecolor="#2A3142"),
+        xaxis=dict(gridcolor="rgba(148, 163, 184, 0.08)", zerolinecolor="rgba(148, 163, 184, 0.18)"),
+        yaxis=dict(gridcolor="rgba(148, 163, 184, 0.08)", zerolinecolor="rgba(148, 163, 184, 0.18)"),
     )
     return fig
