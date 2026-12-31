@@ -2,8 +2,8 @@ name: Black Swan & Macro Event Alert Monitor (Feishu Trigger-Only)
 
 on:
   schedule:
-    # 交易时段每 30 分钟静默巡检一次（09:00-17:00 BJT 港股 + 21:00-05:00 BJT 美股），仅触发高危警报时发飞书
-    - cron: "*/30 1-9,13-21 * * 1-5"
+    # 交易时段每 5 分钟静默巡检一次（09:00-17:00 BJT 港股 + 21:00-05:00 BJT 美股），仅触发高危警报时发飞书
+    - cron: "*/5 1-9,13-21 * * 1-5"
   workflow_dispatch:
 
 jobs:
