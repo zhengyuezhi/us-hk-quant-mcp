@@ -20,6 +20,49 @@ FEATURE_META: dict[str, str] = {
 }
 FEATURE_COLS = list(FEATURE_META.keys())
 
+# 杠杆/反向损耗型 ETF 目录（防止 20 日正股波段模型对 SOXL/SOXS 等互斥对冲标的同时给出买入建议）
+LEVERAGED_ETF_CATALOG: dict[str, dict[str, Any]] = {
+    "SOXL": {"leverage": 3, "pair": "SOXS", "underlying": "SOXX", "label": "3倍做多半导体ETF"},
+    "SOXS": {"leverage": -3, "pair": "SOXL", "underlying": "SOXX", "label": "3倍做空半导体ETF"},
+    "TQQQ": {"leverage": 3, "pair": "SQQQ", "underlying": "QQQ", "label": "3倍做多纳指100"},
+    "SQQQ": {"leverage": -3, "pair": "TQQQ", "underlying": "QQQ", "label": "3倍做空纳指100"},
+    "SPXL": {"leverage": 3, "pair": "SPXS", "underlying": "SPY", "label": "3倍做多标普500"},
+    "SPXS": {"leverage": -3, "pair": "SPXL", "underlying": "SPY", "label": "3倍做空标普500"},
+    "UPRO": {"leverage": 3, "pair": "SPXU", "underlying": "SPY", "label": "3倍做多标普500"},
+    "SPXU": {"leverage": -3, "pair": "UPRO", "underlying": "SPY", "label": "3倍做空标普500"},
+    "YINN": {"leverage": 3, "pair": "YANG", "underlying": "FXI", "label": "3倍做多富时中国"},
+    "YANG": {"leverage": -3, "pair": "YINN", "underlying": "FXI", "label": "3倍做空富时中国"},
+    "LABU": {"leverage": 3, "pair": "LABD", "underlying": "XBI", "label": "3倍做多生物科技"},
+    "LABD": {"leverage": -3, "pair": "LABU", "underlying": "XBI", "label": "3倍做空生物科技"},
+    "TSLL": {"leverage": 2, "pair": "TSLQ", "underlying": "TSLA", "label": "2倍做多特斯拉"},
+    "TSLQ": {"leverage": -2, "pair": "TSLL", "underlying": "TSLA", "label": "2倍做空特斯拉"},
+    "NVDL": {"leverage": 2, "pair": "NVDQ", "underlying": "NVDA", "label": "2倍做多英伟达"},
+    "NVDQ": {"leverage": -2, "pair": "NVDL", "underlying": "NVDA", "label": "2倍做空英伟达"},
+    "UVXY": {"leverage": 1.5, "pair": "SVXY", "underlying": "^VIX", "label": "1.5倍做多恐慌指数"},
+    "7226.HK": {"leverage": 2, "pair": "7552.HK", "underlying": "3033.HK", "label": "南方两倍做多恒科"},
+    "7552.HK": {"leverage": -2, "pair": "7226.HK", "underlying": "3033.HK", "label": "南方两倍做空恒科"},
+    "7200.HK": {"leverage": 2, "pair": "7500.HK", "underlying": "^HSI", "label": "南方两倍做多恒指"},
+    "7500.HK": {"leverage": -2, "pair": "7200.HK", "underlying": "^HSI", "label": "南方两倍做空恒指"},
+}
+
+
+def detect_conflicting_etf_pairs(tickers: list[str]) -> list[tuple[str, str, str]]:
+    """检测组合中是否同时持有互斥的多空杠杆 ETF（如 SOXL + SOXS）。"""
+    normed = {normalize_ticker(t) for t in tickers if t}
+    seen: set[tuple[str, str]] = set()
+    conflicts: list[tuple[str, str, str]] = []
+    for tk in sorted(normed):
+        meta = LEVERAGED_ETF_CATALOG.get(tk)
+        if not meta:
+            continue
+        pair = meta["pair"]
+        if pair in normed:
+            key = tuple(sorted((tk, pair)))
+            if key not in seen:
+                seen.add(key)
+                conflicts.append((key[0], key[1], str(meta["underlying"])))
+    return conflicts
+
 
 @dataclass
 class EvidenceItem:
@@ -355,6 +398,30 @@ class EvidenceBasedForecaster:
         sl_px = max(last_px - self.sl_atr_mult * atr, 0.01)
         tp_px = last_px + self.tp_atr_mult * atr
         rr_ratio = self.tp_atr_mult / self.sl_atr_mult
+
+        # 杠杆 / 反向损耗型 ETF 机构风控门禁（彻底杜绝 SOXL & SOXS 同时建议买）
+        etf_meta = LEVERAGED_ETF_CATALOG.get(sym)
+        etf_notice = ""
+        if etf_meta is not None:
+            lev_val = float(etf_meta["leverage"])
+            is_inverse = lev_val < 0
+            pair_tk = str(etf_meta["pair"])
+            abs_lev = abs(lev_val)
+            # 1) 扣除 20 日复利波动率损耗（3x ETF ~6% 胜率折损，反向 ETF 额外扣除结构性负漂移 4%）
+            decay_prob = (0.06 if abs_lev >= 3 else 0.035) + (0.04 if is_inverse else 0.0)
+            p_win = float(np.clip(p_win - decay_prob, 0.05, 0.88))
+            exp_ret = float(exp_ret - (0.035 if abs_lev >= 3 else 0.02))
+            risks.insert(
+                0,
+                EvidenceItem(
+                    feature="leveraged_etf_decay",
+                    label_cn=f"{abs_lev:g}倍{'反向' if is_inverse else '杠杆'}损耗ETF(互斥对冲:{pair_tk})",
+                    z_score=-2.5 if is_inverse else -1.8,
+                    prob_impact_pct=round(-decay_prob * 100.0, 2),
+                    direction="bearish",
+                ),
+            )
+
         ev_r = p_win * rr_ratio - (1.0 - p_win) * 1.0
 
         p10_px = max(last_px * (1.0 + exp_ret + float(q10_res)), 0.01)
@@ -371,11 +438,38 @@ class EvidenceBasedForecaster:
             action = "🔴 胜率或盈亏比不足（建议观望）"
             risk_scale = 0.0
 
+        if etf_meta is not None:
+            lev_val = float(etf_meta["leverage"])
+            is_inverse = lev_val < 0
+            pair_tk = str(etf_meta["pair"])
+            ma20 = float(target_df["Close"].tail(20).mean())
+            mom20 = float(latest_row["mom_20d"])
+            if is_inverse:
+                # 反向杠杆 ETF 仅允许在自身明确主升（对应底层暴跌）时极轻仓短线对冲，绝不因超跌反弹误判买入
+                if not (last_px > ma20 and mom20 >= 0.05 and p_win >= 0.52):
+                    risk_scale = 0.0
+                    action = f"🔴 反向杠杆损耗ETF（对冲配对 {pair_tk}）：未形成明确空头趋势，严禁买入"
+                else:
+                    risk_scale = min(risk_scale, 0.25)
+                    action = f"🟡 仅限短线轻仓对冲（严禁与 {pair_tk} 同时持有，勿长拿防损耗）"
+            else:
+                # 正向杠杆 ETF 必须站稳 20 日均线且 20 日动量为正，防止震荡市双边磨损
+                if not (last_px > ma20 and mom20 >= 0.02 and p_win >= 0.52):
+                    risk_scale = 0.0
+                    action = f"🔴 杠杆损耗ETF（对冲配对 {pair_tk}）：未确认多头趋势，严禁在震荡中硬扛损耗"
+                else:
+                    risk_scale = min(risk_scale, 0.35)
+                    action = f"🟡 仅限短线顺势轻仓（严禁与 {pair_tk} 同时持有，勿按正股重仓）"
+            etf_notice = (
+                f" 【⚠️ 杠杆/反向ETF硬风控】{sym}（{etf_meta['label']}）与 {pair_tk} 互为完全对冲，"
+                "严禁同时做多；且日内再平衡存在显著复利波动损耗，只适合 1~5 日短线波段/对冲，不可当正股长拿。"
+            )
+
         top_reason = supporting[0].label_cn if supporting else "无显著正向因子"
         top_risk = risks[0].label_cn if risks else "无显著负向风险"
         summary = (
             f"{sym} 未来 {self.horizon_days} 日策略胜率 {p_win*100:.1f}%（止盈 +{self.tp_atr_mult}ATR / 止损 -{self.sl_atr_mult}ATR），"
-            f"策略期望值 {ev_r:+.2f}R；核心支撑：{top_reason}，主要风险：{top_risk}。"
+            f"策略期望值 {ev_r:+.2f}R；核心支撑：{top_reason}，主要风险：{top_risk}。{etf_notice}"
         )
         sl_drop_pct = abs((sl_px / max(last_px, 1e-9) - 1.0) * 100.0)
         tp_gain_pct = abs((tp_px / max(last_px, 1e-9) - 1.0) * 100.0)
@@ -389,7 +483,7 @@ class EvidenceBasedForecaster:
             f"先涨到止盈目标（{tp_px:.2f}，约 +{tp_gain_pct:.1f}%）的机会大约是 {p_win*100:.0f}%，"
             f"跌破止损底线（{sl_px:.2f}，约 -{sl_drop_pct:.1f}%）记得果断离场。"
             f"历史上 80% 的正常情况下，{self.horizon_days} 天后股价会落在 {p10_px:.2f} ~ {p90_px:.2f} 之间。"
-            f"最加分的地方是「{top_reason}」，最需要防备的是「{top_risk}」。"
+            f"最加分的地方是「{top_reason}」，最需要防备的是「{top_risk}」。{etf_notice}"
         )
 
         return StrategyForecastReport(
