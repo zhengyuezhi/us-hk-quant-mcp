@@ -32,7 +32,7 @@ _SOUTHBOUND_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _SOUTHBOUND_TTL_SEC = 120.0
 
 _NS_BOARDS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
-_NS_BOARDS_TTL_SEC = 300.0
+_NS_BOARDS_TTL_SEC = 60.0
 
 _SINA_IDX_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
 _SINA_FLASH_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
@@ -379,6 +379,33 @@ def fetch_north_south_boards(timeout: int = 6, force_refresh: bool = False) -> d
                 }
 
     sb_all = list(sb_merged.values())
+    # 用新浪秒级实时行情覆盖南向活跃股的「最新价」与「涨跌幅(%)」，确保即使盘后榜单尚未更新，价格也永远是今日实时价
+    if sb_all:
+        try:
+            hk_codes = [f"rt_hk{x['代码'].replace('.HK', '').zfill(5)}" for x in sb_all]
+            raw_hk = _http_get_bytes(
+                f"https://hq.sinajs.cn/list={','.join(hk_codes)}",
+                headers={"Referer": "https://finance.sina.com.cn"},
+                timeout=4,
+            ).decode("gb18030", errors="ignore")
+            live_hk: dict[str, tuple[float, float]] = {}
+            for line in raw_hk.strip().splitlines():
+                m = re.search(r'hq_str_rt_hk(\d+)="([^"]+)"', line)
+                if not m:
+                    continue
+                parts = m.group(2).split(",")
+                if len(parts) > 8 and parts[6]:
+                    px = float(parts[6])
+                    chg = float(parts[8] or 0.0)
+                    if px > 0:
+                        k_hk = f"{m.group(1).lstrip('0').zfill(4)}.HK"
+                        live_hk[k_hk] = (round(px, 2), round(chg, 2))
+            for x in sb_all:
+                if x["代码"] in live_hk:
+                    x["最新价"], x["涨跌幅(%)"] = live_hk[x["代码"]]
+        except Exception:
+            pass
+
     sb_inflow = sorted([x for x in sb_all if x["net_buy_yi"] > 0], key=lambda x: x["net_buy_yi"], reverse=True)[:10]
     sb_outflow = sorted([x for x in sb_all if x["net_buy_yi"] < 0], key=lambda x: x["net_buy_yi"])[:10]
 
@@ -428,6 +455,31 @@ def fetch_north_south_boards(timeout: int = 6, force_refresh: bool = False) -> d
                     "成交额(亿)": deal_yi,
                 }
             )
+
+    # 用新浪秒级实时行情覆盖北向活跃股的「最新价」与「涨跌幅(%)」
+    if nb_all:
+        try:
+            a_codes = [f"{'sh' if x['代码'].startswith('6') else 'sz'}{x['代码']}" for x in nb_all]
+            raw_a = _http_get_bytes(
+                f"https://hq.sinajs.cn/list={','.join(a_codes)}",
+                headers={"Referer": "https://finance.sina.com.cn"},
+                timeout=4,
+            ).decode("gb18030", errors="ignore")
+            live_a: dict[str, tuple[float, float]] = {}
+            for line in raw_a.strip().splitlines():
+                m = re.search(r'hq_str_(?:sh|sz)(\d+)="([^"]+)"', line)
+                if not m:
+                    continue
+                parts = m.group(2).split(",")
+                if len(parts) > 3 and parts[3] and parts[2]:
+                    px, prev = float(parts[3]), float(parts[2])
+                    if px > 0 and prev > 0:
+                        live_a[m.group(1)] = (round(px, 2), round(((px / prev) - 1.0) * 100.0, 2))
+            for x in nb_all:
+                if x["代码"] in live_a:
+                    x["最新价"], x["涨跌幅(%)"] = live_a[x["代码"]]
+        except Exception:
+            pass
 
     nb_up = sorted([x for x in nb_all if x["涨跌幅(%)"] >= 0], key=lambda x: x["成交额(亿)"], reverse=True)[:10]
     nb_down = sorted([x for x in nb_all if x["涨跌幅(%)"] < 0], key=lambda x: x["成交额(亿)"], reverse=True)[:10]
