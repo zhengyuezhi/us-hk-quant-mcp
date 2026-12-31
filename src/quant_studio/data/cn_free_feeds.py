@@ -28,6 +28,9 @@ _JIN10_CACHE: dict[str, Any] = {"ts": 0.0, "data": []}
 _JIN10_COOLDOWN_UNTIL = 0.0
 _JIN10_TTL_SEC = 180.0
 
+_SOUTHBOUND_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_SOUTHBOUND_TTL_SEC = 120.0
+
 _MACRO_KEYWORDS = (
     "美联储", "鲍威尔", "降息", "加息", "CPI", "PCE", "非农", "美债",
     "关税", "特朗普", "芯片", "半导体", "英伟达", "恒生", "港股", "南向", "汇率", "原油",
@@ -252,3 +255,50 @@ def fetch_jin10_macro_flash(limit: int = 12, only_macro_relevant: bool = True, t
         )
         logger.warning("Jin10 flash unavailable (%s); cooling down 10m", exc)
         return list(_JIN10_CACHE["data"])[:limit]
+
+
+def fetch_hk_southbound_flow(timeout: int = 5) -> dict[str, Any] | None:
+    """
+    免 Key 实时拉取港股通南向资金今日净买入（东方财富 push2.eastmoney.com，单位：亿元，带重试与 2 分钟缓存兜底）。
+    """
+    now = time.time()
+    if (now - float(_SOUTHBOUND_CACHE["ts"])) < _SOUTHBOUND_TTL_SEC and _SOUTHBOUND_CACHE["data"]:
+        return dict(_SOUTHBOUND_CACHE["data"])
+
+    url = "https://push2.eastmoney.com/api/qt/kamt/get?fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f62,f63,f64"
+    t0 = time.perf_counter()
+    for attempt in range(2):
+        try:
+            raw = _http_get_bytes(url, headers={"Referer": "https://data.eastmoney.com/"}, timeout=timeout)
+            payload = json.loads(raw.decode("utf-8", errors="ignore"))
+            data = payload.get("data") or {}
+            sh2hk = data.get("sh2hk") or {}
+            sz2hk = data.get("sz2hk") or {}
+            # 东方财富 netBuyAmt / buySellAmt 单位为万元，除以 10000 转为亿元
+            sh_net = float(sh2hk.get("netBuyAmt") or 0.0) / 10000.0
+            sz_net = float(sz2hk.get("netBuyAmt") or 0.0) / 10000.0
+            sh_turn = float(sh2hk.get("buySellAmt") or 0.0) / 10000.0
+            sz_turn = float(sz2hk.get("buySellAmt") or 0.0) / 10000.0
+            total_net = sh_net + sz_net
+            total_turn = sh_turn + sz_turn
+            if total_turn <= 0 and abs(total_net) <= 1e-6:
+                if attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                return dict(_SOUTHBOUND_CACHE["data"]) if _SOUTHBOUND_CACHE["data"] else None
+            res = {
+                "total_net_buy_yi": round(total_net, 2),
+                "sh2hk_net_buy_yi": round(sh_net, 2),
+                "sz2hk_net_buy_yi": round(sz_net, 2),
+                "total_turnover_yi": round(total_turn, 2),
+                "source": "eastmoney_kamt",
+            }
+            _SOUTHBOUND_CACHE["ts"] = now
+            _SOUTHBOUND_CACHE["data"] = res
+            _record_health("eastmoney_southbound", ok=True, latency_ms=(time.perf_counter() - t0) * 1000.0)
+            return dict(res)
+        except Exception as exc:
+            logger.debug("Eastmoney HK southbound attempt %d failed: %s", attempt + 1, exc)
+            if attempt == 0:
+                time.sleep(0.5)
+    return dict(_SOUTHBOUND_CACHE["data"]) if _SOUTHBOUND_CACHE["data"] else None
