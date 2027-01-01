@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+from datetime import date
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from quant_studio.analytics.v4_chain_graph import compute_chain_lead_lag_signals
+from quant_studio.analytics.v4_lifecycle import (
+    evaluate_same_chain_rotation,
+    evaluate_single_position_lifecycle,
+    get_risk_budget,
+    run_position_lifecycle_report,
+)
+from quant_studio.api.mcp_v4_tools import (
+    evaluate_position_actions,
+    get_position_lifecycle,
+    get_risk_budget as mcp_get_risk_budget,
+)
+from quant_studio.jobs.sync_v4_pit_snapshots import (
+    _write_pit_file_append_only,
+    read_pit_alpha_history,
+)
+
+
+def test_risk_budget_tiers_and_hysteresis():
+    r_ok = get_risk_budget(10000, 10000)
+    assert r_ok["tier"] == "NORMAL"
+    assert r_ok["new_probe_permission"] == "ALLOWED"
+    assert r_ok["risk_multiplier"] == 1.0
+
+    r_caution = get_risk_budget(9400, 10000)
+    assert r_caution["tier"] == "CAUTION"
+    assert r_caution["new_probe_permission"] == "WATCH_ONLY"
+    assert r_caution["risk_multiplier"] == 0.5
+
+    # Hysteresis: -4% from CAUTION must remain CAUTION until >= -3%
+    r_hyst = get_risk_budget(9600, 10000, prev_tier="CAUTION")
+    assert r_hyst["tier"] == "CAUTION"
+    assert r_hyst["rule_id"] == "DD_HYSTERESIS_HOLD"
+
+    # Recovery: -2.5% from CAUTION recovers to NORMAL
+    r_rec = get_risk_budget(9750, 10000, prev_tier="CAUTION")
+    assert r_rec["tier"] == "NORMAL"
+
+    # Lockdown: <= -10%
+    r_lock = get_risk_budget(8900, 10000)
+    assert r_lock["tier"] == "LOCKDOWN"
+    assert r_lock["new_probe_permission"] == "FORBIDDEN"
+    assert r_lock["forced_trim_review"] is True
+
+
+def test_lifecycle_state_transitions_and_pyramiding_iron_rule():
+    # 1) Losing PROBE: never allow pyramiding
+    losing = evaluate_single_position_lifecycle(
+        {"ticker": "CBRS", "shares": 5, "avg_cost": 120.0, "initial_stop_loss": 100.0, "state": "PROBE"},
+        current_price=111.0,
+        as_of_date=date(2027, 1, 1),
+    )
+    assert losing["state"] == "PROBE"
+    assert losing["next_triggers"]["pyramiding_allowed"] is False
+    assert losing["next_triggers"]["pyramiding_max_new_risk_usd"] == 0.0
+
+    # 2) +1.2R PROBE -> CONFIRMED, stop moves up to entry - 0.3R
+    confirmed = evaluate_single_position_lifecycle(
+        {"ticker": "NVDA", "shares": 10, "avg_cost": 100.0, "initial_stop_loss": 90.0, "state": "PROBE"},
+        current_price=112.0,
+        as_of_date=date(2027, 1, 1),
+    )
+    assert confirmed["state"] == "CONFIRMED"
+    assert confirmed["recommended_stop_loss"] == 97.0
+    assert confirmed["next_triggers"]["pyramiding_allowed"] is True
+    assert confirmed["next_triggers"]["pyramiding_max_new_risk_usd"] == 60.0  # 50% of $120 profit
+
+    # 3) +2.5R CONFIRMED -> HOLD with trailing stop
+    hold = evaluate_single_position_lifecycle(
+        {"ticker": "NVDA", "shares": 10, "avg_cost": 100.0, "initial_stop_loss": 90.0, "current_stop_loss": 97.0, "state": "CONFIRMED"},
+        current_price=125.0,
+        atr14=4.0,
+        swing_low_10d=118.0,
+        as_of_date=date(2027, 1, 1),
+    )
+    assert hold["state"] == "HOLD"
+    assert hold["recommended_stop_loss"] == 118.0  # max(97, 100, 125-8=117, 118)
+
+    # 4) Hard stop breached -> EXIT
+    stopped = evaluate_single_position_lifecycle(
+        {"ticker": "NVDA", "shares": 10, "avg_cost": 100.0, "initial_stop_loss": 90.0, "state": "PROBE"},
+        current_price=89.5,
+        as_of_date=date(2027, 1, 1),
+    )
+    assert stopped["state"] == "EXIT"
+    assert stopped["actions"][0]["rule_id"] == "R4_HARD_STOP_BREACHED"
+
+    # 5) Expired swing thesis -> TRIM
+    expired = evaluate_single_position_lifecycle(
+        {
+            "ticker": "0700.HK",
+            "shares": 100,
+            "avg_cost": 350.0,
+            "initial_stop_loss": 320.0,
+            "entry_date": "2026-11-01",
+            "thesis_type": "swing",
+        },
+        current_price=352.0,
+        as_of_date=date(2027, 1, 1),
+    )
+    assert expired["thesis_expired"] is True
+    assert expired["state"] == "TRIM"
+    assert any(a["rule_id"] == "R5_THESIS_EXPIRED" for a in expired["actions"])
+
+
+def test_same_chain_rotation_and_lockdown_report():
+    holdings = [
+        {"ticker": "NVDA", "shares": 10, "avg_cost": 120.0, "current_price": 135.0, "rs_20d_pct": 18.0, "initial_stop_loss": 110.0},
+        {"ticker": "CBRS", "shares": 5, "avg_cost": 120.0, "current_price": 111.0, "rs_20d_pct": -6.0, "initial_stop_loss": 100.0},
+    ]
+    report = run_position_lifecycle_report(
+        holdings,
+        total_equity_usd=1800.0,
+        high_water_mark_usd=2100.0,  # -14.29% -> LOCKDOWN
+        fetch_events=False,
+        as_of_date=date(2027, 1, 1),
+    )
+    assert report["risk_budget"]["tier"] == "LOCKDOWN"
+    assert len(report["same_chain_swaps"]) == 1
+    assert report["same_chain_swaps"][0]["sell_laggard"] == "CBRS"
+    assert report["same_chain_swaps"][0]["rotate_to_leader"] == "NVDA"
+    # Top RS leader (NVDA) is spared from forced LOCKDOWN trim while CBRS gets trimmed
+    by_tk = {p["ticker"]: p for p in report["positions"]}
+    assert by_tk["CBRS"]["state"] == "TRIM"
+    assert by_tk["NVDA"]["state"] == "CONFIRMED"
+
+
+def test_chain_lead_lag_signals_synthetic():
+    idx = pd.date_range("2026-09-01", periods=80, freq="B")
+    rng = np.random.default_rng(42)
+    base = 100.0 + np.cumsum(rng.normal(0.0, 0.5, size=80))
+    # Leader NVDA surges +15% in last 5 days
+    leader_close = base.copy()
+    leader_close[-5:] = leader_close[-6] * np.linspace(1.03, 1.15, 5)
+    # Follower ANET stays flat (+0.2%)
+    follower_close = base.copy()
+    follower_close[-5:] = follower_close[-6] * 1.002
+
+    ohlcv = {
+        "NVDA": pd.DataFrame({"Close": leader_close}, index=idx),
+        "ANET": pd.DataFrame({"Close": follower_close}, index=idx),
+    }
+    res = compute_chain_lead_lag_signals("OPTICAL_INTERCONNECT", lookback_days=5, ohlcv_override=ohlcv)
+    assert res["actionable_count"] == 1
+    sig = res["actionable_signals"][0]
+    assert sig["leader"] == "NVDA"
+    assert sig["follower"] == "ANET"
+    assert sig["signal_type"] == "CATCH_UP_LONG"
+    assert sig["propagation_gap_pct"] > 5.0
+
+
+def test_pit_snapshot_append_only_and_derived_signals(tmp_path: Path):
+    base = tmp_path / "pit_snapshots"
+    for day, tgt, iv in [
+        ("2027-01-01", 150.0, 0.40),
+        ("2027-01-02", 155.0, 0.45),
+        ("2027-01-03", 160.0, 0.50),
+        ("2027-01-04", 162.0, 0.55),
+        ("2027-01-05", 165.0, 0.60),
+    ]:
+        fp = base / "estimates_options" / f"{day}.jsonl"
+        _write_pit_file_append_only(
+            fp,
+            [
+                {
+                    "snapshot_date": day,
+                    "ticker": "MRVL",
+                    "estimates": {"target_mean_price": tgt},
+                    "options": {"atm_iv": iv},
+                    "status": "ok",
+                }
+            ],
+        )
+
+    # Attempt overwrite of existing date must be ignored (immutable PIT)
+    _write_pit_file_append_only(
+        base / "estimates_options" / "2027-01-01.jsonl",
+        [{"snapshot_date": "2027-01-01", "ticker": "MRVL", "estimates": {"target_mean_price": 999.0}}],
+    )
+
+    hist = read_pit_alpha_history("MRVL", base_dir=base, live_fallback=False)
+    assert hist["history_days"] == 5
+    assert hist["derived_signals"]["target_price_revision_pct"] == 10.0  # 150 -> 165
+    assert hist["derived_signals"]["iv_percentile"] == 100.0
+
+
+def test_v4_mcp_tool_wrappers():
+    rb = json.loads(mcp_get_risk_budget(9300, 10000))
+    assert rb["error_code"] is None
+    assert rb["model_version"] == "quant-studio-v4.0"
+    assert rb["data"]["tier"] == "CAUTION"
+
+    holdings_json = json.dumps([
+        {"ticker": "NVDA", "shares": 5, "avg_cost": 100.0, "current_price": 122.0, "initial_stop_loss": 90.0, "event_days": 30}
+    ])
+    lc = json.loads(get_position_lifecycle(holdings_json))
+    assert lc["error_code"] is None
+    assert lc["data"]["positions"][0]["state"] == "HOLD"
+
+    acts = json.loads(evaluate_position_actions(holdings_json, total_equity_usd=2200.0, high_water_mark_usd=2200.0))
+    assert acts["error_code"] is None
+    assert acts["data"]["risk_budget"]["tier"] == "NORMAL"

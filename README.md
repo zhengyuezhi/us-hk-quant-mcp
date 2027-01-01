@@ -48,7 +48,10 @@ python -m quant_studio.entrypoint
 
 ## 核心能力与云端部署
 
-- **33 个 MCP 工具**：覆盖实时/准实时快照、技术风控体检、多源融合诊断（v2）、数据质量 A/B/C 闸门、事件日历、资金流向、账户感知整手订单票据、主题链压力测试与决策台账（v3.1）。
+- **38 个 MCP 工具（v4.0 专业交易台版）**：
+  - 核心 + v2 + v3.1（33 个）：实时/准实时快照、技术风控体检、多源融合诊断、数据质量 A/B/C 闸门、事件日历、资金流向、账户感知整手订单票据、主题链压力测试与决策台账。
+  - v4.0 新增（5 个）：`get_position_lifecycle`（6 状态持仓机）、`evaluate_position_actions`（每日动作清单 + 同链 RS 换强去弱）、`get_risk_budget`（资金曲线三档回撤治理）、`get_chain_lead_lag_signals`（美港股产业链领先-滞后传导图谱）、`get_pit_alpha_snapshot`（自建 PIT 预期/期权/港股供给历史快照）。
+- **每日 PIT 数据资产管线**：`.github/workflows/v4_pit_daily_sync.yml` 每个交易日收盘后自动追加只读 PIT 快照至 `data/pit_snapshots/`（永不覆盖历史）。
 - **Hugging Face Spaces / Render 部署**：见 [docs/HF_SPACES_DEPLOY.md](docs/HF_SPACES_DEPLOY.md)。
 
 > ⚠️ 本项目所有模型、评分与风控位仅用于量化研究与模拟参考，不构成投资建议。

@@ -27,6 +27,7 @@ from quant_studio.analytics.optimizer import StrategyOptimizer
 from quant_studio.analytics.risk import PortfolioRiskAnalyzer
 from quant_studio.api.mcp_v2_tools import register_institutional_v2_tools
 from quant_studio.api.mcp_v3_tools import register_v3_tools
+from quant_studio.api.mcp_v4_tools import register_v4_tools
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.config.settings import get_settings
 from quant_studio.data.cache import MarketDataService
@@ -49,9 +50,10 @@ optimizer = StrategyOptimizer(backtester=backtester)
 risk_analyzer = PortfolioRiskAnalyzer(data_service=data_service)
 recommender = StockRecommender(data_service=data_service)
 
-# 无损挂载 4 个机构级 v2 工具 + 10 个 v3.1 决策闭环工具
+# 无损挂载 4 个机构级 v2 工具 + 10 个 v3.1 决策闭环工具 + 5 个 v4.0 交易台生命周期/PIT/传导工具
 register_institutional_v2_tools(mcp)
 register_v3_tools(mcp)
+register_v4_tools(mcp)
 
 
 @mcp.custom_route("/health", methods=["GET"])
@@ -83,7 +85,7 @@ async def health_check(request):
     return JSONResponse(
         {
             "status": "ok",
-            "version": "3.1.0",
+            "version": "4.0.0",
             "rss_mb": rss_mb,
             "mem_limit_mb": mem_limit_mb,
             "mem_pct": mem_pct,
