@@ -103,6 +103,49 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
             flag = "🚨 已触发" if ar["breached"] else "👀 观察中"
             lines.append(f"- {flag} **{ar['ticker']} ({ar['label']})**：现价 `{ar['last_price']}` vs 触发位 `{ar['trigger_price']}`（偏离 `{ar['dist_pct']:+.2f}%`）")
 
+    # P1-5: 盘前飞书推送附当日候选 Fail-Closed 门槛通过情况（0 通过时明牌建议空仓观望）
+    candidate_gate_rows: list[dict[str, Any]] = []
+    try:
+        from quant_studio.analytics.fusion_engine import FusionSignalEngine
+        from quant_studio.data.snapshot_loader import load_json_snapshot
+
+        inst_snap = load_json_snapshot("institutional_snapshot.json") or {}
+        tw = inst_snap.get("combined_target_weights_pct") or {}
+        fse = FusionSignalEngine()
+        for tk in list(tw.keys())[:6]:
+            try:
+                fr = fse.evaluate(tk, intraday_interval="1d")
+                f_score = round(float(getattr(fr, "fusion_score", 0.0)), 1)
+                conv = round(float(getattr(fr, "conviction_pct", 0.0)), 1)
+                veto = bool(getattr(fr, "hard_veto", False))
+                passed = (f_score >= 15.0) and (conv >= 55.0) and (not veto)
+                candidate_gate_rows.append({
+                    "ticker": tk,
+                    "fusion_score": f_score,
+                    "conviction_pct": conv,
+                    "hard_veto": veto,
+                    "passed": passed,
+                    "status": "PASS" if passed else "NO-TRADE",
+                })
+            except Exception:
+                candidate_gate_rows.append({"ticker": tk, "fusion_score": None, "conviction_pct": None, "hard_veto": False, "passed": False, "status": "NO-TRADE"})
+    except Exception:
+        pass
+
+    passed_cands = [c for c in candidate_gate_rows if c.get("passed")]
+    lines.append("\n**📋 当日候选 Fail-Closed 门槛审查**")
+    if rb.get("new_probe_permission") != "ALLOWED":
+        lines.append(f"- 🚫 账户回撤档位为 `{rb['tier']}`（`{rb['new_probe_permission']}`）→ **明牌建议：今日禁止新开仓，优先管旧仓！**")
+    elif not passed_cands:
+        lines.append(f"- 🚫 今日 **0/{len(candidate_gate_rows)}** 只候选通过 Fail-Closed 门槛（需融合分≥+15 且置信度≥55% 且无熔断）→ **明牌建议：今日空仓观望，严禁强行开新仓！**")
+    else:
+        lines.append(f"- ✅ 今日 **{len(passed_cands)}/{len(candidate_gate_rows)}** 只候选通过门槛：")
+        for c in passed_cands:
+            lines.append(f"  - ✅ **{c['ticker']}**（融合分 `{c['fusion_score']:+.1f}` ｜ 置信度 `{c['conviction_pct']:.1f}%`）")
+    for c in candidate_gate_rows:
+        if not c.get("passed"):
+            lines.append(f"  - 🔴 `NO-TRADE` **{c['ticker']}**（融合分 `{c['fusion_score']}` ｜ 置信度 `{c['conviction_pct']}%`）")
+
     markdown = "\n".join(lines)
     payload = {
         "generated_at_cst": now_cst,
@@ -111,6 +154,8 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
         "action_queue": acts,
         "actionable_chain_signals": act_chains,
         "watch_trigger_alerts": alert_rows,
+        "candidate_gate_audit": candidate_gate_rows,
+        "passed_candidates_count": len(passed_cands),
         "pit_health": pit_h,
         "markdown": markdown,
     }
@@ -131,16 +176,17 @@ def main() -> None:
     should_send = bool(webhook) and ((not alerts_only) or bool(breached))
     if should_send:
         title = (
-            f"🚨 Quant Studio v4.6 盘中破位/触发告警（{len(breached)} 条触发）"
+            f"🚨 Quant Studio v4.8 盘中破位/触发告警（{len(breached)} 条触发）"
             if alerts_only
-            else "🎛️ Quant Studio v4.6 盘前交易台自动检查清单"
+            else "🎛️ Quant Studio v4.8 盘前交易台自动检查清单"
         )
         delivered = bool(
             send_feishu_card(
-                webhook_url=webhook,
                 title=title,
-                markdown_content=payload["markdown"],
-                header_color="red" if (breached or payload["risk_budget"]["tier"] == "LOCKDOWN") else ("orange" if payload["risk_budget"]["tier"] == "CAUTION" else "blue"),
+                markdown_body=payload["markdown"],
+                template="red" if (breached or payload["risk_budget"]["tier"] == "LOCKDOWN") else ("orange" if payload["risk_budget"]["tier"] == "CAUTION" else "blue"),
+                webhook_url=webhook,
+                secret=os.environ.get("FEISHU_WEBHOOK_SECRET", "").strip() or None,
             )
         )
 

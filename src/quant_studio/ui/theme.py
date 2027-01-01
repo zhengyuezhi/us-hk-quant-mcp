@@ -363,8 +363,33 @@ def inject_terminal_theme() -> None:
     st.markdown(TERMINAL_CSS, unsafe_allow_html=True)
 
 
-def render_page_header(title: str, subtitle: str, badge_text: str = "", badge_level: str = "green") -> None:
-    """渲染统一的机构终端顶部指挥栏（含呼吸状态灯）。"""
+def render_page_header(
+    title: str,
+    subtitle: str,
+    badge_text: str = "",
+    badge_level: str = "green",
+    as_of: str = "",
+    data_source: str = "Tencent/Sina/Yahoo · PIT",
+) -> None:
+    """渲染统一的机构终端顶部指挥栏（含呼吸状态灯 + 全站统一 as_of/来源/休市日口径条）。"""
+    from datetime import datetime, timedelta, timezone
+    from quant_studio.config.market_calendar import MarketCalendar
+
+    cst = timezone(timedelta(hours=8))
+    now_cst = datetime.now(tz=cst)
+    today_d = now_cst.date()
+    hk_open_day = MarketCalendar.is_trading_day(today_d, "HK")
+    us_open_day = MarketCalendar.is_trading_day(today_d, "US")
+    if not hk_open_day and not us_open_day:
+        cal_tag = "📅 休市日 · 行情口径：上一交易日收盘"
+    elif not hk_open_day:
+        cal_tag = "📅 港股休市（上一交易日收盘）· 美股交易日"
+    elif not us_open_day:
+        cal_tag = "📅 美股休市（上一交易日收盘）· 港股交易日"
+    else:
+        cal_tag = "🟢 美港股正常交易日"
+
+    as_of_str = as_of or now_cst.strftime("%Y-%m-%d %H:%M CST")
     badge_html = ""
     if badge_text:
         cls = f"qs-badge qs-badge-{badge_level}"
@@ -375,6 +400,9 @@ def render_page_header(title: str, subtitle: str, badge_text: str = "", badge_le
             <div>
                 <div class="qs-title">{title}</div>
                 <div class="qs-subtitle">{subtitle}</div>
+                <div style="font-size:0.74rem;color:#94A3B8;margin-top:6px;font-family:'JetBrains Mono',monospace;">
+                    🕒 as_of: {as_of_str} ｜ 来源: {data_source} ｜ {cal_tag}
+                </div>
             </div>
             <div>{badge_html}</div>
         </div>
@@ -393,30 +421,56 @@ def render_section_title(icon: str, title: str, tag: str = "") -> None:
 
 
 def render_buy_list_matrix(rows: list[dict]) -> None:
-    """渲染华尔街机构级 60/40 精选配置矩阵（代码 + 中文名 + 美港徽章 + 权重进度条 + 角色分级）。"""
+    """渲染华尔街机构级 60/40 精选配置矩阵（支持 Fail-Closed 门禁过滤、真实胜率或「数据不足」标注）。"""
     if not rows:
         return
     max_w = max((float(r.get("weight", 0.0)) for r in rows), default=15.0)
     max_w = max(max_w, 15.0)
+    has_gate = any("gate_status" in r or "p_win_pct" in r for r in rows)
     tr_html = []
     for r in rows:
         tk = str(r.get("ticker", ""))
         name = str(r.get("name", tk))
         is_hk = tk.endswith(".HK")
         mkt_pill = '<span class="qs-pill-hk">HK · 港股</span>' if is_hk else '<span class="qs-pill-us">US · 美股</span>'
-        w = float(r.get("weight", 0.0))
-        bar_pct = min(100.0, max(4.0, (w / max_w) * 100.0))
-        tier = '<span class="qs-tier-core">CORE · 核心重仓</span>' if w >= 10.0 else '<span class="qs-tier-sat">SATELLITE · 卫星配置</span>'
+        raw_w = float(r.get("raw_weight", r.get("weight", 0.0)))
+        gate = str(r.get("gate_status", "PASS" if not has_gate else "NO-TRADE")).upper()
+        is_blocked = gate in ("NO-TRADE", "NO_TRADE", "BLOCKED", "FAIL")
+        eff_w = 0.0 if is_blocked else float(r.get("weight", raw_w))
+        bar_pct = 0.0 if eff_w <= 0 else min(100.0, max(4.0, (eff_w / max_w) * 100.0))
+
+        if is_blocked:
+            tier = '<span class="qs-badge qs-badge-red" style="padding:2px 8px;font-size:0.70rem;">NO-TRADE · 门禁拦截</span>'
+            w_cell = (
+                f'<span class="qs-mono" style="font-weight:700;color:#FB7185;">0.00%</span> '
+                f'<span class="qs-mono" style="font-size:0.72rem;color:#64748B;text-decoration:line-through;">({raw_w:.1f}%)</span>'
+            )
+        else:
+            tier = '<span class="qs-tier-core">CORE · 核心重仓</span>' if eff_w >= 10.0 else '<span class="qs-tier-sat">SATELLITE · 卫星配置</span>'
+            w_cell = (
+                f'<span class="qs-bar-track"><span class="qs-bar-fill" style="width:{bar_pct:.1f}%;"></span></span>'
+                f'<span class="qs-mono" style="font-weight:700;color:#F8FAFC;">{eff_w:.2f}%</span>'
+            )
+
+        extra_td = ""
+        if has_gate:
+            p_win = r.get("p_win_pct")
+            f_score = r.get("fusion_score")
+            p_txt = f"{float(p_win):.1f}%" if isinstance(p_win, (int, float)) else "数据不足"
+            f_txt = f"{float(f_score):+.1f}" if isinstance(f_score, (int, float)) else "N/A"
+            extra_td = f'<td class="qs-mono" style="color:#CBD5E1;">{p_txt} / {f_txt}</td>'
+
         tr_html.append(
             f'<tr>'
             f'<td class="qs-mono" style="font-weight:700;color:#F8FAFC;">{tk}</td>'
             f'<td style="color:#CBD5E1;font-weight:500;">{name}</td>'
             f'<td>{mkt_pill}</td>'
-            f'<td><span class="qs-bar-track"><span class="qs-bar-fill" style="width:{bar_pct:.1f}%;"></span></span>'
-            f'<span class="qs-mono" style="font-weight:700;color:#F8FAFC;">{w:.2f}%</span></td>'
+            f'<td>{w_cell}</td>'
+            f'{extra_td}'
             f'<td>{tier}</td>'
             f'</tr>'
         )
+    extra_th = "<th>P_win / Fusion</th>" if has_gate else ""
     html = (
         '<div class="qs-matrix-wrap">'
         '<table class="qs-matrix-table">'
@@ -424,8 +478,9 @@ def render_buy_list_matrix(rows: list[dict]) -> None:
         '<th>Ticker · 代码</th>'
         '<th>Company · 公司名称</th>'
         '<th>Market · 市场</th>'
-        '<th>Target Weight · 建议仓位</th>'
-        '<th>Allocation Tier · 仓位分级</th>'
+        '<th>Target Weight · 有效仓位</th>'
+        f'{extra_th}'
+        '<th>Gate / Tier · 门禁分级</th>'
         '</tr></thead>'
         f'<tbody>{"".join(tr_html)}</tbody>'
         '</table>'

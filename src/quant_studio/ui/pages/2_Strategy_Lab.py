@@ -292,7 +292,14 @@ with tab2:
             else:
                 oos_series = pd.concat(oos_rets)
                 oos_eq = (1.0 + oos_series).cumprod()
+                bh_oos_ret = ret.reindex(oos_series.index).fillna(0.0)
+                bh_oos_eq = (1.0 + bh_oos_ret).cumprod()
                 m_oos = _calc_perf_metrics(oos_series, oos_eq)
+                m_bh_oos = _calc_perf_metrics(bh_oos_ret, bh_oos_eq)
+
+                mean_is_sh = float(np.mean([r["样本内夏普"] for r in fold_rows])) if fold_rows else 0.0
+                mean_oos_sh = float(np.mean([r["样本外夏普"] for r in fold_rows])) if fold_rows else 0.0
+                oos_decay_pct = round(((mean_is_sh - mean_oos_sh) / abs(mean_is_sh)) * 100.0, 1) if abs(mean_is_sh) > 1e-6 else 0.0
 
                 audit_wf = compute_psr_dsr(
                     oos_series,
@@ -312,11 +319,20 @@ with tab2:
                 dd_p99 = round(float(np.percentile(sim_dds, 1)), 2)
 
                 k1, k2, k3, k4, k5 = st.columns(5)
-                k1.metric("样本外拼接年化", f"{m_oos['年化收益%']}%")
-                k2.metric("样本外夏普比率", f"{m_oos['夏普比率']}")
-                k3.metric("去膨化夏普 DSR", f"{audit_wf.dsr_pct}%", f"原始 PSR {audit_wf.psr_pct}%")
-                k4.metric("蒙特卡洛 95% 极端回撤", f"{dd_p95}%", delta_color="inverse")
-                k5.metric("蒙特卡洛 99% 极端回撤", f"{dd_p99}%", delta_color="inverse")
+                k1.metric("样本外拼接年化", f"{m_oos['年化收益%']}%", f"B&H {m_bh_oos['年化收益%']}%")
+                k2.metric("样本外夏普比率", f"{m_oos['夏普比率']}", f"B&H {m_bh_oos['夏普比率']}")
+                k3.metric("IS→OOS 衰减率", f"{oos_decay_pct:+.1f}%", f"IS {mean_is_sh:.2f} → OOS {mean_oos_sh:.2f}", delta_color="inverse")
+                k4.metric("去膨化夏普 DSR", f"{audit_wf.dsr_pct}%", f"原始 PSR {audit_wf.psr_pct}%")
+                k5.metric("蒙特卡洛 95%/99% 回撤", f"{dd_p95}% / {dd_p99}%", delta_color="inverse")
+
+                if oos_decay_pct > 50.0:
+                    st.warning(f"⚠️ **过拟合衰减预警**：样本内平均夏普 `{mean_is_sh:.2f}` 跌至样本外 `{mean_oos_sh:.2f}`（衰减 `{oos_decay_pct:+.1f}%` > 50%），警惕参数过拟合！")
+
+                fig_wfa_eq = go.Figure()
+                fig_wfa_eq.add_trace(go.Scatter(x=oos_eq.index, y=oos_eq, name="WFA 样本外策略净值（扣税费）", line=dict(color="#10B981", width=2.2)))
+                fig_wfa_eq.add_trace(go.Scatter(x=bh_oos_eq.index, y=bh_oos_eq, name=f"{sym} 同期买入持有 (Buy & Hold)", line=dict(color="#94A3B8", width=1.6, dash="dash")))
+                fig_wfa_eq.update_layout(title=f"{sym} · Walk-Forward 样本外拼接净值 vs Buy & Hold 基准（IS→OOS 衰减 {oos_decay_pct:+.1f}%）")
+                st.plotly_chart(style_terminal_chart(fig_wfa_eq, height=340), width="stretch")
 
                 wf_trl = f"{audit_wf.min_trl_years} 年" if audit_wf.min_trl_years is not None else "∞"
                 if audit_wf.dsr_pct >= 90.0:

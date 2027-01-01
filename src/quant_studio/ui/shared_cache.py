@@ -326,6 +326,61 @@ def cached_stock_context(ticker: str, force_refresh: bool = False, bust_token: i
     return _cached_stock_context_impl(sym, bucket)
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_fail_closed_watchlist_impl(items_tuple: tuple[tuple[str, float], ...], bucket: int) -> list[dict]:
+    """用与 Alpha Terminal 同一套 v4.1.1 Fail-Closed 门槛并发过滤精选清单（不过门槛权重归零并标 NO-TRADE）。"""
+    _ = bucket
+    from concurrent.futures import ThreadPoolExecutor
+    from quant_studio.screener.universe import get_ticker_name
+
+    def _eval_one(pair: tuple[str, float]) -> dict:
+        tk, raw_w = pair
+        row = {
+            "ticker": tk,
+            "name": get_ticker_name(tk),
+            "raw_weight": float(raw_w),
+            "weight": 0.0,
+            "p_win_pct": None,
+            "fusion_score": None,
+            "conviction_pct": None,
+            "gate_status": "NO-TRADE",
+        }
+        try:
+            f_rep = FusionSignalEngine().evaluate(tk, intraday_interval="1d")
+            f_score = float(getattr(f_rep, "fusion_score", 0.0))
+            conv = float(getattr(f_rep, "conviction_pct", 0.0))
+            veto = bool(getattr(f_rep, "hard_veto", False))
+            p_win = getattr(f_rep, "prob_up_5d_pct", None)
+            if p_win is None:
+                # 尝试从 5 日概率锥补充真实样本外胜率（无真实数据则保持 None -> 显示「数据不足」）
+                try:
+                    fc5 = cached_five_day_forecast(tk)
+                    if fc5 is not None and getattr(fc5, "prob_up_5d_pct", None) is not None:
+                        p_win = float(fc5.prob_up_5d_pct)
+                except Exception:
+                    p_win = None
+            passed = (f_score >= 15.0) and (conv >= 55.0) and (not veto)
+            row["fusion_score"] = round(f_score, 1)
+            row["conviction_pct"] = round(conv, 1)
+            row["p_win_pct"] = round(float(p_win), 1) if isinstance(p_win, (int, float)) else None
+            row["gate_status"] = "PASS" if passed else "NO-TRADE"
+            row["weight"] = float(raw_w) if passed else 0.0
+        except Exception:
+            row["gate_status"] = "NO-TRADE"
+            row["weight"] = 0.0
+        return row
+
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(items_tuple)))) as ex:
+        return list(ex.map(_eval_one, items_tuple))
+
+
+def cached_fail_closed_watchlist_rows(tw: dict[str, float], limit: int = 8) -> list[dict]:
+    items = tuple((str(k), float(v)) for k, v in list(tw.items())[:limit])
+    if not items:
+        return []
+    return _cached_fail_closed_watchlist_impl(items, _time_bucket(300))
+
+
 def clear_realtime_market_caches() -> None:
     """主动清理盘中行情、融合评估与 5 日预测缓存（保留宏观/SEC 长缓存）。"""
     for fn in (

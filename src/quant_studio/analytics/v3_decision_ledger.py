@@ -297,3 +297,116 @@ def evaluate_v3_calibration(
         },
         "recent_decisions": enriched[-15:],
     }
+
+
+CALIBRATION_REPORT_PATH = Path("data/calibration_report_v3.json")
+
+
+def backfill_v3_ledger_outcomes(
+    *,
+    ledger_path: Path = V3_LEDGER_PATH,
+    report_path: Path = CALIBRATION_REPORT_PATH,
+    mds: MarketDataService | None = None,
+    auto_calibrate_min_samples: int = 30,
+) -> dict[str, Any]:
+    """
+    自动回填 decision_ledger_v3.jsonl 中满 1/5/20 个交易日的真实收益（ret_1d/5d/20d, first_hit, MFE/MAE），
+    并在满 5 日可验样本 >= 30 笔时自动生成 data/calibration_report_v3.json 校准报告。
+    """
+    rows = _load_ledger_rows(ledger_path)
+    if not rows:
+        summary = {
+            "updated_rows": 0,
+            "total_decisions": 0,
+            "matured_5d": 0,
+            "matured_20d": 0,
+            "target_samples": auto_calibrate_min_samples,
+            "auto_report_generated": False,
+            "status": f"WARMING_UP (0/{auto_calibrate_min_samples})",
+        }
+        return summary
+
+    svc = mds or MarketDataService()
+    price_cache: dict[str, Any] = {}
+    updated_rows = 0
+    now_iso = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for rec in rows:
+        if rec.get("ret_5d_pct") is not None and rec.get("ret_20d_pct") is not None:
+            continue
+        sym = str(rec.get("ticker") or "")
+        dt_str = str(rec.get("date") or "")
+        px0 = float(rec.get("actual_price") or rec.get("price_at_decision") or 0.0)
+        if not sym or not dt_str or px0 <= 0:
+            continue
+        if sym not in price_cache:
+            try:
+                price_cache[sym] = svc.get_ohlcv(sym, period="6mo", interval="1d")
+            except Exception:
+                price_cache[sym] = None
+        df = price_cache.get(sym)
+        if df is None or df.empty:
+            continue
+        try:
+            sub = df.loc[df.index.strftime("%Y-%m-%d") > dt_str]
+            changed = False
+            if len(sub) >= 1 and rec.get("ret_1d_pct") is None:
+                rec["ret_1d_pct"] = round((float(sub["Close"].iloc[0]) / px0 - 1.0) * 100.0, 2)
+                changed = True
+            if len(sub) >= 5 and rec.get("ret_5d_pct") is None:
+                rec["ret_5d_pct"] = round((float(sub["Close"].iloc[4]) / px0 - 1.0) * 100.0, 2)
+                changed = True
+            if len(sub) >= 20 and rec.get("ret_20d_pct") is None:
+                rec["ret_20d_pct"] = round((float(sub["Close"].iloc[19]) / px0 - 1.0) * 100.0, 2)
+                changed = True
+            win20 = sub.head(20)
+            if not win20.empty and changed:
+                rec["mfe_pct"] = round((float(win20["High"].max()) / px0 - 1.0) * 100.0, 2)
+                rec["mae_pct"] = round((float(win20["Low"].min()) / px0 - 1.0) * 100.0, 2)
+                first_hit = "NONE"
+                tp1_v = rec.get("tp1")
+                sl_v = rec.get("stop_loss")
+                for _, bar in win20.iterrows():
+                    if sl_v is not None and float(bar["Low"]) <= float(sl_v):
+                        first_hit = "SL_FIRST"
+                        break
+                    if tp1_v is not None and float(bar["High"]) >= float(tp1_v):
+                        first_hit = "TP1_FIRST"
+                        break
+                rec["first_hit"] = first_hit
+                rec["backfilled_at_utc"] = now_iso
+                updated_rows += 1
+        except Exception:
+            continue
+
+    if updated_rows > 0:
+        _write_ledger_rows(rows, ledger_path)
+
+    cal = evaluate_v3_calibration(
+        ledger_path=ledger_path,
+        mds=svc,
+        min_samples=auto_calibrate_min_samples,
+    )
+    matured_5d = int(cal.get("matured_5d") or 0)
+    matured_20d = int(cal.get("matured_20d") or 0)
+    auto_gen = matured_5d >= auto_calibrate_min_samples
+    if auto_gen:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        cal_payload = {
+            "generated_at_utc": now_iso,
+            "auto_triggered_at_samples": auto_calibrate_min_samples,
+            **cal,
+        }
+        report_path.write_text(json.dumps(cal_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return {
+        "updated_rows": updated_rows,
+        "total_decisions": len(rows),
+        "matured_5d": matured_5d,
+        "matured_20d": matured_20d,
+        "target_samples": auto_calibrate_min_samples,
+        "auto_report_generated": auto_gen,
+        "report_path": str(report_path) if auto_gen else None,
+        "status": "CALIBRATED_30+" if auto_gen else f"WARMING_UP ({matured_5d}/{auto_calibrate_min_samples})",
+        "calibration": cal,
+    }

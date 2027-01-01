@@ -487,6 +487,12 @@ def read_pit_alpha_history(
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     res = sync_all_v4_pit_snapshots()
+    try:
+        from quant_studio.analytics.v3_decision_ledger import backfill_v3_ledger_outcomes
+
+        res["decision_ledger_backfill"] = backfill_v3_ledger_outcomes(auto_calibrate_min_samples=30)
+    except Exception as exc:
+        res["decision_ledger_backfill"] = {"error": str(exc)}
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

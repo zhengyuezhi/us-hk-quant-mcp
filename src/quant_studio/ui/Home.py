@@ -523,10 +523,17 @@ st.caption(
     "想看其中某只今天具体买几股、什么价买、跌到哪止损，点上方「去查股算仓」即可。"
 )
 if tw:
-    matrix_rows = [
-        {"ticker": tk, "name": get_ticker_name(tk), "weight": w}
-        for tk, w in list(tw.items())[:8]
-    ]
+    from quant_studio.ui.shared_cache import cached_fail_closed_watchlist_rows
+
+    matrix_rows = cached_fail_closed_watchlist_rows(tw, limit=8)
+    pass_cnt = sum(1 for r in matrix_rows if r.get("gate_status") == "PASS")
+    if pass_cnt == 0:
+        st.warning(
+            "🛡️ **Fail-Closed 门禁生效**：当前精选池中 **0 只** 满足可执行门槛（融合分 ≥ +15 且置信度 ≥ 55% 且无熔断），"
+            "已自动将未达标标的有效权重归零并标注 `NO-TRADE`（与 Alpha Terminal 100% 同口径）。建议今日管住手空仓观望。"
+        )
+    else:
+        st.info(f"🛡️ **Fail-Closed 门禁同步**：今日精选池 `{pass_cnt}/{len(matrix_rows)}` 只通过可执行门槛，未通过标的已自动权重归零并标 `NO-TRADE`。")
     render_buy_list_matrix(matrix_rows)
 else:
     st.caption("正在等待云端快照同步。")

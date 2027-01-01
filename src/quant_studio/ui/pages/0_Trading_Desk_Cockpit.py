@@ -16,9 +16,11 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from quant_studio.analytics.v3_decision_ledger import backfill_v3_ledger_outcomes, evaluate_v3_calibration
 from quant_studio.analytics.v3_execution import generate_v3_order_ticket
 from quant_studio.analytics.v4_chain_graph import CHAIN_GRAPH, compute_chain_lead_lag_signals
 from quant_studio.analytics.v4_lifecycle import get_risk_budget, run_position_lifecycle_report
+from quant_studio.config.market_calendar import MarketCalendar
 from quant_studio.jobs.sync_v4_pit_snapshots import get_pit_store_health_summary, read_pit_alpha_history
 from quant_studio.ui.shared_cache import render_admin_gate, render_glossary_and_disclaimer
 from quant_studio.ui.theme import inject_terminal_theme, style_terminal_chart
@@ -117,12 +119,16 @@ except Exception:
         "recent_health_logs": [],
     }
 
-now_cst = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M 北京时间")
+now_dt = datetime.now(tz=CST)
+now_cst = now_dt.strftime("%Y-%m-%d %H:%M CST")
+_hk_td = MarketCalendar.is_trading_day(now_dt.date(), "HK")
+_us_td = MarketCalendar.is_trading_day(now_dt.date(), "US")
+_cal_note = "休市日·上一交易日收盘" if (not _hk_td and not _us_td) else ("港股休市" if not _hk_td else ("美股休市" if not _us_td else "正常交易日"))
 st.markdown(
     f"""
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:12px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
-      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.7.2</span></div>
-      <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 {now_cst} ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 ｜ 港股 {pit_health['hk_supply_days']}/60天</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
+      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.8.0</span></div>
+      <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 as_of: {now_cst}（{_cal_note}）｜ 来源: Tencent/Yahoo/PIT ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 · 港股 {pit_health['hk_supply_days']}/60天</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -181,6 +187,49 @@ elif rb["tier"] == "CAUTION":
     st.warning(f"⚠️ {rb['guidance']}")
 else:
     st.caption(f"规则状态：{rb['guidance']}")
+
+# ==================== P1-4 置顶红色止损/强制离场动作卡（永不埋在 Tab 里） ====================
+if "v4_desk_report" not in st.session_state:
+    try:
+        st.session_state["v4_desk_report"] = run_position_lifecycle_report(
+            desk_state.get("holdings") or [],
+            total_equity_usd=equity_usd,
+            high_water_mark_usd=hwm_usd,
+            prev_drawdown_tier=prev_tier,
+        )
+    except Exception:
+        pass
+
+_top_rep = st.session_state.get("v4_desk_report") or {}
+_urgent_exits = [
+    a for a in (_top_rep.get("action_queue") or [])
+    if str(a.get("action", "")).upper() in ("EXIT", "STOP_LOSS", "TRIM")
+]
+if _urgent_exits:
+    _pos_map = {str(p.get("ticker", "")): p for p in (_top_rep.get("positions") or [])}
+    _card_items = []
+    for _a in _urgent_exits:
+        _tk = str(_a.get("ticker", ""))
+        _p = _pos_map.get(_tk) or {}
+        _px = _p.get("current_price", "N/A")
+        _cost = _p.get("entry_price", "N/A")
+        _rm = _p.get("r_multiple", "N/A")
+        _card_items.append(
+            f'<div style="padding:8px 10px;border-radius:6px;background:rgba(127,29,29,0.45);border:1px solid rgba(248,113,113,0.45);margin-top:6px;">'
+            f'<span style="font-weight:700;color:#FCA5A5;">🔴 [{_a.get("action")}] {_tk} · {_a.get("name", "")}</span> '
+            f'<span class="qs-mono" style="font-size:12px;color:#FECACA;">（规则 {_a.get("rule_id")} ｜ 现价 {_px} vs 成本 {_cost} ｜ 浮动 {_rm}R ｜ 建议股数 {_a.get("suggested_shares")}）</span>'
+            f'<div style="font-size:12px;color:#FEE2E2;margin-top:3px;">{_a.get("reason", "")}</div>'
+            f'</div>'
+        )
+    st.markdown(
+        f"""
+        <div style="padding:12px 16px;border-radius:10px;background:rgba(153,27,27,0.28);border:1px solid #EF4444;border-left:5px solid #EF4444;margin:10px 0 12px 0;">
+          <div style="font-size:14px;font-weight:700;color:#FCA5A5;">🚨 持仓硬止损 / 强制处理触发（共 {len(_urgent_exits)} 只 · 请优先处理）</div>
+          {"".join(_card_items)}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 # ==================== 主功能标签页 ====================
 tab_desk, tab_chain, tab_pit = st.tabs([
@@ -512,6 +561,26 @@ with tab_pit:
             st.dataframe(pd.DataFrame(logs), use_container_width=True, hide_index=True)
         else:
             st.info("⏳ PIT 每日管线已启动，正在积累第一批快照数据（冷启动期衍生分位为空属正常现象）。")
+
+        st.divider()
+        st.markdown("#### 🎯 决策台账 5/20 日真实收益自动回填 & 30 样本校准闭环")
+        _cal_now = evaluate_v3_calibration(min_samples=30)
+        _m5 = int(_cal_now.get("matured_5d") or 0)
+        _m20 = int(_cal_now.get("matured_20d") or 0)
+        _tot_d = int(_cal_now.get("total_decisions") or 0)
+        cc1, cc2, cc3 = st.columns(3)
+        cc1.metric("台账累计决策", f"{_tot_d} 笔", f"满 5 日可验 {_m5} / 30 笔")
+        cc2.metric("满 20 日可验样本", f"{_m20} 笔", str(_cal_now.get("calibration_status", "")))
+        _brier = (_cal_now.get("forecast_calibration") or {}).get("brier_score")
+        cc3.metric("P_win 校准 Brier 分", f"{_brier:.4f}" if isinstance(_brier, (int, float)) else "待满样本", "越接近 0 越准（<0.25 优于抛硬币）")
+        st.progress(min(1.0, _m5 / 30.0), text=f"样本校准进度：{_m5}/30 笔（满 30 笔自动落盘 data/calibration_report_v3.json）")
+        if st.button("🔄 立即回填 5/20 日真实收益 & 刷新校准报告", key="btn_backfill_v3_ledger"):
+            with st.spinner("正在拉取历史收盘价并回填 1/5/20 日真实收益、MFE/MAE 与先触止盈/止损..."):
+                _bf = backfill_v3_ledger_outcomes(auto_calibrate_min_samples=30)
+            st.success(
+                f"回填完成：更新 `{_bf['updated_rows']}` 条记录 ｜ 状态 `{_bf['status']}`"
+                + (f" ｜ 已自动生成 `{_bf['report_path']}`" if _bf.get("auto_report_generated") else "")
+            )
 
         check_tk = st.text_input("抽查单票 PIT 快照 & Day-1 无前视波动/换手分位", value="MRVL")
         if st.button("查询 PIT 与 Day-1 衍生信号"):

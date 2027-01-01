@@ -533,6 +533,51 @@ if should_render_detail:
         "as_of_time": f_rep.as_of_time,
     }
 
+    # P2-7: 一键带入驾驶舱持仓成本算浮动 R（无需手动输入成本与止损）
+    try:
+        import json as _json
+        from pathlib import Path as _Path
+
+        _desk_p = _Path("data/desk_state.json")
+        _desk_holdings = []
+        if _desk_p.exists():
+            _desk_holdings = (_json.loads(_desk_p.read_text(encoding="utf-8")).get("holdings") or [])
+        _matched_h = next(
+            (h for h in _desk_holdings if normalize_ticker(str(h.get("ticker", ""))) == active_ticker and float(h.get("shares") or 0) > 0),
+            None,
+        )
+        if _matched_h is not None:
+            _sh = float(_matched_h.get("shares") or 0.0)
+            _cost = float(_matched_h.get("entry_price") or _matched_h.get("avg_cost") or 0.0)
+            _sl = float(_matched_h.get("stop_loss") or 0.0)
+            _px_now = float(f_rep.last_price)
+            _pnl_pct = ((_px_now / _cost) - 1.0) * 100.0 if _cost > 0 else 0.0
+            _pnl_cash = (_px_now - _cost) * _sh if _cost > 0 else 0.0
+            _risk_1r = (_cost - _sl) if (_cost > 0 and _sl > 0 and _cost > _sl) else (_cost * 0.08 if _cost > 0 else 1.0)
+            _float_r = (_px_now - _cost) / max(_risk_1r, 1e-6) if _cost > 0 else 0.0
+            _breached_sl = (_sl > 0 and _px_now <= _sl)
+            _border = "#EF4444" if _breached_sl else ("#10B981" if _float_r >= 0 else "#F59E0B")
+            _status_tag = "🚨 已破止损位" if _breached_sl else ("🟢 浮盈运行" if _float_r >= 0 else "🟠 浮亏观察")
+            st.markdown(
+                f"""
+                <div style="padding:10px 14px;border-radius:8px;background:rgba(15,23,42,0.72);border:1px solid {_border};border-left:4px solid {_border};margin:6px 0 10px 0;">
+                  <div style="font-size:0.84rem;font-weight:700;color:#F8FAFC;">
+                    📥 已自动带入驾驶舱持仓成本 · {active_ticker}（{_status_tag}）
+                  </div>
+                  <div class="qs-mono" style="font-size:0.82rem;color:#CBD5E1;margin-top:4px;">
+                    持仓 {_sh:g} 股 ｜ 成本 {_cost:.2f} ｜ 止损 {_sl:.2f} ｜ 现价 {_px_now:.2f} ｜ 浮盈亏 {_pnl_pct:+.2f}%（{_pnl_cash:+.2f}）｜ <b>浮动 R = {_float_r:+.2f}R</b>
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        elif _desk_holdings:
+            _held_tks = [normalize_ticker(str(h.get("ticker", ""))) for h in _desk_holdings if float(h.get("shares") or 0) > 0]
+            if _held_tks:
+                st.caption(f"💡 驾驶舱当前持仓：`{' / '.join(_held_tks)}`（切换至对应标的即可自动带入成本计算浮动 R，无需手输）。")
+    except Exception:
+        pass
+
     # 视图模式 + 短期/中长期双轨切换 + 简报导出占位栏
     c_mode, c_hz, c_dl = st.columns([2.0, 2.0, 1.0])
     view_mode = c_mode.radio(

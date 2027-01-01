@@ -61,8 +61,9 @@ render_admin_gate(sidebar_key="inst_alpha_pwd", require_login=True)
 render_page_header(
     title="Institutional Alpha & Forecast Desk · 机构级预测与风控实验室",
     subtitle="三重障碍策略预测 × 证据归因瀑布图 × 正交因子 ICIR 门禁 × 树状 HERC × 实盘滑点对账",
-    badge_text="INSTITUTIONAL DESK v4.7.1 · LIVE",
+    badge_text="INSTITUTIONAL DESK v4.8.0 · LIVE",
     badge_level="green",
+    data_source="Tencent/Yahoo · Fail-Closed Fusion + Institutional Snapshot",
 )
 
 with st.expander("术语速查 · 10 秒看懂机构指标（小白指南）", expanded=False):
@@ -132,12 +133,12 @@ with tab_fc:
                 _quick_picks = list(_tw.keys())[:10]
                 render_section_title("", "今日 60/40 防抱团精选配置清单", "INSTANT BUY LIST")
                 st.caption(
-                    f"基于 10 年跨市场实证双因子 + 树状 HERC 防抱团配权自动筛选（快照更新于 `{_snap.get('generated_at_utc', '')}`），单票硬封顶 ≤ 15%。"
+                    f"基于 10 年跨市场实证双因子 + 树状 HERC 防抱团配权自动筛选（快照更新于 `{_snap.get('generated_at_utc', '')}`），"
+                    "并实时过 Fail-Closed 门禁（未达标权重归零标 `NO-TRADE`，无真实胜率则显式标「数据不足」，绝不使用占位值）。"
                 )
-                matrix_rows = [
-                    {"ticker": tk, "name": get_ticker_name(tk), "weight": w}
-                    for tk, w in list(_tw.items())[:10]
-                ]
+                from quant_studio.ui.shared_cache import cached_fail_closed_watchlist_rows
+
+                matrix_rows = cached_fail_closed_watchlist_rows(_tw, limit=10)
                 render_buy_list_matrix(matrix_rows)
         except Exception:
             pass
