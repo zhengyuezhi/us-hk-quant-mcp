@@ -529,7 +529,7 @@ if tw:
     pass_cnt = sum(1 for r in matrix_rows if r.get("gate_status") == "PASS")
     if pass_cnt == 0:
         st.warning(
-            "🛡️ **Fail-Closed 门禁生效**：当前精选池中 **0 只** 满足可执行门槛（融合分 ≥ +15 且置信度 ≥ 55% 且无熔断），"
+            "🛡️ **Fail-Closed 门禁生效**：当前精选池中 **0 只** 满足可执行门槛（融合分 ≥ +20 且置信度 ≥ 55% 且无熔断），"
             "已自动将未达标标的有效权重归零并标注 `NO-TRADE`（与 Alpha Terminal 100% 同口径）。建议今日管住手空仓观望。"
         )
     else:

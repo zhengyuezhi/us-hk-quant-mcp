@@ -9,7 +9,7 @@ import quant_studio.data.news_events as _nw_ev_mod
 import quant_studio.data.sec_edgar as _sec_mod
 
 _need_sc_reload = False
-if getattr(_at_mod, "_ACTION_TICKET_REV", 0) < 5:
+if getattr(_at_mod, "_ACTION_TICKET_REV", 0) < 6:
     importlib.reload(_at_mod)
 if getattr(_hk_sent_mod, "_HK_SENTIMENT_REV", 0) < 3:
     importlib.reload(_hk_sent_mod)

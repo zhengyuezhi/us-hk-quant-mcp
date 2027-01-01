@@ -162,10 +162,10 @@ def evaluate_data_quality(
         executable = True
         summary_reason = "价格、模型方向、覆盖率与事件日历校验全部通过"
 
-    # 全局 Fail-Closed 统一门禁：融合分 < +15、置信度 < 55% 时，数据等级不可覆盖 NO-TRADE 结论
+    # 全局 Fail-Closed 统一门禁：与后端单票仓位上限严格对齐（融合分 < +20、置信度 < 55% 均拦截）
     direction_override_reasons: list[str] = []
-    if fusion_score is not None and fusion_score < 15.0:
-        direction_override_reasons.append(f"融合分未达入场门槛 ({fusion_score:+.1f} < +15.0)")
+    if fusion_score is not None and fusion_score < 20.0:
+        direction_override_reasons.append(f"融合分未达入场门槛 ({fusion_score:+.1f} < +20.0)")
     if conviction_pct is not None and conviction_pct < 55.0:
         direction_override_reasons.append(f"置信度低于硬门槛 ({conviction_pct:.1f}% < 55.0%)")
     direction_override_note = (

@@ -118,7 +118,7 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
                 f_score = round(float(getattr(fr, "fusion_score", 0.0)), 1)
                 conv = round(float(getattr(fr, "conviction_pct", 0.0)), 1)
                 veto = bool(getattr(fr, "hard_veto", False))
-                passed = (f_score >= 15.0) and (conv >= 55.0) and (not veto)
+                passed = (f_score >= 20.0) and (conv >= 55.0) and (not veto)
                 candidate_gate_rows.append({
                     "ticker": tk,
                     "fusion_score": f_score,
@@ -137,7 +137,7 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
     if rb.get("new_probe_permission") != "ALLOWED":
         lines.append(f"- 🚫 账户回撤档位为 `{rb['tier']}`（`{rb['new_probe_permission']}`）→ **明牌建议：今日禁止新开仓，优先管旧仓！**")
     elif not passed_cands:
-        lines.append(f"- 🚫 今日 **0/{len(candidate_gate_rows)}** 只候选通过 Fail-Closed 门槛（需融合分≥+15 且置信度≥55% 且无熔断）→ **明牌建议：今日空仓观望，严禁强行开新仓！**")
+        lines.append(f"- 🚫 今日 **0/{len(candidate_gate_rows)}** 只候选通过 Fail-Closed 门槛（需融合分≥+20 且置信度≥55% 且无熔断）→ **明牌建议：今日空仓观望，严禁强行开新仓！**")
     else:
         lines.append(f"- ✅ 今日 **{len(passed_cands)}/{len(candidate_gate_rows)}** 只候选通过门槛：")
         for c in passed_cands:

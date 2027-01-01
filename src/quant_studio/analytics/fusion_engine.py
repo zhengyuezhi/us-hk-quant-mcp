@@ -371,7 +371,8 @@ class FusionSignalEngine:
         weighted_std = math.sqrt(max(0.0, weighted_var))
         conflict_pct = round(min(100.0, (weighted_std / 80.0) * 100.0), 1)
 
-        conflict_damping = max(0.58, 1.0 - 0.42 * (conflict_pct / 100.0))
+        # 高分歧强衰减（下限 0.35：分歧 100% 时仅保留 35% 信号，避免高分歧虚高）
+        conflict_damping = max(0.35, 1.0 - 0.65 * (conflict_pct / 100.0))
         fusion_score = round(float(np.clip(raw_fusion * conflict_damping, -100.0, 100.0)), 1)
 
         if conflict_pct >= 45.0:

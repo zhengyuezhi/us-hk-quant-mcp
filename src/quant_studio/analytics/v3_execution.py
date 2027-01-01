@@ -301,7 +301,7 @@ def rank_v3_watchlist_opportunities(
             event_penalty = -15.0 if dq["event_guard_triggered"] else 0.0
             rank_score = round(max(0.0, min(100.0, grade_pts + fusion_pts + conv_pts + entry_prox_pts + chain_penalty + event_penalty)), 1)
 
-            can_execute = bool(dq["executable"]) and affordable and (float(f.fusion_score) >= 15.0) and (not f.hard_veto)
+            can_execute = bool(dq["executable"]) and affordable and (float(f.fusion_score) >= 20.0) and (not f.hard_veto)
             scored.append({
                 "ticker": sym,
                 "name": get_ticker_name(sym),

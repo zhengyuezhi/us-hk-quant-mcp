@@ -18,7 +18,7 @@ except Exception:
     TradeLedger = None  # type: ignore
 
 PORTFOLIO_JSON_PATH = Path("data/paper_portfolio.json")
-_ACTION_TICKET_REV = 5
+_ACTION_TICKET_REV = 6
 SIGNAL_LEDGER_PATH = Path("data/signal_ledger.jsonl")
 CALIBRATED_WEIGHTS_PATH = Path("data/calibrated_weights.json")
 FULL_AUDIT_PATH = Path("data/full_audit_report.json")
@@ -595,7 +595,17 @@ def build_action_ticket(
     est_p = max(0.35, min(0.72, 0.50 + (float(fusion.fusion_score) / 220.0) * conv_w))
     payoff_b = max(0.6, (tp1 - px) / max(px - sl, px * 0.01))
     kelly_full = (est_p * payoff_b - (1.0 - est_p)) / payoff_b
-    kelly_frac_pct = max(0.0, kelly_full * 0.30 * 100.0)  # 0.30x 保守分数凯利
+    # 校准门控凯利：台账未满 30 笔校准前锁死 0.15× 保守分数凯利，满 30 笔校准报告落地后再放宽至 0.30×
+    _kelly_mult = 0.15
+    try:
+        _cal_rep_p = Path("data/calibration_report_v3.json")
+        if _cal_rep_p.exists():
+            _cal_d = json.loads(_cal_rep_p.read_text(encoding="utf-8"))
+            if int(_cal_d.get("matured_5d") or 0) >= 30:
+                _kelly_mult = 0.30
+    except Exception:
+        pass
+    kelly_frac_pct = max(0.0, kelly_full * _kelly_mult * 100.0)
 
     ann_vol = (atr_val / max(px, 1e-6)) * _math.sqrt(252.0)
     vol_scale = max(0.45, min(1.25, 0.25 / max(ann_vol, 0.12)))

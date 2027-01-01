@@ -359,7 +359,7 @@ def _cached_fail_closed_watchlist_impl(items_tuple: tuple[tuple[str, float], ...
                         p_win = float(fc5.prob_up_5d_pct)
                 except Exception:
                     p_win = None
-            passed = (f_score >= 15.0) and (conv >= 55.0) and (not veto)
+            passed = (f_score >= 20.0) and (conv >= 55.0) and (not veto)
             row["fusion_score"] = round(f_score, 1)
             row["conviction_pct"] = round(conv, 1)
             row["p_win_pct"] = round(float(p_win), 1) if isinstance(p_win, (int, float)) else None
