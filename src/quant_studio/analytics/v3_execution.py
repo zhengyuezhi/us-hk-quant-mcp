@@ -21,6 +21,14 @@ from quant_studio.data.stock_events import fetch_stock_event_calendar
 from quant_studio.screener.universe import get_ticker_name
 
 
+def _analyze_directional_safe(d_eng: DirectionalSignalEngine, sym: str, interval: str = "1h"):
+    """优先使用盘中周期，若次新股/港股盘中 K 线不足则自动回退到日线 1d，避免整单报错。"""
+    try:
+        return d_eng.analyze(sym, interval=interval)
+    except Exception:
+        return d_eng.analyze(sym, interval="1d")
+
+
 def generate_v3_order_ticket(
     ticker: str,
     *,
@@ -53,7 +61,7 @@ def generate_v3_order_ticket(
         assumptions.append(f"未设定单笔最大亏损，暂按保守默认值总资产 1.5% (${max_loss_usd:,.0f}) 试算")
 
     fusion = FusionSignalEngine().evaluate(sym, intraday_interval="1h")
-    directional = DirectionalSignalEngine().analyze(sym, interval="1h")
+    directional = _analyze_directional_safe(DirectionalSignalEngine(), sym, interval="1h")
     ev_cal = fetch_stock_event_calendar(sym)
     ticket = build_action_ticket(fusion, directional, account_equity_usd=total_equity_usd, hkd_per_usd=hkd_per_usd, hk_lot_size=hk_lot_size, horizon=horizon)
 
@@ -85,8 +93,23 @@ def generate_v3_order_ticket(
     macro_cap_usd = total_equity_usd * (macro_cap_pct / 100.0) * (min(max(fusion.max_position_pct, 5.0), 15.0) / 100.0)
     budget_usd = min(deployable_usd, macro_cap_usd) * float(dq["position_multiplier"])
 
-    # 若触发 C 级或策略本身空仓/观望，直接锁 0 股
-    is_buyable = bool(dq["executable"]) and (fusion.fusion_score >= 15.0) and (not fusion.hard_veto)
+    # 若触发 C 级或策略本身空仓/观望，或赔率无法覆盖 3 倍往返交易成本，直接锁 0 股并记录原因
+    fee_rate = 0.002 if is_hk else 0.0005  # 单边预估综合费率（港股含印花税+佣金+征费）
+    round_trip_cost_pct = fee_rate * 2.0 * 100.0
+    tp1_upside_pct = ((tp1 - limit_px) / max(limit_px, 1e-6)) * 100.0
+    no_trade_reasons: list[str] = []
+    if not bool(dq["executable"]):
+        no_trade_reasons.append(f"数据质量闸门拦截（{dq['grade']} 级：{dq['summary_reason']}）")
+    if fusion.hard_veto:
+        no_trade_reasons.append("触发硬避雷熔断 (HARD VETO)")
+    if fusion.fusion_score < 15.0:
+        no_trade_reasons.append(f"融合分不足入场门槛 ({fusion.fusion_score:+.1f} < +15.0)")
+    if tp1_upside_pct < round_trip_cost_pct * 3.0:
+        no_trade_reasons.append(
+            f"第一止盈空间 ({tp1_upside_pct:.2f}%) 不足以覆盖 3× 往返成本 ({round_trip_cost_pct * 3.0:.2f}%)"
+        )
+
+    is_buyable = len(no_trade_reasons) == 0
     if not is_buyable:
         raw_shares = 0
     else:
@@ -95,10 +118,16 @@ def generate_v3_order_ticket(
         raw_shares = min(shares_by_risk, shares_by_cash)
         if is_hk:
             raw_shares = (raw_shares // max(hk_lot_size, 1)) * max(hk_lot_size, 1)
+            if raw_shares == 0:
+                one_lot_usd = round((hk_lot_size * limit_px) / fx, 2)
+                no_trade_reasons.append(
+                    f"港股一手门槛过高（1 手={hk_lot_size} 股 ≈ ${one_lot_usd:,.0f}，超出单笔风控或可用预算）"
+                )
+        elif raw_shares == 0:
+            no_trade_reasons.append("按单笔最大亏损或可用现金折算可买股数为 0")
 
     est_amount_local = round(raw_shares * limit_px, 2)
     est_amount_usd = round(est_amount_local / fx, 2)
-    fee_rate = 0.002 if is_hk else 0.0005  # 单边预估综合费率（港股含印花税+佣金+征费）
     est_fees_local = round(est_amount_local * fee_rate, 2)
     est_max_loss_local = round(raw_shares * per_share_risk_local + est_fees_local * 2.0, 2)
     est_max_loss_usd = round(est_max_loss_local / fx, 2)
@@ -133,6 +162,9 @@ def generate_v3_order_ticket(
         "currency": ccy,
         "executable": raw_shares > 0,
         "direction": "BUY_LIMIT" if raw_shares > 0 else "NO_TRADE_WATCH",
+        "no_trade_reasons": no_trade_reasons,
+        "round_trip_cost_pct": round(round_trip_cost_pct, 3),
+        "tp1_upside_pct": round(tp1_upside_pct, 2),
         "position_tier": getattr(ticket, "position_tier", ""),
         "position_tier_pct": getattr(ticket, "position_tier_pct", 0.0),
         "kelly_raw_pct": getattr(ticket, "kelly_raw_pct", 0.0),
@@ -213,7 +245,7 @@ def rank_v3_watchlist_opportunities(
         sym = normalize_ticker(raw_tk)
         try:
             f = f_eng.evaluate(sym, intraday_interval="1h")
-            d = d_eng.analyze(sym, interval="1h")
+            d = _analyze_directional_safe(d_eng, sym, interval="1h")
             ev = fetch_stock_event_calendar(sym)
             tk = build_action_ticket(f, d, account_equity_usd=total_equity_usd, hkd_per_usd=hkd_per_usd, hk_lot_size=hk_lot_size)
             dq = evaluate_data_quality(

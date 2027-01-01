@@ -103,7 +103,7 @@ def _extract_snapshot_item(values: dict[str, dict[str, Any]], series_id: str) ->
 
 def _fetch_fred_series(
     series_id: str,
-    timeout: int = 8,
+    timeout: int = 3,
     lookback_days: int = 450,
     retries: int = 1,
 ) -> pd.Series:

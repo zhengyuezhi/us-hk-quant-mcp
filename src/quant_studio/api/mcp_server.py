@@ -83,7 +83,7 @@ async def health_check(request):
     return JSONResponse(
         {
             "status": "ok",
-            "version": "2.5.0",
+            "version": "3.1.0",
             "rss_mb": rss_mb,
             "mem_limit_mb": mem_limit_mb,
             "mem_pct": mem_pct,
@@ -751,7 +751,11 @@ def main():
     app = mcp.http_app(path="/mcp")
     app.add_middleware(APIKeyMiddleware)
     port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    # 云端容器（Render / HF Spaces 等）默认监听 0.0.0.0，本地自托管默认仅绑定 127.0.0.1 防误暴露
+    in_cloud = any(os.environ.get(k) for k in ("RENDER", "SPACE_ID", "K_SERVICE", "FLY_APP_NAME"))
+    default_host = "0.0.0.0" if in_cloud else "127.0.0.1"
+    host = os.environ.get("HOST", default_host).strip() or default_host
+    uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":

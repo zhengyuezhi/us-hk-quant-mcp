@@ -466,6 +466,10 @@ class MarketDataService:
             pass
 
         price: float | None = None
+        market_cap: float | None = None
+        trailing_pe: float | None = None
+        pb_ratio: float | None = None
+        dividend_yield: float | None = None
         week52_high: float | None = None
         week52_low: float | None = None
 
@@ -477,8 +481,29 @@ class MarketDataService:
                     price = float(q["price"])
                     if q.get("name") and name == sym:
                         name = str(q["name"])
+                    if q.get("week52_high"):
+                        week52_high = float(q["week52_high"])
+                    if q.get("week52_low"):
+                        week52_low = float(q["week52_low"])
             except Exception:
                 pass
+
+        # 1.5) 80ms 腾讯免费估值补全（避免 get_stock_snapshot 估值字段全 null）
+        try:
+            from quant_studio.data.alt_fundamentals import fetch_tencent_valuation
+
+            val = fetch_tencent_valuation(sym)
+            if val:
+                if val.get("market_cap_b") is not None:
+                    market_cap = round(float(val["market_cap_b"]) * 1e9, 2)
+                if val.get("pe_ttm") is not None:
+                    trailing_pe = float(val["pe_ttm"])
+                if val.get("pb") is not None:
+                    pb_ratio = float(val["pb"])
+                if val.get("dividend_yield_pct") is not None:
+                    dividend_yield = round(float(val["dividend_yield_pct"]) / 100.0, 6)
+        except Exception:
+            pass
 
         # 2) 若实时源缺失，回退到多源 OHLCV 最新收盘价
         if price is None or price <= 0:
@@ -490,12 +515,26 @@ class MarketDataService:
                     week52_low = float(df["Low"].min())
             except Exception:
                 pass
+        elif week52_high is None or week52_low is None:
+            # 若本地已有 1y 日线缓存，零网络开销顺手补齐 52 周高低
+            try:
+                cached_1y = self._mem_cache.get((sym, "1y", "1d"))
+                if cached_1y is not None and not cached_1y[1].empty:
+                    df_1y = cached_1y[1]
+                    week52_high = round(float(df_1y["High"].max()), 4)
+                    week52_low = round(float(df_1y["Low"].min()), 4)
+            except Exception:
+                pass
 
         snap = StockSnapshot(
             ticker=sym,
             name=name,
             currency=rule.currency,
             current_price=price,
+            market_cap=market_cap,
+            trailing_pe=trailing_pe,
+            pb_ratio=pb_ratio,
+            dividend_yield=dividend_yield,
             week52_high=week52_high,
             week52_low=week52_low,
         )
