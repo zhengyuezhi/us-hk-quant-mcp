@@ -253,28 +253,50 @@ def _cached_cross_asset_pulse() -> dict:
 idx_items = _cached_sina_indices() or (rev_snap.get("indices") or [])
 sb_flow = _cached_hk_southbound()
 if idx_items:
-    extra_cols = 1 + (1 if vix_live else 0) + (1 if sb_flow else 0)
-    ic = st.columns(len(idx_items) + extra_cols)
-    for col, item in zip(ic, idx_items):
+    def _home_kpi(title: str, val: str, sub: str, sub_color: str = "#94A3B8") -> str:
+        return (
+            f'<div style="background:rgba(15,23,42,0.78);border:1px solid rgba(148,163,184,0.18);'
+            f'border-radius:10px;padding:10px 12px;min-width:0;">'
+            f'<div style="font-size:0.74rem;color:#94A3B8;line-height:1.3;">{title}</div>'
+            f'<div class="qs-mono" style="font-size:1.18rem;font-weight:700;color:#F8FAFC;margin-top:4px;line-height:1.2;">{val}</div>'
+            f'<div class="qs-mono" style="font-size:0.74rem;font-weight:600;color:{sub_color};margin-top:4px;line-height:1.3;">{sub}</div>'
+            f'</div>'
+        )
+
+    kpi_cards: list[str] = []
+    for item in idx_items:
         chg = float(item.get("chg_1d_pct", 0.0))
-        tag = "新浪实时" if item.get("source") == "sina_live" else "今日"
-        col.metric(item.get("name", item.get("ticker", "")), f"{item.get('last_price', 0):,.2f}", f"{tag} {chg:+.2f}%")
-    cursor = len(idx_items)
+        tag = "新浪实时" if item.get("source") == "sina_live" else "最近收盘"
+        c_col = "#34D399" if chg > 0 else ("#FB7185" if chg < 0 else "#94A3B8")
+        kpi_cards.append(
+            _home_kpi(item.get("name", item.get("ticker", "")), f"{item.get('last_price', 0):,.2f}", f"{tag} {chg:+.2f}%", c_col)
+        )
     if vix_live:
-        ic[cursor].metric(
-            "VIX 恐慌指数",
-            f"{vix_live['vix']:.2f}",
-            f"{vix_live['chg_pct']:+.2f}% · {vix_live['zone'].split('（')[0]}",
-            delta_color="inverse",
+        v_chg = float(vix_live["chg_pct"])
+        v_col = "#FB7185" if v_chg > 0 else "#34D399"
+        kpi_cards.append(
+            _home_kpi("VIX 恐慌指数", f"{vix_live['vix']:.2f}", f"{v_chg:+.2f}% · {vix_live['zone'].split('（')[0]}", v_col)
         )
-        cursor += 1
     if sb_flow:
-        ic[cursor].metric(
-            "港股通南向今日净流入",
-            f"{sb_flow['total_net_buy_yi']:+.2f} 亿",
-            f"沪 {sb_flow['sh2hk_net_buy_yi']:+.1f}亿 / 深 {sb_flow['sz2hk_net_buy_yi']:+.1f}亿",
+        sb_v = float(sb_flow["total_net_buy_yi"])
+        sb_col = "#34D399" if sb_v >= 0 else "#FB7185"
+        kpi_cards.append(
+            _home_kpi(
+                "港股通南向净流入",
+                f"{sb_v:+.2f} 亿",
+                f"沪 {sb_flow['sh2hk_net_buy_yi']:+.1f}亿 / 深 {sb_flow['sz2hk_net_buy_yi']:+.1f}亿",
+                sb_col,
+            )
         )
-    ic[-1].metric("核心股上涨比例", f"{up_ratio:.0f}%", "超过 55% 才算偏强")
+    kpi_cards.append(
+        _home_kpi("核心股上涨比例", f"{up_ratio:.0f}%", "超过 55% 才算偏强", "#34D399" if up_ratio >= 55 else "#94A3B8")
+    )
+    st.markdown(
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:8px 0 10px 0;">'
+        + "".join(kpi_cards)
+        + "</div>",
+        unsafe_allow_html=True,
+    )
 
 # 全球跨资产秒级领先指标条（汇率 · 美股盘前期货 · 港股夜期 · 黄金原油，每 60 秒自动更新）
 ca_pulse = _cached_cross_asset_pulse()
@@ -290,7 +312,7 @@ if ca_items:
         c_col = "#34D399" if chg > 0 else ("#FB7185" if chg < 0 else "#94A3B8")
         cells.append(
             f'<div style="background:rgba(15,23,42,0.72);border:1px solid rgba(148,163,184,0.12);'
-            f'border-radius:8px;padding:8px 10px;">'
+            f'border-radius:8px;padding:8px 10px;min-width:0;">'
             f'<div style="font-size:0.70rem;color:#94A3B8;">{it["name"]}</div>'
             f'<div class="qs-mono" style="font-size:0.94rem;font-weight:700;color:#F8FAFC;margin-top:2px;">{it["price"]}</div>'
             f'<div class="qs-mono" style="font-size:0.74rem;font-weight:600;color:{c_col};">{chg:+.2f}%</div>'
@@ -298,7 +320,7 @@ if ca_items:
         )
     if cells:
         st.markdown(
-            f'<div style="display:grid;grid-template-columns:repeat({len(cells)},1fr);gap:8px;margin:10px 0 6px 0;">'
+            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin:10px 0 6px 0;">'
             + "".join(cells)
             + "</div>",
             unsafe_allow_html=True,

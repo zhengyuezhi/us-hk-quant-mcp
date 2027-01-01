@@ -192,23 +192,23 @@ with r1_l:
 with r1_r:
     br = review.get("breadth", {})
     indices = review.get("indices", [])
-    ic1, ic2, ic3 = st.columns([1.2, 1.0, 1.0])
-    with ic1:
-        st.markdown('<div class="rv-card-title">2. 核心指数盘型（含 20日趋势）</div>', unsafe_allow_html=True)
-        for idx_item in indices:
-            c_pct = idx_item["chg_1d_pct"]
-            col = "#34D399" if c_pct >= 0 else "#FB7185"
-            spark_svg = _svg_sparkline(idx_item.get("sparkline", []), color=col)
-            st.markdown(
-                f"""
-                <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid rgba(148,163,184,0.10);">
-                    <span style="color:#CBD5E1;font-size:0.84rem;min-width:110px;">{idx_item['label']}</span>
-                    <span>{spark_svg}</span>
-                    <span class="qs-mono" style="color:{col};font-weight:700;font-size:0.84rem;text-align:right;">{idx_item['last_price']} ({c_pct:+.2f}%)</span>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+    # 分两行排布：上行全宽显示核心指数盘型，下行左右分列显示广度环图与明细，彻底杜绝窄屏遮挡
+    st.markdown('<div class="rv-card-title">2. 核心指数盘型（含 20日趋势）</div>', unsafe_allow_html=True)
+    for idx_item in indices:
+        c_pct = idx_item["chg_1d_pct"]
+        col = "#34D399" if c_pct >= 0 else "#FB7185"
+        spark_svg = _svg_sparkline(idx_item.get("sparkline", []), color=col)
+        st.markdown(
+            f"""
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid rgba(148,163,184,0.10);">
+                <span style="color:#CBD5E1;font-size:0.84rem;white-space:nowrap;">{idx_item['label']}</span>
+                <span>{spark_svg}</span>
+                <span class="qs-mono" style="color:{col};font-weight:700;font-size:0.84rem;text-align:right;white-space:nowrap;">{idx_item['last_price']} ({c_pct:+.2f}%)</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    ic2, ic3 = st.columns([1.0, 1.2])
     with ic2:
         donut = go.Figure(
             go.Pie(
