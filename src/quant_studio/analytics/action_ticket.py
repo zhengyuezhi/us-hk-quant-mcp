@@ -18,6 +18,7 @@ except Exception:
     TradeLedger = None  # type: ignore
 
 PORTFOLIO_JSON_PATH = Path("data/paper_portfolio.json")
+_ACTION_TICKET_REV = 2
 SIGNAL_LEDGER_PATH = Path("data/signal_ledger.jsonl")
 CALIBRATED_WEIGHTS_PATH = Path("data/calibrated_weights.json")
 FULL_AUDIT_PATH = Path("data/full_audit_report.json")
@@ -388,9 +389,35 @@ def build_action_ticket(
         else (float(directional.direction_score) > 0)
     )
 
-    # 1. 买点区间、突破价与双轨防追高红线（短期卡 45 分上限，中长期主升浪放行 [30, 100]）
-    ideal_low = round(max(0.01, min(anchor, px) * 0.992), 2)
-    ideal_high = round(max(ideal_low, min(px, max(ema20, vwap) * 1.005)), 2)
+    # 1. 止损、含费保本位与阶梯止盈（先定真实 ATR 止损，确保 止损 < 理想回踩下沿 <= 理想回踩上沿 <= 现价）
+    cost_rt = 0.004 if is_hk else 0.001
+    atr_val = None
+    if df is not None and not df.empty:
+        if "atr" in df.columns and pd.notna(df["atr"].iloc[-1]):
+            atr_val = float(df["atr"].iloc[-1])
+        elif {"High", "Low", "Close"}.issubset(df.columns) and len(df) >= 14:
+            _tr = (df["High"].astype(float) - df["Low"].astype(float)).tail(14).mean()
+            if pd.notna(_tr) and _tr > 0:
+                atr_val = float(_tr)
+    if not atr_val or atr_val <= 0:
+        atr_val = px * (0.035 if is_hk else 0.025)
+
+    # 若 fusion.stop_loss >= px（空头趋势下 fusion 给的是空头上方止损），多头参考止损改按 2×ATR 下方计算
+    raw_sl = float(fusion.stop_loss)
+    if 0 < raw_sl < px * 0.985:
+        sl = round(max(px * 0.82, raw_sl), 2)
+    else:
+        sl = round(max(px * 0.82, min(px * 0.96, px - 2.0 * atr_val)), 2)
+
+    # 2. 买点区间、突破价与双轨防追高红线（硬约束：sl < ideal_low <= ideal_high <= px）
+    entry_floor = round(sl + max(0.01, (px - sl) * 0.35), 2)
+    raw_low = min(anchor, px * 0.988) if px >= ema20 else (px - 0.8 * atr_val)
+    ideal_low = round(min(px, max(entry_floor, raw_low)), 2)
+    raw_high = min(px, max(ema20, vwap) * 1.002) if px >= ema20 else px
+    ideal_high = round(min(px, max(ideal_low, raw_high)), 2)
+    if ideal_low <= sl:
+        ideal_low = round(min(px, sl + max(0.01, (px - sl) * 0.35)), 2)
+        ideal_high = round(max(ideal_low, min(px, ideal_high)), 2)
     dist_from_ema_pct = (px / max(ema20, 1e-6) - 1.0) * 100.0
 
     recent_high = float(df["High"].tail(10).max()) if (df is not None and "High" in df.columns and not df.empty) else px * 1.02
@@ -409,10 +436,7 @@ def build_action_ticket(
         else None
     )
 
-    # 2. 止损、含费保本位与阶梯止盈
-    cost_rt = 0.004 if is_hk else 0.001
-    sl = round(min(float(fusion.stop_loss), px * 0.985), 2)
-    risk_r = max(px - sl, px * 0.02)
+    risk_r = max(px - sl, px * 0.025)
     be_trigger = round(px + 1.0 * risk_r, 2)
     net_be_px = round(px * (1.0 + cost_rt + 0.001), 2)
     tp2_mult = 2.5 if is_short else 3.5
