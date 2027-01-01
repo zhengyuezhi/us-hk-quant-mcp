@@ -420,31 +420,67 @@ def get_account_state_readonly() -> str:
 
 
 def get_realtime_quote_orderbook(ticker: str) -> str:
-    """v3.1 实时行情与盘口接口（在验收 Futu quote:read 前，提供免费准实时快照并明确标注无买卖一档盘口与延迟说明）。"""
+    """v3.1 实时行情与盘口接口（在验收 Futu quote:read 前，提供腾讯+Yahoo 免费准实时快照并明确标注无买卖一档盘口与延迟说明）。"""
     t0 = time.perf_counter()
     sym = normalize_ticker(ticker)
     try:
-        snap = MarketDataService().get_snapshot(sym)
+        import urllib.request
+
+        last_px: float | None = None
+        chg_pct: float | None = None
+        vol: float | None = None
+        quote_time: str | None = None
+        src_used = "tencent_quote"
+
+        # 1) 优先 80ms 腾讯财经实时行情（含涨跌幅、成交量、行情时间戳）
+        try:
+            q_code = f"hk{sym.replace('.HK', '').zfill(5)}" if sym.endswith(".HK") else f"us{sym.replace('-', '.').upper()}"
+            raw = urllib.request.urlopen(
+                urllib.request.Request(f"https://qt.gtimg.cn/q={q_code}", headers={"User-Agent": "Mozilla/5.0"}),
+                timeout=4,
+            ).read().decode("gbk", errors="ignore")
+            if '"' in raw and "~" in raw:
+                parts = raw.split('"')[1].split("~")
+                if len(parts) > 36 and parts[3]:
+                    last_px = float(parts[3])
+                    if parts[32]:
+                        chg_pct = float(parts[32])
+                    if parts[36]:
+                        vol = float(parts[36])
+                    if len(parts) > 30 and parts[30]:
+                        quote_time = str(parts[30]).strip()
+        except Exception:
+            pass
+
+        # 2) 兜底 MarketDataService.get_snapshot
+        if last_px is None:
+            snap = MarketDataService().get_snapshot(sym)
+            last_px = getattr(snap, "current_price", None)
+            src_used = "yfinance_snapshot"
+
         val = fetch_tencent_valuation(sym)
         payload = {
             "ticker": sym,
             "name": get_ticker_name(sym),
-            "last_price": snap.current_price,
-            "change_pct": snap.change_pct,
+            "last_price": last_px,
+            "change_pct": chg_pct,
+            "volume": vol,
+            "quote_time": quote_time,
             "bid1": None,
             "ask1": None,
             "orderbook_available": False,
             "futu_quote_read_verified": False,
             "valuation_tencent": val,
-            "latency_note": "当前为免费准实时源（Yahoo/新浪/腾讯），尚未验收 Futu quote:read 买卖盘口，盘中触发请结合券商屏幕价复核。",
+            "latency_note": "当前为免费准实时源（腾讯财经/Yahoo），尚未验收 Futu quote:read 买卖盘口，盘中触发请结合券商屏幕价复核。",
         }
         return _to_json(
             build_v3_envelope(
                 payload,
-                source="free_near_realtime_quote",
+                source=src_used,
                 started_ts=t0,
-                coverage=75.0,
-                missing_fields=["bid1", "ask1"],
+                coverage=80.0 if last_px is not None else 0.0,
+                missing_fields=["bid1", "ask1"] + (["last_price"] if last_px is None else []),
+                stale=(last_px is None),
                 warnings=["未验收 Futu quote:read 买卖盘口，仅作定时检查与参考"],
             )
         )
