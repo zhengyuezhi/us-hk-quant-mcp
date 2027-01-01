@@ -31,7 +31,7 @@ _THEME_TICKERS: dict[str, set[str]] = {
         "0981.HK", "1347.HK", "9660.HK", "0992.HK",
     },
     "OPTICAL_AI_INFRA": {
-        "ANET", "MRVL", "SMCI", "VRT", "COHR", "LITE", "DELL", "6166.HK",
+        "ANET", "MRVL", "SMCI", "VRT", "COHR", "LITE", "DELL", "AXTI", "6166.HK",
     },
     "AI_MODEL_SOFTWARE": {
         "MSFT", "PLTR", "CRM", "ORCL", "NOW", "SNOW", "ADBE", "2513.HK", "0100.HK", "0020.HK", "9888.HK",
