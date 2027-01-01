@@ -219,6 +219,51 @@ with tab_fc:
         except Exception:
             pass
 
+        # v3.1 双引擎交叉校验（Evidence Forecaster × FusionSignalEngine）：模型打架时强制降级 🔴 C 级 NO-TRADE · 0 股
+        _cross_conflict = False
+        _cross_msg = None
+        try:
+            from quant_studio.analytics.fusion_engine import FusionSignalEngine as _FSE
+            from quant_studio.analytics.v3_quality import evaluate_data_quality as _eval_dq
+            import quant_studio.data.stock_events as _ev_mod_pre
+
+            if getattr(_ev_mod_pre, "_STOCK_EVENTS_REV", 0) < 6:
+                _ev_mod_pre = importlib.reload(_ev_mod_pre)
+            _f_cross = _FSE().evaluate(sym, intraday_interval="1h")
+            _ev_pre = _ev_mod_pre.fetch_stock_event_calendar(sym)
+            _dq_cross = _eval_dq(
+                sym,
+                fusion_score=_f_cross.fusion_score,
+                conviction_pct=_f_cross.conviction_pct,
+                conflict_pct=_f_cross.conflict_pct,
+                coverage_pct=_f_cross.data_coverage_pct,
+                hard_veto=_f_cross.hard_veto,
+                forecast_prob_up_pct=rep.win_prob_pct,
+                event_cal=_ev_pre,
+                account_state_known=False,
+            )
+            if _dq_cross["grade"] == "C":
+                _cross_conflict = True
+                plan["recommended_shares"] = 0
+                plan["estimated_cost"] = 0.0
+                plan["max_loss_cash"] = 0.0
+                plan["headline"] = f"🔴 暂时别买（v3.1 C 级拦截 · NO-TRADE · 建议 0 股）"
+                plan["coach_advice"] = (
+                    f"{_dq_cross['summary_reason']}（20日证据胜率 {rep.win_prob_pct:.1f}% / EV {rep.expected_value_r:+.2f}R "
+                    f"vs 多源融合分 {_f_cross.fusion_score:+.1f} / 分歧度 {_f_cross.conflict_pct:.1f}%），按纪律观望不硬凑方向。"
+                )
+            elif _dq_cross["grade"] == "B" and plan["recommended_shares"] > 0:
+                _lot = max(int(plan.get("lot_size") or 1), 1)
+                _half = (int(plan["recommended_shares"]) // 2 // _lot) * _lot
+                plan["recommended_shares"] = _half
+                plan["estimated_cost"] = round(_half * rep.last_price, 2)
+                plan["max_loss_cash"] = round(_half * max(rep.last_price - plan["stop_loss_price"], 0.0), 2)
+                _cross_msg = f"🟡 **v3.1 数据可信度 B 级（仓位已自动减半）**：{_dq_cross['summary_reason']}（多源融合分 `{_f_cross.fusion_score:+.1f}`）"
+            else:
+                _cross_msg = f"🟢 **v3.1 双引擎同向共振（A 级可执行）**：20日证据胜率 `{rep.win_prob_pct:.1f}%` × 多源融合分 `{_f_cross.fusion_score:+.1f}` 方向一致。"
+        except Exception:
+            pass
+
         # 黄金三段式输出（信息零重复）：1) 傻瓜算仓 4 KPI -> 2) 小白 4 问直答 -> 3) 仪表盘与价格锥图
         _verdict_msg = f"**{plan['headline']}** — {plan['coach_advice']}"
         if "🔴" in plan["headline"]:
@@ -227,6 +272,8 @@ with tab_fc:
             st.warning(_verdict_msg)
         else:
             st.success(_verdict_msg)
+        if _cross_msg:
+            (st.warning if _cross_msg.startswith("🟡") else st.info)(_cross_msg)
         p1, p2, p3, p4 = st.columns(4)
         p1.metric("建议买入股数", f"{plan['recommended_shares']} 股", f"每手 {plan['lot_size']} 股")
         p2.metric("预计需要资金", f"{plan['estimated_cost']:,.0f} {plan['currency']}")
