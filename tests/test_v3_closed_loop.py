@@ -106,3 +106,35 @@ def test_account_readonly_honest_unknown_envelope():
     assert raw["data"]["status"] == "UNKNOWN"
     assert raw["data"]["connected"] is False
     assert "as_of" in raw and "model_version" in raw
+
+
+def test_fractional_kelly_tiers_and_immediate_entry_timing():
+    from types import SimpleNamespace
+    import pandas as pd
+    from quant_studio.analytics.action_ticket import build_action_ticket
+
+    # 场景1：多头共振且现价贴近 EMA20（+0.9%），应允许「立即入仓」且给标准/重仓级别
+    px = 100.9
+    df = pd.DataFrame({
+        "Close": [px] * 15,
+        "High": [px + 1.5] * 15,
+        "Low": [px - 1.5] * 15,
+        "ema20": [100.0] * 15,
+        "st_dir": [1] * 15,
+        "atr": [1.5] * 15,
+    })
+    f = SimpleNamespace(
+        ticker="AAPL", last_price=px, fusion_score=38.0, conviction_pct=85.0,
+        stop_loss=96.0, take_profit_2r=112.0, action="看多", max_position_pct=15.0,
+        hard_veto=False, flags=[], summary="", flip_trigger_price=99.0,
+    )
+    d = SimpleNamespace(df=df, vwap=100.2, direction_score=25.0, flip_price=99.0, signal_label="多头", strategy_adjustment="", action="", flip_status="")
+    tk = build_action_ticket(f, d, market_gate_open=True, market_gate_note="OK", horizon="mid_long_term")
+    assert tk.entry_timing_mode == "IMMEDIATE_ENTRY"
+    assert tk.position_tier_pct >= 6.0
+
+    # 场景2：空头/避雷熔断，应强制 0% 清仓/观望
+    f_veto = SimpleNamespace(**{**f.__dict__, "hard_veto": True})
+    tk_veto = build_action_ticket(f_veto, d, market_gate_open=True, market_gate_note="OK")
+    assert tk_veto.entry_timing_mode == "NO_ENTRY"
+    assert tk_veto.position_tier_pct == 0.0
