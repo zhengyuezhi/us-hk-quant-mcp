@@ -19,6 +19,7 @@ jobs:
         env:
           MCP_HEALTH_BASE_URL: ${{ secrets.MCP_HEALTH_BASE_URL }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
         run: |
           sleep 120
           python scripts/post_deploy_smoke_gate.py

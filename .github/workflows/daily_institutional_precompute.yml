@@ -55,10 +55,13 @@ jobs:
           [ -f data/forward_oos_ledger.jsonl ] && cp -f data/forward_oos_ledger.jsonl /tmp/qs_snapshots/ || true
 
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git reset --hard HEAD
+          git clean -fd data/
 
           if git ls-remote --exit-code --heads origin data-snapshots >/dev/null 2>&1; then
-            git checkout -B data-snapshots origin/data-snapshots
+            git fetch origin data-snapshots
+            git checkout -f -B data-snapshots origin/data-snapshots
           else
             git checkout --orphan data-snapshots
             git rm -rf . || true
@@ -72,5 +75,6 @@ jobs:
 
           if ! git diff --cached --quiet; then
             git commit -m "chore(snapshots): refresh institutional alpha & daily review"
+            git pull --rebase origin data-snapshots || true
             git push origin data-snapshots
           fi

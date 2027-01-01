@@ -33,14 +33,18 @@ jobs:
           if [ -f data/last_alert_state.json ]; then
             cp -f data/last_alert_state.json /tmp/last_alert_state.json
             git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git reset --hard HEAD
+            git clean -fd data/
             if git ls-remote --exit-code --heads origin data-snapshots >/dev/null 2>&1; then
-              git checkout -B data-snapshots origin/data-snapshots
+              git fetch origin data-snapshots
+              git checkout -f -B data-snapshots origin/data-snapshots
               mkdir -p data
               cp -f /tmp/last_alert_state.json data/last_alert_state.json
               git add data/last_alert_state.json
               if ! git diff --cached --quiet; then
                 git commit -m "chore(alerts): update 60m cooldown dedupe state"
+                git pull --rebase origin data-snapshots || true
                 git push origin data-snapshots
               fi
             fi

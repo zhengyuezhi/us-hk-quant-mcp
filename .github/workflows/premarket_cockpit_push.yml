@@ -24,4 +24,5 @@ jobs:
       - name: Run pre-market cockpit checklist & push to Feishu
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
         run: python -m quant_studio.jobs.daily_premarket_cockpit
