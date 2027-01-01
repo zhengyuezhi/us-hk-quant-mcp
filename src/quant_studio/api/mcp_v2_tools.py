@@ -1,5 +1,9 @@
 import json
 import math
+import time
+
+_FUSION_CACHE: dict[tuple[str, str, float], tuple[float, dict]] = {}
+_FUSION_CACHE_TTL_SEC = 900.0  # 15 分钟确定性缓存，防同一收盘日多次调用分歧度漂移并提速热路径
 
 from quant_studio.analytics.fusion_engine import FusionSignalEngine
 from quant_studio.analytics.hmm_regime import GaussianHMMRegime
@@ -32,12 +36,22 @@ def _to_json(payload: dict) -> str:
 
 
 def run_fusion_diagnose(ticker: str, intraday_interval: str = "1h", base_cap_pct: float = 15.0) -> str:
-    """运行多源正交融合诊断 + 7日财报静默门禁，返回 JSON 字符串。"""
+    """运行多源正交融合诊断 + 7日财报静默门禁（带 15 分钟确定性缓存），返回 JSON 字符串。"""
     try:
         sym = normalize_ticker(ticker)
+        cache_key = (sym, str(intraday_interval), round(float(base_cap_pct), 2))
+        now = time.time()
+        cached = _FUSION_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _FUSION_CACHE_TTL_SEC:
+            out_hit = dict(cached[1])
+            out_hit["cache_hit"] = True
+            return _to_json(out_hit)
+
         rep = FusionSignalEngine().evaluate(sym, intraday_interval=intraday_interval, base_single_cap_pct=base_cap_pct)
         earn_days, earn_date = fetch_upcoming_earnings_days(sym)
         out = {
+            "model_version": "quant-studio-v4.2.0",
+            "cache_hit": False,
             "ticker": rep.ticker,
             "as_of_time": rep.as_of_time,
             "last_price": rep.last_price,
@@ -59,6 +73,7 @@ def run_fusion_diagnose(ticker: str, intraday_interval: str = "1h", base_cap_pct
             "flags": rep.flags,
             "summary": rep.summary,
         }
+        _FUSION_CACHE[cache_key] = (now, out)
         return _to_json(out)
     except Exception as exc:
         return _to_json({"error": f"融合诊断失败 ({ticker}): {exc}"})

@@ -285,11 +285,56 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
         elif any(k in low for k in _POSITIVE_EVENT_KW):
             pos_flags.append(f"🟢 {dt_tag}{t}")
 
+    # 财报日三档置信度分类（A=官方/公告确认，B=主流源推定，C=历史90天季报周期推算窗口）
+    earnings_confidence = "UNKNOWN"
+    earnings_source = None
+    earnings_window: list[str] | None = None
+    earnings_window_overlaps_7d = False
+
+    if earnings_date:
+        earnings_confidence = "B"
+        earnings_source = "yahoo+nasdaq_consensus"
+    else:
+        # 尝试从披露易/新闻标题中识别港股董事会批准业绩通知（A档）
+        for it in dedup_news:
+            title_t = it.get("title", "")
+            if sym.endswith(".HK") and ("董事会" in title_t and ("业绩" in title_t or "财报" in title_t)):
+                earnings_confidence = "A"
+                earnings_source = "hkex_board_meeting_notice"
+                break
+
+        # 若仍无确切单日，尝试用历史财报日期 + 91天季度周期推算 C 档窗口（绝不伪装成 A 档单日）
+        if earnings_confidence == "UNKNOWN" and not is_yf_crumb_blocked():
+            try:
+                tk_hist = yf.Ticker(sym)
+                ed = getattr(tk_hist, "earnings_dates", None)
+                if ed is not None and not ed.empty:
+                    now_ts = pd.Timestamp.now(tz="UTC")
+                    idx_utc = pd.to_datetime(ed.index, utc=True)
+                    past_dates = idx_utc[idx_utc < now_ts]
+                    if len(past_dates) > 0:
+                        last_ed = past_dates.max()
+                        est_center = (last_ed + pd.Timedelta(days=91)).date()
+                        w_start = est_center - timedelta(days=3)
+                        w_end = est_center + timedelta(days=3)
+                        today_d = datetime.now(timezone.utc).date()
+                        if w_end >= today_d:
+                            earnings_confidence = "C"
+                            earnings_source = "quarterly_cadence_inferred_window"
+                            earnings_window = [w_start.isoformat(), w_end.isoformat()]
+                            earnings_window_overlaps_7d = (w_start <= today_d + timedelta(days=7))
+            except Exception:
+                pass
+
     res = {
         "ticker": sym,
         "name": cn_name,
         "earnings_days": earnings_days,
         "earnings_date": earnings_date,
+        "earnings_confidence": earnings_confidence,
+        "earnings_source": earnings_source,
+        "earnings_window": earnings_window,
+        "earnings_window_overlaps_7d": earnings_window_overlaps_7d,
         "ex_dividend_date": ex_div_date,
         "listing_date": lockup_info.get("listing_date"),
         "next_lockup_date": lockup_info.get("next_lockup_date"),

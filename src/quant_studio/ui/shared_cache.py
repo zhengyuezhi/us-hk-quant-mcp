@@ -72,13 +72,9 @@ def render_admin_gate(
         st.session_state[auth_key] = False
 
     with st.sidebar:
-        pwd = st.text_input("访问/管理员口令", type="password", key=sidebar_key)
-        if pwd:
-            st.session_state[auth_key] = hmac.compare_digest(pwd, expected)
         ok = bool(st.session_state[auth_key])
-
         if ok:
-            st.success("✅ 密码校验通过")
+            st.caption("🔓 管理员已认证")
             st.button(
                 "退出登录",
                 key=f"{sidebar_key}_logout",
@@ -87,7 +83,15 @@ def render_admin_gate(
                 width="stretch",
             )
         else:
-            st.error("❌ 密码错误或未输入")
+            pwd = st.text_input("访问/管理员口令", type="password", key=sidebar_key)
+            if pwd:
+                if hmac.compare_digest(pwd, expected):
+                    st.session_state[auth_key] = True
+                    st.rerun()
+                else:
+                    st.error("❌ 密码错误")
+            else:
+                st.caption("🔒 请输入管理员口令解锁")
 
     if require_login and not ok:
         st.warning(gate_message)

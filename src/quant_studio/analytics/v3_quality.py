@@ -14,7 +14,7 @@ from typing import Any
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.screener.universe import get_ticker_name
 
-MODEL_VERSION_V3 = "quant-studio-v4.1.1"
+MODEL_VERSION_V3 = "quant-studio-v4.2.0"
 
 
 def build_v3_envelope(
@@ -123,13 +123,20 @@ def evaluate_data_quality(
 
         e_days = event_cal.get("earnings_days")
         e_date = event_cal.get("earnings_date")
+        e_conf = str(event_cal.get("earnings_confidence") or "UNKNOWN")
+        e_win = event_cal.get("earnings_window")
         if e_days is not None and 0 <= int(e_days) <= 7:
             event_guard_triggered = True
-            msg = f"财报前 7 天窗口：{e_date}（距今 {e_days} 天），默认降仓防跳空"
+            msg = f"财报前 7 天窗口（{e_conf} 档）：{e_date}（距今 {e_days} 天），默认降仓防跳空"
+            b_reasons.append(msg)
+            event_guard_notes.append(msg)
+        elif e_conf == "C" and event_cal.get("earnings_window_overlaps_7d") and e_win:
+            event_guard_triggered = True
+            msg = f"财报 C 档推算窗口重叠未来 7 天（{e_win[0]} ~ {e_win[1]}）：仓位减半并明示跳空风险（不误杀禁开仓）"
             b_reasons.append(msg)
             event_guard_notes.append(msg)
 
-        if e_date is None and "earnings_date" not in miss:
+        if e_date is None and e_conf == "UNKNOWN" and "earnings_date" not in miss:
             miss.append("earnings_date")
 
     if len(miss) >= 3:

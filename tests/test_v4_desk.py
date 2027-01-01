@@ -196,7 +196,7 @@ def test_pit_snapshot_append_only_and_derived_signals(tmp_path: Path):
 def test_v4_mcp_tool_wrappers():
     rb = json.loads(mcp_get_risk_budget(9300, 10000))
     assert rb["error_code"] is None
-    assert rb["model_version"] == "quant-studio-v4.1.1"
+    assert rb["model_version"] == "quant-studio-v4.2.0"
     assert rb["data"]["tier"] == "CAUTION"
 
     holdings_json = json.dumps([
@@ -249,3 +249,27 @@ def test_chain_lead_lag_bearish_overshoot_semantics():
     assert sig["propagation_gap_pct"] > 2.5
     assert sig["gap_semantics"] == "FOLLOWER_OVERSHOT_DOWN"
     assert sig["signal_type"] != "CATCH_UP_LONG"
+
+
+def test_tier_c_earnings_window_discounts_without_false_block():
+    from quant_studio.analytics.v3_quality import evaluate_data_quality
+
+    dq = evaluate_data_quality(
+        "AVGO",
+        fusion_score=32.0,
+        conviction_pct=70.0,
+        conflict_pct=20.0,
+        coverage_pct=85.0,
+        event_cal={
+            "earnings_date": None,
+            "earnings_days": None,
+            "earnings_confidence": "C",
+            "earnings_window": ["2027-01-03", "2027-01-09"],
+            "earnings_window_overlaps_7d": True,
+        },
+    )
+    assert dq["grade"] == "B"
+    assert dq["position_multiplier"] == 0.5
+    assert dq["executable"] is True
+    assert dq["event_guard_triggered"] is True
+    assert "earnings_date" not in dq["missing_fields"]

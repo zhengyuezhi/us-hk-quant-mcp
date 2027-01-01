@@ -1,0 +1,27 @@
+name: Premarket Trading Desk Auto Checklist Push
+
+on:
+  schedule:
+    - cron: "0 1 * * 1-5"    # UTC 01:00 = 北京时间 09:00（港股盘前自动检查）
+    - cron: "30 12 * * 1-5"  # UTC 12:30 = 北京时间 20:30（美股盘前自动检查）
+  workflow_dispatch:
+
+jobs:
+  premarket-checklist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install quant-studio
+        run: |
+          python -m pip install --upgrade pip
+          if [ -s requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          pip install -e .
+      - name: Run pre-market cockpit checklist & push to Feishu
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: python -m quant_studio.jobs.daily_premarket_cockpit
