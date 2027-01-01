@@ -87,11 +87,33 @@ def generate_v3_order_ticket(
     max_loss_local = float(max_loss_usd) * fx
     shares_by_risk = int(max_loss_local / max(per_share_risk_local, 1e-6))
 
-    # 2) 可用现金与保留现金下限约束
+    # 2) 可用现金与保留现金下限约束 + Day-1 无前视波动率/换手压力缩放（RV 分位 >80% 降半仓、换手 >90% 流动性告警）
+    rv_vol_scale = 1.0
+    rv_pct_1y: float | None = None
+    turnover_pct_60d: float | None = None
+    liquidity_stress_warning: str | None = None
+    try:
+        from quant_studio.jobs.sync_v4_pit_snapshots import read_pit_alpha_history
+
+        pit_info = read_pit_alpha_history(sym, live_fallback=True)
+        bs = (pit_info.get("derived_signals") or {}).get("day1_bootstrap_signals") or {}
+        if bs.get("rv_20d_percentile_1y") is not None:
+            rv_pct_1y = float(bs["rv_20d_percentile_1y"])
+            if rv_pct_1y > 80.0:
+                rv_vol_scale = 0.5
+                assumptions.append(f"高波动状态缩放：20日已实现波动率位于 1 年 {rv_pct_1y:.1f}% 分位（>80%），仓位预算自动降半 (0.5×)")
+        if bs.get("turnover_stress_percentile_60d") is not None:
+            turnover_pct_60d = float(bs["turnover_stress_percentile_60d"])
+            if turnover_pct_60d > 90.0:
+                liquidity_stress_warning = f"⚠️ 换手压力极高（60日 {turnover_pct_60d:.1f}% 分位 >90%）：警惕筹码拥挤与盘中冲击滑点，严禁市价单！"
+                assumptions.append(liquidity_stress_warning)
+    except Exception:
+        pass
+
     reserve_usd = total_equity_usd * (reserve_cash_pct / 100.0)
     deployable_usd = max(0.0, available_cash_usd - reserve_usd)
     macro_cap_usd = total_equity_usd * (macro_cap_pct / 100.0) * (min(max(fusion.max_position_pct, 5.0), 15.0) / 100.0)
-    budget_usd = min(deployable_usd, macro_cap_usd) * float(dq["position_multiplier"])
+    budget_usd = min(deployable_usd, macro_cap_usd) * float(dq["position_multiplier"]) * rv_vol_scale
 
     # 若触发 C 级或策略本身空仓/观望，或赔率无法覆盖 3 倍往返交易成本，直接锁 0 股并记录原因
     fee_rate = 0.002 if is_hk else 0.0005  # 单边预估综合费率（港股含印花税+佣金+征费）
@@ -169,6 +191,10 @@ def generate_v3_order_ticket(
         "position_tier_pct": getattr(ticket, "position_tier_pct", 0.0),
         "kelly_raw_pct": getattr(ticket, "kelly_raw_pct", 0.0),
         "vol_scale_factor": getattr(ticket, "vol_scale_factor", 1.0),
+        "rv_vol_regime_scale": rv_vol_scale,
+        "rv_20d_percentile_1y": rv_pct_1y,
+        "turnover_stress_percentile_60d": turnover_pct_60d,
+        "liquidity_stress_warning": liquidity_stress_warning,
         "entry_timing_mode": getattr(ticket, "entry_timing_mode", "NO_ENTRY"),
         "entry_timing_note": getattr(ticket, "entry_timing_note", ""),
         "data_quality": dq,

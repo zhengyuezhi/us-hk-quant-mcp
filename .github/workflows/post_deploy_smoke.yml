@@ -1,0 +1,24 @@
+name: Post-Deploy MCP Smoke Gate
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  smoke-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install quant-studio
+        run: pip install -e .
+      - name: Wait for Render deploy & verify /health version alignment
+        env:
+          MCP_HEALTH_BASE_URL: ${{ secrets.MCP_HEALTH_BASE_URL }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: |
+          sleep 120
+          python scripts/post_deploy_smoke_gate.py

@@ -109,7 +109,7 @@ now_cst = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M 北京时间")
 st.markdown(
     f"""
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:12px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
-      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.5.0</span></div>
+      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.6.0</span></div>
       <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 {now_cst} ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 ｜ 港股 {pit_health['hk_supply_days']}/60天</div>
     </div>
     """,

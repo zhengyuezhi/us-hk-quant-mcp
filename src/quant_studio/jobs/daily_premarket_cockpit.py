@@ -120,15 +120,40 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
 
 
 def main() -> None:
+    import sys
+
+    alerts_only = "--alerts-only" in sys.argv
     payload = build_premarket_cockpit_brief()
     webhook = os.environ.get("FEISHU_WEBHOOK_URL", "").strip()
-    if webhook:
-        send_feishu_card(
-            webhook_url=webhook,
-            title="🎛️ Quant Studio v4.2 盘前交易台自动检查清单",
-            markdown_content=payload["markdown"],
-            header_color="red" if payload["risk_budget"]["tier"] == "LOCKDOWN" else ("orange" if payload["risk_budget"]["tier"] == "CAUTION" else "blue"),
+    breached = [a for a in (payload.get("watch_trigger_alerts") or []) if a.get("breached")]
+
+    delivered = False
+    should_send = bool(webhook) and ((not alerts_only) or bool(breached))
+    if should_send:
+        title = (
+            f"🚨 Quant Studio v4.6 盘中破位/触发告警（{len(breached)} 条触发）"
+            if alerts_only
+            else "🎛️ Quant Studio v4.6 盘前交易台自动检查清单"
         )
+        delivered = bool(
+            send_feishu_card(
+                webhook_url=webhook,
+                title=title,
+                markdown_content=payload["markdown"],
+                header_color="red" if (breached or payload["risk_budget"]["tier"] == "LOCKDOWN") else ("orange" if payload["risk_budget"]["tier"] == "CAUTION" else "blue"),
+            )
+        )
+
+    # 记录明确的飞书送达回执，便于 QA 与审计核查
+    payload["feishu_receipt"] = {
+        "mode": "alerts_only" if alerts_only else "full_premarket_brief",
+        "webhook_configured": bool(webhook),
+        "breached_alerts_count": len(breached),
+        "delivered": delivered,
+        "receipt_at_cst": datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M:%S 北京时间"),
+    }
+    OUTPUT_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(payload["feishu_receipt"], ensure_ascii=False))
     print(payload["markdown"])
 
 

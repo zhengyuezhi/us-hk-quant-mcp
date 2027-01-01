@@ -279,10 +279,24 @@ def record_decision(
 
 
 def get_decision_calibration(min_samples: int = 5) -> str:
-    """v3.1 决策台账校准统计：回验 1/5/20 日真实收益，分别统计 forecast Brier/胜率、fusion 胜率/均R、NO-TRADE 机会成本。"""
+    """v4.6 决策台账校准统计：回验 1/5/20 日真实收益，输出 30 条自动校准进度条、forecast Brier/胜率、fusion 胜率/均R、NO-TRADE 机会成本。"""
     t0 = time.perf_counter()
     try:
         res = evaluate_v3_calibration(min_samples=min_samples)
+        total_rec = int(res.get("total_decisions") or res.get("sample_count") or 0)
+        target_n = 30
+        res["calibration_readiness"] = {
+            "samples_recorded": total_rec,
+            "target_samples": target_n,
+            "samples_remaining": max(0, target_n - total_rec),
+            "progress_pct": round(min(100.0, (total_rec / target_n) * 100.0), 1),
+            "ready_for_param_calibration": total_rec >= target_n,
+            "note": (
+                "✅ 已满 30 条真实决策样本，可进行 P_win 预测 vs 实际命中率校准"
+                if total_rec >= target_n
+                else f"⏳ 当前积累 {total_rec}/{target_n} 条样本（未满 30 条严禁自动调参，防止小样本过拟合）"
+            ),
+        }
         return _to_json(build_v3_envelope(res, source="decision_ledger_v3+ohlcv_verify", started_ts=t0))
     except Exception as exc:
         return _to_json(
