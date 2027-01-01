@@ -655,9 +655,36 @@ if should_render_detail:
         import importlib as _imp
         import quant_studio.data.stock_events as _ev_mod
 
-        if getattr(_ev_mod, "_STOCK_EVENTS_REV", 0) < 5:
+        if getattr(_ev_mod, "_STOCK_EVENTS_REV", 0) < 6:
             _ev_mod = _imp.reload(_ev_mod)
         ev_cal = _ev_mod.fetch_stock_event_calendar(f_rep.ticker)
+        # v3.1 数据可信度 A/B/C 闸门横幅
+        try:
+            from quant_studio.analytics.v3_quality import evaluate_data_quality as _eval_dq
+
+            _dq = _eval_dq(
+                f_rep.ticker,
+                fusion_score=f_rep.fusion_score,
+                conviction_pct=f_rep.conviction_pct,
+                conflict_pct=f_rep.conflict_pct,
+                coverage_pct=f_rep.data_coverage_pct,
+                hard_veto=f_rep.hard_veto,
+                forecast_prob_up_pct=(fc_rep.prob_up_5d_pct if fc_rep else None),
+                event_cal=ev_cal,
+                account_state_known=False,
+            )
+            _dq_msg = (
+                f"**v3.1 数据可信度闸门：{_dq['grade_label']}** ｜ "
+                f"仓位折算 `{int(_dq['position_multiplier'] * 100)}%` ｜ {_dq['summary_reason']}"
+            )
+            if _dq["grade"] == "A":
+                st.success(_dq_msg)
+            elif _dq["grade"] == "B":
+                st.warning(_dq_msg)
+            else:
+                st.error(_dq_msg)
+        except Exception:
+            pass
         crit_flags = ev_cal.get("critical_blowup_flags") or []
         risk_flags = ev_cal.get("risk_flags") or []
         e_days = ev_cal.get("earnings_days")
