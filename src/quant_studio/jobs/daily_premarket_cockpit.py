@@ -72,6 +72,37 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
     else:
         lines.append("- **产业链传导**：今日无显著领先-滞后缺口信号。")
 
+    # 关键观察触发位距离检查（破位/接近触发位自动高亮预警）
+    watch_triggers = state.get("watch_triggers") or [
+        {"ticker": "0100.HK", "label": "MiniMax 暂停线", "trigger_price": 186.0, "direction": "below"},
+        {"ticker": "6166.HK", "label": "剑桥科技前低", "trigger_price": 46.70, "direction": "below"},
+        {"ticker": "9988.HK", "label": "阿里巴巴观察位", "trigger_price": 81.45, "direction": "below"},
+        {"ticker": "CBRS", "label": "CBRS 反弹减仓位", "trigger_price": 132.0, "direction": "above"},
+        {"ticker": "SOXX", "label": "SOXX 强弱分界线", "trigger_price": 140.0, "direction": "above"},
+    ]
+    alert_rows: list[dict[str, Any]] = []
+    try:
+        from quant_studio.data.cache import MarketDataService
+
+        mds = MarketDataService()
+        for wt in watch_triggers:
+            snap = mds.get_snapshot(wt["ticker"])
+            px = getattr(snap, "current_price", None)
+            if px is None or px <= 0:
+                continue
+            trig = float(wt["trigger_price"])
+            dist_pct = round(((px - trig) / max(trig, 1e-6)) * 100.0, 2)
+            breached = (px <= trig) if wt.get("direction") == "below" else (px >= trig)
+            alert_rows.append({**wt, "last_price": px, "dist_pct": dist_pct, "breached": breached})
+    except Exception:
+        pass
+
+    if alert_rows:
+        lines.append("\n**🎯 观察线与破位告警**")
+        for ar in alert_rows:
+            flag = "🚨 已触发" if ar["breached"] else "👀 观察中"
+            lines.append(f"- {flag} **{ar['ticker']} ({ar['label']})**：现价 `{ar['last_price']}` vs 触发位 `{ar['trigger_price']}`（偏离 `{ar['dist_pct']:+.2f}%`）")
+
     markdown = "\n".join(lines)
     payload = {
         "generated_at_cst": now_cst,
@@ -79,6 +110,7 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
         "lifecycle_summary": lifecycle.get("summary"),
         "action_queue": acts,
         "actionable_chain_signals": act_chains,
+        "watch_trigger_alerts": alert_rows,
         "pit_health": pit_h,
         "markdown": markdown,
     }

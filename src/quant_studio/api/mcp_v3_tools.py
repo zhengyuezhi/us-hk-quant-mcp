@@ -93,10 +93,17 @@ def get_event_calendar(ticker: str, force_refresh: bool = False) -> str:
             hk_rep = load_hk_sentiment(sym)
             if hk_rep:
                 hk_anns = list(getattr(hk_rep, "recent_announcements", []) or [])
-        missing = [k for k in ("earnings_date", "ex_dividend_date") if not ev.get(k)]
+        e_conf = str(ev.get("earnings_confidence") or "UNKNOWN")
+        e_win = ev.get("earnings_window")
+        missing = [k for k in ("earnings_date", "ex_dividend_date") if not ev.get(k) and not (k == "earnings_date" and e_conf == "C" and e_win)]
         warnings: list[str] = []
         if not ev.get("earnings_date"):
-            warnings.append("财报日缺失 (earnings_date=null)：按 Fail-Closed 纪律在补源确认前禁止新开仓")
+            if e_conf == "C" and e_win:
+                warnings.append(
+                    f"财报日采用 C 档季报节律推算窗口（{e_win[0]} ~ {e_win[1]}）：重叠未来 7 天时降半仓防跳空，不误杀禁开仓"
+                )
+            else:
+                warnings.append("财报日缺失 (earnings_date=null)：按 Fail-Closed 纪律在补源确认前禁止新开仓")
         if ev.get("next_lockup_days") is not None and 0 <= int(ev["next_lockup_days"]) <= 7:
             warnings.append(f"解禁前 7 天硬规避窗口：{ev['next_lockup_date']}（距今 {ev['next_lockup_days']} 天），禁止左侧接飞刀")
         if ev.get("earnings_days") is not None and 0 <= int(ev["earnings_days"]) <= 7:
