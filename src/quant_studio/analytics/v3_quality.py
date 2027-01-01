@@ -14,7 +14,7 @@ from typing import Any
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.screener.universe import get_ticker_name
 
-MODEL_VERSION_V3 = "quant-studio-v3.1"
+MODEL_VERSION_V3 = "quant-studio-v4.1.1"
 
 
 def build_v3_envelope(
@@ -155,10 +155,17 @@ def evaluate_data_quality(
         executable = True
         summary_reason = "价格、模型方向、覆盖率与事件日历校验全部通过"
 
-    # 若融合方向本身为观望/偏空（fusion_score <= -15），注明数据等级不可覆盖 NO-TRADE 结论
-    direction_override_note = None
-    if fusion_score is not None and fusion_score <= -15.0:
-        direction_override_note = f"注意：融合诊断为偏空/观望 ({fusion_score:+.1f})，数据质量 {grade} 级仅代表数据可用，不可覆盖 NO-TRADE 纪律（建议 0 股）。"
+    # 全局 Fail-Closed 统一门禁：融合分 < +15、置信度 < 55% 时，数据等级不可覆盖 NO-TRADE 结论
+    direction_override_reasons: list[str] = []
+    if fusion_score is not None and fusion_score < 15.0:
+        direction_override_reasons.append(f"融合分未达入场门槛 ({fusion_score:+.1f} < +15.0)")
+    if conviction_pct is not None and conviction_pct < 55.0:
+        direction_override_reasons.append(f"置信度低于硬门槛 ({conviction_pct:.1f}% < 55.0%)")
+    direction_override_note = (
+        f"注意：触发全局 Fail-Closed 拦截（{'；'.join(direction_override_reasons)}），数据质量 {grade} 级仅代表数据可用，不可覆盖 NO-TRADE 纪律（建议 0 股）。"
+        if direction_override_reasons
+        else None
+    )
 
     return {
         "ticker": sym,

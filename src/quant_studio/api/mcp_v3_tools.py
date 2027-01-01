@@ -95,6 +95,8 @@ def get_event_calendar(ticker: str, force_refresh: bool = False) -> str:
                 hk_anns = list(getattr(hk_rep, "recent_announcements", []) or [])
         missing = [k for k in ("earnings_date", "ex_dividend_date") if not ev.get(k)]
         warnings: list[str] = []
+        if not ev.get("earnings_date"):
+            warnings.append("财报日缺失 (earnings_date=null)：按 Fail-Closed 纪律在补源确认前禁止新开仓")
         if ev.get("next_lockup_days") is not None and 0 <= int(ev["next_lockup_days"]) <= 7:
             warnings.append(f"解禁前 7 天硬规避窗口：{ev['next_lockup_date']}（距今 {ev['next_lockup_days']} 天），禁止左侧接飞刀")
         if ev.get("earnings_days") is not None and 0 <= int(ev["earnings_days"]) <= 7:
@@ -469,19 +471,20 @@ def get_realtime_quote_orderbook(ticker: str) -> str:
             "bid1": None,
             "ask1": None,
             "orderbook_available": False,
+            "quote_mode": "DELAYED_OR_LAST_CLOSE_NO_ORDERBOOK",
             "futu_quote_read_verified": False,
             "valuation_tencent": val,
-            "latency_note": "当前为免费准实时源（腾讯财经/Yahoo），尚未验收 Futu quote:read 买卖盘口，盘中触发请结合券商屏幕价复核。",
+            "latency_note": "当前为免费准实时/收盘报价源（腾讯财经/Yahoo），无买卖一档盘口，盘中触发请结合券商屏幕价复核。",
         }
         return _to_json(
             build_v3_envelope(
                 payload,
                 source=src_used,
                 started_ts=t0,
-                coverage=80.0 if last_px is not None else 0.0,
+                coverage=50.0 if last_px is not None else 0.0,
                 missing_fields=["bid1", "ask1"] + (["last_price"] if last_px is None else []),
                 stale=(last_px is None),
-                warnings=["未验收 Futu quote:read 买卖盘口，仅作定时检查与参考"],
+                warnings=["未验收 Futu quote:read 买卖盘口（无 bid1/ask1 深度），仅作定时检查与参考"],
             )
         )
     except Exception as exc:

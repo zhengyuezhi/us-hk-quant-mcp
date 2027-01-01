@@ -85,7 +85,7 @@ async def health_check(request):
     return JSONResponse(
         {
             "status": "ok",
-            "version": "4.0.1",
+            "version": "4.1.1",
             "rss_mb": rss_mb,
             "mem_limit_mb": mem_limit_mb,
             "mem_pct": mem_pct,
