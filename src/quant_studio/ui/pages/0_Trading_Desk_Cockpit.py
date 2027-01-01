@@ -121,7 +121,7 @@ now_cst = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M 北京时间")
 st.markdown(
     f"""
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:12px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
-      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.7.0</span></div>
+      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.7.2</span></div>
       <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 {now_cst} ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 ｜ 港股 {pit_health['hk_supply_days']}/60天</div>
     </div>
     """,
@@ -216,9 +216,9 @@ with tab_desk:
             key="desk_holdings_editor",
             column_config={
                 "ticker": st.column_config.TextColumn("代码", help="如 CBRS / NVDA / 06166.HK"),
-                "shares": st.column_config.NumberColumn("股数", min_value=0.0, step=1.0),
-                "entry_price": st.column_config.NumberColumn("成本价", min_value=0.0, format="%.2f"),
-                "stop_loss": st.column_config.NumberColumn("止损价", min_value=0.0, format="%.2f"),
+                "shares": st.column_config.NumberColumn("股数", min_value=0.0, step=0.01, format="%.4f"),
+                "entry_price": st.column_config.NumberColumn("成本价", min_value=0.0, step=0.01, format="%.2f"),
+                "stop_loss": st.column_config.NumberColumn("止损价", min_value=0.0, step=0.01, format="%.2f"),
                 "entry_date": st.column_config.TextColumn("建仓日期", help="YYYY-MM-DD"),
                 "thesis_type": st.column_config.SelectboxColumn("论点类型", options=["swing", "event", "trend"]),
             },

@@ -1,3 +1,14 @@
 {
-  "holdings": []
+  "holdings": [
+    {
+      "ticker": "VRT",
+      "shares": 0.99,
+      "avg_cost": 297.9
+    },
+    {
+      "ticker": "CBRS",
+      "shares": 2.0,
+      "avg_cost": 137.0
+    }
+  ]
 }

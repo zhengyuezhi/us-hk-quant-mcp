@@ -223,8 +223,9 @@ with r1_r:
             text=f"<b>{br.get('breadth_pct', 0)}%</b><br><span style='font-size:10px;color:#94A3B8'>上涨广度</span>",
             x=0.5, y=0.5, showarrow=False, font=dict(size=15, color="#F8FAFC"),
         )
-        donut.update_layout(showlegend=False, margin=dict(l=4, r=4, t=10, b=4))
-        st.plotly_chart(style_terminal_chart(donut, height=175), width="stretch")
+        donut = style_terminal_chart(donut, height=175)
+        donut.update_layout(showlegend=False, margin=dict(l=8, r=8, t=12, b=8))
+        st.plotly_chart(donut, width="stretch")
     with ic3:
         st.markdown(
             f"""

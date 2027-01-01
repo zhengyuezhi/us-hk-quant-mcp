@@ -428,15 +428,27 @@ def evaluate_same_chain_rotation(
 
 
 def _enrich_market_metrics(sym: str, mds) -> tuple[float, float | None, float | None, float | None]:
-    """拉取现价、ATR14、10日摆动低点、20日相对涨跌幅。"""
+    """优先使用实时快照价（与 get_stock_snapshot 100% 同口径），再用 3mo OHLCV 补算 ATR14 / 10日低点 / 20日RS。"""
     px = 0.0
     atr14 = None
     swing_low = None
     rs_20d = None
+    # 1) 优先用实时快照价，杜绝旧 OHLCV 缓存串价（如 CBRS / VRT 现价失真）
+    try:
+        snap = mds.get_snapshot(sym)
+        snap_px = float(getattr(snap, "current_price", None) or 0.0)
+        if snap_px > 0:
+            px = snap_px
+    except Exception:
+        pass
+
+    # 2) 拉取 3mo 日线计算 ATR14、10日摆动低点与 20日 RS（若快照缺失则用最新收盘兜底）
     try:
         df = mds.get_ohlcv(sym, period="3mo")
         if df is not None and not df.empty:
-            px = float(df["Close"].iloc[-1])
+            ohlcv_last = float(df["Close"].iloc[-1])
+            if px <= 0:
+                px = ohlcv_last
             if len(df) >= 15:
                 tr = np.maximum(
                     df["High"].iloc[1:].values - df["Low"].iloc[1:].values,
@@ -449,15 +461,12 @@ def _enrich_market_metrics(sym: str, mds) -> tuple[float, float | None, float | 
             if len(df) >= 10:
                 swing_low = round(float(df["Low"].iloc[-10:].min()), 4)
             if len(df) >= 21:
-                rs_20d = round(((float(df["Close"].iloc[-1]) / float(df["Close"].iloc[-21])) - 1.0) * 100.0, 2)
+                base_20 = float(df["Close"].iloc[-21])
+                ref_now = px if px > 0 else ohlcv_last
+                if base_20 > 0:
+                    rs_20d = round(((ref_now / base_20) - 1.0) * 100.0, 2)
     except Exception:
         pass
-    if px <= 0:
-        try:
-            snap = mds.get_snapshot(sym)
-            px = float(getattr(snap, "current_price", None) or 0.0)
-        except Exception:
-            px = 0.0
     return px, atr14, swing_low, rs_20d
 
 
