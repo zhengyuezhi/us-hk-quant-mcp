@@ -324,10 +324,40 @@ class FusionSignalEngine:
             except Exception as exc:
                 logger.info("HK sentiment skipped for %s: %s", sym, exc)
 
-        # ==================== 缺源重归一化 + 跨源分歧度惩罚 ====================
+        # ==================== 缺源重归一化 + 逐股细粒度覆盖率 + 跨源分歧度惩罚 ====================
         possible_w = w_trend_eff + w_fc_possible + w_fq_base + w_nw_base + (w_hk_base if is_hk else 0.0)
         active_sum = sum(w for w in raw_weights.values() if w > 0)
-        data_coverage_pct = round(min(100.0, (active_sum / max(possible_w, 1e-6)) * 100.0), 1)
+
+        # 逐股真实数据丰富度系数（消除按市场分组 76.6%/66.1% 模板化）
+        dim_richness: dict[str, float] = {}
+        _n_bars = len(exec_rep.df) if getattr(exec_rep, "df", None) is not None else 0
+        dim_richness["趋势与多周期"] = min(1.0, max(0.55, _n_bars / 80.0))
+        if "5日概率漂移" in raw_weights and raw_weights["5日概率漂移"] > 0:
+            dim_richness["5日概率漂移"] = min(1.0, 0.55 + 0.45 * float(locals().get("rel_w", 0.5)))
+        if "基本面质量" in raw_weights and raw_weights["基本面质量"] > 0:
+            _fq_obj = locals().get("fq_rep")
+            _fq_metrics = getattr(_fq_obj, "metrics", None) if _fq_obj is not None else None
+            if isinstance(_fq_metrics, dict) and _fq_metrics:
+                _filled = sum(1 for v in _fq_metrics.values() if v is not None)
+                dim_richness["基本面质量"] = min(1.0, max(0.45, _filled / len(_fq_metrics)))
+            else:
+                _fq_q = float(getattr(_fq_obj, "quality_score", 50.0) or 50.0)
+                dim_richness["基本面质量"] = 0.75 if _fq_q != 50.0 else 0.50
+        if "新闻舆情" in raw_weights and raw_weights["新闻舆情"] > 0:
+            _mc = int(locals().get("matched_cnt", 0) or 0)
+            dim_richness["新闻舆情"] = min(1.0, 0.45 + 0.09 * min(_mc, 6))
+        if "港股筹码" in raw_weights and raw_weights["港股筹码"] > 0:
+            _hk_obj = locals().get("hk_rep")
+            _hk_fields = [
+                getattr(_hk_obj, "short_sell_ratio_pct", None),
+                getattr(_hk_obj, "southbound_hold_pct", None),
+                getattr(_hk_obj, "southbound_net_5d_pct", None),
+            ] if _hk_obj is not None else []
+            _hk_filled = sum(1 for v in _hk_fields if v is not None)
+            dim_richness["港股筹码"] = min(1.0, max(0.45, (_hk_filled / max(len(_hk_fields), 1))))
+
+        granular_active = sum(w * dim_richness.get(k, 0.85) for k, w in raw_weights.items() if w > 0)
+        data_coverage_pct = round(min(100.0, (granular_active / max(possible_w, 1e-6)) * 100.0), 1)
 
         if active_sum <= 1e-9:
             norm_w = {"趋势与多周期": 1.0}
@@ -363,7 +393,9 @@ class FusionSignalEngine:
 
         # ==================== 避雷熔断与最终行动指令 ====================
         if hard_veto:
-            fusion_score = round(min(fusion_score, -75.0), 1)
+            # 保留 VETO 标的之间的区分度（严格 <= -55 且仓位 0%，不再全部压平到 -75.0）
+            veto_pen = 50.0 + 6.0 * min(max(len(veto_reasons), 1), 4)
+            fusion_score = round(float(np.clip(min(-55.0, fusion_score - veto_pen), -98.0, -55.0)), 1)
             action = "🚫 避雷熔断 (VETO)"
             max_pos_pct = 0.0
             for vr in reversed(veto_reasons[:2]):
@@ -393,6 +425,17 @@ class FusionSignalEngine:
                 f"宏观×快讯上限 {int(macro_mult * 100)}%，建议单票上限 {max_pos_pct}%，{exec_rep.flip_status}。"
             )
 
+        # 统一多头保护性止损语义：spot 场景下 stop_loss 必须严格低于现价（空头翻转阻力保留在 flip_trigger_price）
+        long_stop_loss = float(exec_rep.stop_loss)
+        if long_stop_loss >= float(exec_rep.last_price) and float(exec_rep.last_price) > 0:
+            _atr_v = float(getattr(exec_rep, "atr14", 0.0) or 0.0)
+            _fallback_sl = (
+                float(exec_rep.last_price) - 2.0 * _atr_v
+                if _atr_v > 0
+                else float(exec_rep.last_price) * 0.94
+            )
+            long_stop_loss = round(max(0.01, _fallback_sl), 2)
+
         return FusedDecisionReport(
             ticker=sym,
             as_of_time=exec_rep.as_of_time,
@@ -407,7 +450,7 @@ class FusionSignalEngine:
             max_position_pct=max_pos_pct,
             flip_status=exec_rep.flip_status,
             flip_trigger_price=exec_rep.flip_trigger_price,
-            stop_loss=exec_rep.stop_loss,
+            stop_loss=long_stop_loss,
             take_profit_2r=exec_rep.take_profit_2r,
             dimension_scores=dim_scores,
             active_weights=active_weights_pct,

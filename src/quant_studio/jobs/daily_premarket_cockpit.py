@@ -114,7 +114,7 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
         fse = FusionSignalEngine()
         for tk in list(tw.keys())[:6]:
             try:
-                fr = fse.evaluate(tk, intraday_interval="1d")
+                fr = fse.evaluate(tk, intraday_interval="1h")
                 f_score = round(float(getattr(fr, "fusion_score", 0.0)), 1)
                 conv = round(float(getattr(fr, "conviction_pct", 0.0)), 1)
                 veto = bool(getattr(fr, "hard_veto", False))

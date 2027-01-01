@@ -18,7 +18,7 @@ except Exception:
     TradeLedger = None  # type: ignore
 
 PORTFOLIO_JSON_PATH = Path("data/paper_portfolio.json")
-_ACTION_TICKET_REV = 4
+_ACTION_TICKET_REV = 5
 SIGNAL_LEDGER_PATH = Path("data/signal_ledger.jsonl")
 CALIBRATED_WEIGHTS_PATH = Path("data/calibrated_weights.json")
 FULL_AUDIT_PATH = Path("data/full_audit_report.json")
@@ -603,9 +603,11 @@ def build_action_ticket(
     gate_mult = 0.0 if (market_gate_open is False) else 1.0
     hk_mult = 0.0 if hk_short_discouraged else 1.0
     veto_mult = 0.0 if (fusion.hard_veto or is_data_degraded or not in_entry_band) else 1.0
-    kelly_target_pct = round(min(15.0, kelly_frac_pct * vol_scale * drift_mult * gate_mult * hk_mult * veto_mult), 1)
-    if veto_mult > 0 and gate_mult > 0 and hk_mult > 0 and st_bullish and kelly_target_pct < 3.0 and fusion.fusion_score >= entry_min:
-        kelly_target_pct = 3.0
+    backend_cap_pct = max(0.0, float(getattr(fusion, "max_position_pct", 0.0) or 0.0))
+    kelly_raw = kelly_frac_pct * vol_scale * drift_mult * gate_mult * hk_mult * veto_mult
+    kelly_target_pct = round(min(15.0, backend_cap_pct, kelly_raw), 1)
+    if veto_mult > 0 and gate_mult > 0 and hk_mult > 0 and st_bullish and backend_cap_pct > 0 and kelly_target_pct < min(3.0, backend_cap_pct) and fusion.fusion_score >= entry_min:
+        kelly_target_pct = round(min(3.0, backend_cap_pct), 1)
 
     if holding is not None and holding.shares > 0:
         pnl_pct_h = (px / max(holding.avg_cost, 1e-6) - 1.0) * 100.0

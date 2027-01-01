@@ -346,7 +346,7 @@ def _cached_fail_closed_watchlist_impl(items_tuple: tuple[tuple[str, float], ...
             "gate_status": "NO-TRADE",
         }
         try:
-            f_rep = FusionSignalEngine().evaluate(tk, intraday_interval="1d")
+            f_rep = FusionSignalEngine().evaluate(tk, intraday_interval="1h")
             f_score = float(getattr(f_rep, "fusion_score", 0.0))
             conv = float(getattr(f_rep, "conviction_pct", 0.0))
             veto = bool(getattr(f_rep, "hard_veto", False))

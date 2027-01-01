@@ -9,7 +9,7 @@ import quant_studio.data.news_events as _nw_ev_mod
 import quant_studio.data.sec_edgar as _sec_mod
 
 _need_sc_reload = False
-if getattr(_at_mod, "_ACTION_TICKET_REV", 0) < 4:
+if getattr(_at_mod, "_ACTION_TICKET_REV", 0) < 5:
     importlib.reload(_at_mod)
 if getattr(_hk_sent_mod, "_HK_SENTIMENT_REV", 0) < 3:
     importlib.reload(_hk_sent_mod)
@@ -599,10 +599,31 @@ if should_render_detail:
 
     gate_open, gate_note = evaluate_market_gate(active_ticker, horizon=horizon_key, mds=mds)
     is_degraded = (not health_rep.ok) or bool(health_rep.flags) or any("降级" in flg for flg in f_rep.flags)
+    # 始终优先读取驾驶舱 desk_state.json 的真实持仓（杜绝旧 session/mock 6股 VRT 串入）
+    _ticket_holdings = st.session_state.get("cockpit_holdings")
+    try:
+        import json as _json_tk
+        from pathlib import Path as _Path_tk
+
+        _dp_tk = _Path_tk("data/desk_state.json")
+        if _dp_tk.exists():
+            _dh_tk = _json_tk.loads(_dp_tk.read_text(encoding="utf-8")).get("holdings") or []
+            if _dh_tk:
+                _ticket_holdings = [
+                    {
+                        "ticker": str(h.get("ticker", "")),
+                        "shares": float(h.get("shares") or 0.0),
+                        "avg_cost": float(h.get("entry_price") or h.get("avg_cost") or 0.0),
+                    }
+                    for h in _dh_tk
+                    if float(h.get("shares") or 0.0) > 0
+                ]
+    except Exception:
+        pass
     ticket = build_action_ticket(
         f_rep,
         dir_rep,
-        session_holdings=st.session_state.get("cockpit_holdings"),
+        session_holdings=_ticket_holdings,
         is_data_degraded=is_degraded,
         horizon=horizon_key,
         market_gate_open=gate_open,
