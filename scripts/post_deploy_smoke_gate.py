@@ -45,10 +45,11 @@ def main() -> None:
         webhook = os.environ.get("FEISHU_WEBHOOK_URL", "").strip()
         if webhook:
             send_feishu_card(
-                webhook_url=webhook,
                 title="🚨 Quant Studio 部署冒烟门禁告警（版本未对齐）",
-                markdown_content=f"线上 MCP 服务冒烟校验失败：\n```json\n{json.dumps(info, ensure_ascii=False, indent=2)}\n```",
-                header_color="red",
+                markdown_body=f"线上 MCP 服务冒烟校验失败：\n```json\n{json.dumps(info, ensure_ascii=False, indent=2)}\n```",
+                template="red",
+                webhook_url=webhook,
+                secret=os.environ.get("FEISHU_WEBHOOK_SECRET", "").strip() or None,
             )
         sys.exit(1)
 

@@ -54,7 +54,7 @@ def _wrap_v4(
         warnings=warnings,
         error_code=error_code,
     )
-    env["model_version"] = "quant-studio-v4.7.0"
+    env["model_version"] = "quant-studio-v4.9.2"
     return json.dumps(_sanitize(env), ensure_ascii=False, indent=2)
 
 
@@ -94,11 +94,12 @@ def evaluate_position_actions(
     holdings_json: str,
     total_equity_usd: float,
     high_water_mark_usd: float,
+    available_cash_usd: float | None = None,
     prev_drawdown_tier: str = "NORMAL",
     hkd_per_usd: float = 7.78,
 ) -> str:
     """
-    v4.0 交易员每日动作清单：结合组合回撤档位、论点过期、7日事件红线与同链 RS 排名，输出按优先级排序的 EXIT/TRIM/RAISE_STOP 动作与同链换仓审计。
+    v4.9 交易员每日动作清单：结合组合回撤档位、2×ATR 追踪止损 + -15% 深度浮亏硬底线、账目一致性硬校验（可选传 available_cash_usd）、论点过期、7日事件红线与同链 RS 排名，输出按优先级排序的 EXIT/TRIM/RAISE_STOP 动作与同链换仓审计。
     holdings_json 每项标准字段同 get_position_lifecycle（ticker, shares, entry_price/avg_cost/cost_price, stop_loss/initial_stop_loss/stop_loss_price, entry_date, thesis_type）。
     """
     t0 = time.perf_counter()
@@ -108,6 +109,7 @@ def evaluate_position_actions(
             holdings,
             total_equity_usd=total_equity_usd,
             high_water_mark_usd=high_water_mark_usd,
+            available_cash_usd=available_cash_usd,
             prev_drawdown_tier=prev_drawdown_tier,
             hkd_per_usd=hkd_per_usd,
         )
