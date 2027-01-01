@@ -85,7 +85,7 @@ async def health_check(request):
     return JSONResponse(
         {
             "status": "ok",
-            "version": "4.6.0",
+            "version": "4.7.0",
             "rss_mb": rss_mb,
             "mem_limit_mb": mem_limit_mb,
             "mem_pct": mem_pct,
@@ -98,9 +98,10 @@ async def health_check(request):
 
 @mcp.tool()
 def get_stock_snapshot(ticker: str) -> dict:
-    """获取美股/港股实时行情与基础估值快照（自动规范 5 位港股代码如 06166.HK -> 6166.HK）。"""
+    """获取美股/港股实时行情与基础估值快照（自动规范 5 位港股代码如 06166.HK -> 6166.HK，顶层透传 pe_ratio 与 change_pct）。"""
     payload = data_service.get_snapshot(ticker).model_dump()
-    payload["model_version"] = "quant-studio-v4.6.0"
+    payload["pe_ratio"] = payload.get("trailing_pe")
+    payload["model_version"] = "quant-studio-v4.7.0"
     return payload
 
 
@@ -359,22 +360,29 @@ def check_long_short_flip(ticker: str, interval: str = "15m") -> dict:
 @mcp.tool()
 def batch_fusion_scan(
     tickers_csv: str = "",
-    intraday_interval: str = "1d",
+    intraday_interval: str = "1h",
     base_cap_pct: float = 15.0,
+    custom_tickers: str = "",
+    max_tickers: int = 100,
 ) -> dict:
-    """批量运行多源正交融合扫描并按融合总分降序排行（最多 10 只；留空则扫描默认核心自选 + 港股自选池）。"""
-    if tickers_csv.strip():
-        targets = [x.strip() for x in tickers_csv.split(",") if x.strip()][:10]
+    """批量运行多源正交融合扫描并按融合总分降序排行（支持最多 100 只自定义美港股，与 run_fusion_diagnose 统一 1h 口径）。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    raw_csv = tickers_csv.strip() or custom_tickers.strip()
+    limit = max(1, min(int(max_tickers), 100))
+    if raw_csv:
+        all_req = list(dict.fromkeys(x.strip() for x in raw_csv.split(",") if x.strip()))
+        targets = all_req[:limit]
+        requested_count = len(all_req)
     else:
-        targets = list(dict.fromkeys(["NVDA", "AAPL", "MSFT", "TSLA", "0700.HK"] + load_hk_watchlist()[:5]))[:10]
+        targets = list(dict.fromkeys(["NVDA", "AAPL", "MSFT", "TSLA", "0700.HK"] + load_hk_watchlist()[:5]))[:limit]
+        requested_count = len(targets)
 
     regime = MarketRegimeAnalyzer().evaluate()
     geo = fetch_geopolitical_report()
     engine = FusionSignalEngine()
 
-    ranked = []
-    errors = []
-    for raw_t in targets:
+    def _eval_one(raw_t: str) -> tuple[dict | None, dict | None]:
         try:
             rep = engine.evaluate(
                 raw_t,
@@ -383,26 +391,43 @@ def batch_fusion_scan(
                 regime_report=regime,
                 geo_report=geo,
             )
-            ranked.append(
+            return (
                 {
                     "ticker": rep.ticker,
                     "last_price": rep.last_price,
                     "fusion_score": rep.fusion_score,
                     "conviction_pct": rep.conviction_pct,
                     "conflict_pct": rep.conflict_pct,
+                    "data_coverage_pct": rep.data_coverage_pct,
                     "action": rep.action,
                     "hard_veto": rep.hard_veto,
                     "max_position_pct": rep.max_position_pct,
                     "flip_status": rep.flip_status,
                     "flip_trigger_price": rep.flip_trigger_price,
                     "stop_loss": rep.stop_loss,
-                }
+                    "dimension_scores": rep.dimension_scores,
+                },
+                None,
             )
         except Exception as exc:
-            errors.append({"ticker": raw_t, "error": str(exc)})
+            return None, {"ticker": raw_t, "error": str(exc)}
+
+    ranked = []
+    errors = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for ok_item, err_item in pool.map(_eval_one, targets):
+            if ok_item is not None:
+                ranked.append(ok_item)
+            elif err_item is not None:
+                errors.append(err_item)
 
     ranked.sort(key=lambda x: x["fusion_score"], reverse=True)
     return {
+        "model_version": "quant-studio-v4.7.0",
+        "intraday_interval": intraday_interval,
+        "requested_count": requested_count,
+        "scanned_count": len(ranked),
+        "truncated": requested_count > len(targets),
         "macro_regime": regime.regime_cn,
         "macro_position_cap_pct": int(round(max(0.25, min(1.0, regime.position_multiplier * geo.position_haircut)) * 100)),
         "ranked_signals": ranked,
@@ -619,7 +644,16 @@ def forecast_stock_with_evidence(
         sl_atr_mult=sl_atr_mult,
     )
     rep = forecaster.forecast_from_frames(sym, stock_map, bm_df, benchmark_symbol=rule.benchmark_symbol)
-    return _asdict(rep)
+    out = _asdict(rep)
+    p_win = float(out.get("win_prob_pct") or 0.0)
+    ev_r = float(out.get("expected_value_r") or 0.0)
+    out["p_win_pct"] = p_win
+    out["traffic_light"] = (
+        "GREEN" if (p_win >= 55.0 and ev_r >= 0.25)
+        else ("YELLOW" if (p_win >= 48.0 and ev_r > 0.0) else "RED")
+    )
+    out["model_version"] = "quant-studio-v4.7.0"
+    return out
 
 
 @mcp.tool()

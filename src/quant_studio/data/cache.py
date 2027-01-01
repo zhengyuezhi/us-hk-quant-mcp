@@ -466,6 +466,7 @@ class MarketDataService:
             pass
 
         price: float | None = None
+        change_pct: float | None = None
         market_cap: float | None = None
         trailing_pe: float | None = None
         pb_ratio: float | None = None
@@ -479,6 +480,8 @@ class MarketDataService:
                 q = fetch_realtime_quote(sym)
                 if q and q.get("price"):
                     price = float(q["price"])
+                    if q.get("change_pct") is not None:
+                        change_pct = round(float(q["change_pct"]), 2)
                     if q.get("name") and name == sym:
                         name = str(q["name"])
                     if q.get("week52_high"):
@@ -531,6 +534,7 @@ class MarketDataService:
             name=name,
             currency=rule.currency,
             current_price=price,
+            change_pct=change_pct,
             market_cap=market_cap,
             trailing_pe=trailing_pe,
             pb_ratio=pb_ratio,

@@ -9,6 +9,7 @@ class StockSnapshot(BaseModel):
     name: str
     currency: str | None = None
     current_price: float | None = None
+    change_pct: float | None = None
     market_cap: float | None = None
     trailing_pe: float | None = None
     forward_pe: float | None = None
