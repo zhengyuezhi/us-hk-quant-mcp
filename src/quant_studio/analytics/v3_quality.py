@@ -155,14 +155,20 @@ def evaluate_data_quality(
         executable = True
         summary_reason = "价格、模型方向、覆盖率与事件日历校验全部通过"
 
+    # 若融合方向本身为观望/偏空（fusion_score <= -15），注明数据等级不可覆盖 NO-TRADE 结论
+    direction_override_note = None
+    if fusion_score is not None and fusion_score <= -15.0:
+        direction_override_note = f"注意：融合诊断为偏空/观望 ({fusion_score:+.1f})，数据质量 {grade} 级仅代表数据可用，不可覆盖 NO-TRADE 纪律（建议 0 股）。"
+
     return {
         "ticker": sym,
         "name": cn_name,
         "grade": grade,
         "grade_label": grade_label,
         "position_multiplier": mult,
-        "executable": executable,
+        "executable": executable and (direction_override_note is None),
         "summary_reason": summary_reason,
+        "direction_override_note": direction_override_note,
         "c_blockers": c_reasons,
         "b_discounts": b_reasons,
         "missing_fields": miss,
