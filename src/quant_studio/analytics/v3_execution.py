@@ -192,29 +192,31 @@ def generate_v3_order_ticket(
     adv20_notional_local: float | None = None
     liquidity_multiple: float | None = None
     try:
-        _df_liq = getattr(dir_rep, "df", None)
-        if _df_liq is None or len(_df_liq) < 10:
-            _df_liq = svc.get_ohlcv(sym, period="3mo", interval="1d")
+        _df_liq = svc.get_ohlcv(sym, period="3mo", interval="1d")
+        if _df_liq is None or len(_df_liq) < 5:
+            _df_liq = getattr(directional, "df", None)
         if _df_liq is not None and len(_df_liq) >= 5 and "Close" in _df_liq.columns and "Volume" in _df_liq.columns:
             _notional_series = (_df_liq["Close"].astype(float) * _df_liq["Volume"].astype(float)).tail(20)
-            _adv = float(_notional_series.mean())
+            _notional_series = _notional_series[_notional_series > 0]
+            _adv = float(_notional_series.mean()) if len(_notional_series) > 0 else 0.0
             if _adv > 0:
                 adv20_notional_local = round(_adv, 2)
-                if est_amount_local > 0:
-                    liquidity_multiple = round(_adv / max(est_amount_local, 1e-6), 1)
-                    if liquidity_multiple < float(min_adv_multiple):
-                        no_trade_reasons.append(
-                            f"LIQUIDITY_GATE_BLOCKED: 20日日均成交额 {adv20_notional_local:,.0f} {ccy} 不足拟买金额 "
-                            f"{est_amount_local:,.0f} {ccy} 的 {float(min_adv_multiple):.0f} 倍（当前仅 {liquidity_multiple:.1f}×），禁止入场！"
-                        )
-                        raw_shares = 0
-                        est_amount_local = 0.0
-                        est_amount_usd = 0.0
-                        est_fees_local = 0.0
-                        est_max_loss_local = 0.0
-                        est_max_loss_usd = 0.0
-                        pct_of_cash = 0.0
-                        remaining_cash_usd = round(available_cash_usd, 2)
+                _ref_notional = est_amount_local if est_amount_local > 0 else round(budget_usd * fx, 2)
+                if _ref_notional > 0:
+                    liquidity_multiple = round(_adv / max(_ref_notional, 1e-6), 1)
+                if est_amount_local > 0 and liquidity_multiple is not None and liquidity_multiple < float(min_adv_multiple):
+                    no_trade_reasons.append(
+                        f"LIQUIDITY_GATE_BLOCKED: 20日日均成交额 {adv20_notional_local:,.0f} {ccy} 不足拟买金额 "
+                        f"{est_amount_local:,.0f} {ccy} 的 {float(min_adv_multiple):.0f} 倍（当前仅 {liquidity_multiple:.1f}×），禁止入场！"
+                    )
+                    raw_shares = 0
+                    est_amount_local = 0.0
+                    est_amount_usd = 0.0
+                    est_fees_local = 0.0
+                    est_max_loss_local = 0.0
+                    est_max_loss_usd = 0.0
+                    pct_of_cash = 0.0
+                    remaining_cash_usd = round(available_cash_usd, 2)
     except Exception:
         pass
 
