@@ -27,7 +27,7 @@ from quant_studio.config.markets import normalize_ticker
 from quant_studio.screener.universe import get_ticker_name
 
 VALID_STATES = ("WATCH", "PROBE", "CONFIRMED", "HOLD", "TRIM", "EXIT")
-_V4_LIFECYCLE_REV = 3
+_V4_LIFECYCLE_REV = 4
 THESIS_DEFAULT_DAYS = {"event": 3, "swing": 20, "trend": None}
 KNOWN_HOLDING_KEYS = {
     "ticker", "shares", "avg_cost", "entry_price", "cost_price",
@@ -500,6 +500,8 @@ def run_position_lifecycle_report(
     total_equity_usd: float | None = None,
     high_water_mark_usd: float | None = None,
     available_cash_usd: float | None = None,
+    available_cash_hkd: float = 0.0,
+    max_chain_weight_pct: float = 30.0,
     prev_drawdown_tier: str = "NORMAL",
     hkd_per_usd: float = 7.78,
     mds=None,
@@ -616,13 +618,70 @@ def run_position_lifecycle_report(
 
     chain_swaps, chain_rs_audit = evaluate_same_chain_rotation(positions, return_audit=True)
 
-    # 账目硬校验（Fail-Closed）：现金 + 持仓市值 ≡ 总净值；对不上时标不一致并暂停新开仓位建议
+    # Guard 1: 同链集中度硬上限（默认单产业链总仓位 <= 30%，超限时对链内最弱 RS 标的触发 R8 TRIM 动作）
+    chain_concentration_audit: list[dict[str, Any]] = []
+    if total_equity_usd is not None and float(total_equity_usd) > 0:
+        _chain_groups: dict[str, list[dict[str, Any]]] = {}
+        for p in positions:
+            if float(p.get("shares") or 0.0) <= 0:
+                continue
+            c_lbl = str(p.get("theme_chain") or "其他独立主题")
+            _chain_groups.setdefault(c_lbl, []).append(p)
+        for c_lbl, plist in _chain_groups.items():
+            c_mv = round(sum(float(p.get("market_value_usd") or 0.0) for p in plist), 2)
+            c_wt = round((c_mv / float(total_equity_usd)) * 100.0, 2)
+            breached = c_wt > float(max_chain_weight_pct)
+            chain_concentration_audit.append({
+                "theme_chain": c_lbl,
+                "tickers": [p["ticker"] for p in plist],
+                "market_value_usd": c_mv,
+                "weight_pct": c_wt,
+                "limit_pct": float(max_chain_weight_pct),
+                "breached": breached,
+            })
+            if breached:
+                # 找出链内 RS 最弱（或市值最大）的标的触发 R8 降集中度 TRIM
+                weakest = min(
+                    plist,
+                    key=lambda x: (
+                        float(x["rs_20d_pct"]) if isinstance(x.get("rs_20d_pct"), (int, float)) else 0.0,
+                        -float(x.get("market_value_usd") or 0.0),
+                    ),
+                )
+                msg_c = (
+                    f"同链集中度超限：【{c_lbl}】合计占比 {c_wt:.1f}% > 硬上限 {float(max_chain_weight_pct):.0f}%"
+                    f"（含 {', '.join(p['ticker'] for p in plist)}），建议优先对链内弱势标的 {weakest['ticker']} 减仓至上限以内！"
+                )
+                all_input_warnings.append(msg_c)
+                already_exiting = any(
+                    a.get("ticker") == weakest["ticker"] and a.get("action") == "EXIT"
+                    for a in action_queue
+                )
+                if not already_exiting:
+                    trim_sh = round(float(weakest.get("shares") or 0.0) * 0.5, 4)
+                    action_queue.append({
+                        "ticker": weakest["ticker"],
+                        "name": weakest["name"],
+                        "state": "TRIM",
+                        "action": "TRIM",
+                        "rule_id": "R8_CHAIN_CONCENTRATION_CAP",
+                        "suggested_shares": trim_sh if trim_sh < 1 else int(trim_sh),
+                        "reason": msg_c,
+                    })
+        chain_concentration_audit.sort(key=lambda x: x["weight_pct"], reverse=True)
+
+    # Guard 4: 港币/美元双币种合并账目硬校验（Fail-Closed）：USD现金 + HKD现金/汇率 + 持仓市值 ≡ 总净值
     holdings_mv_usd = round(sum(float(p.get("market_value_usd") or 0.0) for p in positions), 2)
+    fx_rate = max(float(hkd_per_usd or 7.78), 1e-6)
+    cash_hkd_val = float(available_cash_hkd or 0.0)
     account_reconciliation: dict[str, Any] = {
         "checked": False,
         "consistent": True,
         "total_equity_usd": round(float(total_equity_usd), 2) if total_equity_usd is not None else None,
         "available_cash_usd": round(float(available_cash_usd), 2) if available_cash_usd is not None else None,
+        "available_cash_hkd": round(cash_hkd_val, 2),
+        "hkd_per_usd": round(fx_rate, 4),
+        "total_cash_usd": None,
         "holdings_market_value_usd": holdings_mv_usd,
         "implied_equity_usd": None,
         "discrepancy_usd": 0.0,
@@ -630,7 +689,8 @@ def run_position_lifecycle_report(
         "warning": None,
     }
     if total_equity_usd is not None and available_cash_usd is not None:
-        implied_eq = round(float(available_cash_usd) + holdings_mv_usd, 2)
+        total_cash_usd = round(float(available_cash_usd) + cash_hkd_val / fx_rate, 2)
+        implied_eq = round(total_cash_usd + holdings_mv_usd, 2)
         disc_usd = round(float(total_equity_usd) - implied_eq, 2)
         disc_pct = round(abs(disc_usd) / max(float(total_equity_usd), 1.0) * 100.0, 2)
         tol_usd = max(5.0, float(total_equity_usd) * 0.005)
@@ -638,14 +698,17 @@ def run_position_lifecycle_report(
         account_reconciliation.update({
             "checked": True,
             "consistent": is_ok,
+            "total_cash_usd": total_cash_usd,
             "implied_equity_usd": implied_eq,
             "discrepancy_usd": disc_usd,
             "discrepancy_pct": disc_pct,
         })
         if not is_ok:
+            hkd_part = f" + HK${cash_hkd_val:,.0f}/{fx_rate:.2f}" if cash_hkd_val > 0 else ""
             warn_msg = (
-                f"账户账目不一致：净值 ${float(total_equity_usd):,.2f} ≠ 现金 ${float(available_cash_usd):,.2f} "
-                f"+ 持仓市值 ${holdings_mv_usd:,.2f}（合计 ${implied_eq:,.2f}，差额 ${disc_usd:+,.2f} / {disc_pct:.1f}%）。"
+                f"账户账目不一致（双币种合并口径）：净值 ${float(total_equity_usd):,.2f} ≠ 合并现金 ${total_cash_usd:,.2f}"
+                f"（${float(available_cash_usd):,.2f}{hkd_part}）+ 持仓市值 ${holdings_mv_usd:,.2f}"
+                f"（合计 ${implied_eq:,.2f}，差额 ${disc_usd:+,.2f} / {disc_pct:.1f}%）。"
                 "按 Fail-Closed 原则已暂停新开仓位建议，请先核对券商真实余额并校准！"
             )
             account_reconciliation["warning"] = warn_msg
@@ -661,6 +724,7 @@ def run_position_lifecycle_report(
     return {
         "risk_budget": risk_budget,
         "account_reconciliation": account_reconciliation,
+        "chain_concentration_audit": chain_concentration_audit,
         "positions_count": len(positions),
         "positions": positions,
         "action_queue": action_queue,

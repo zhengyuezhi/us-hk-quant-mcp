@@ -22,7 +22,7 @@ from quant_studio.analytics.v3_execution import generate_v3_order_ticket
 from quant_studio.analytics.v4_chain_graph import CHAIN_GRAPH, compute_chain_lead_lag_signals
 import quant_studio.analytics.v4_lifecycle as _lc_mod
 
-if getattr(_lc_mod, "_V4_LIFECYCLE_REV", 0) < 3:
+if getattr(_lc_mod, "_V4_LIFECYCLE_REV", 0) < 4:
     _lc_mod = importlib.reload(_lc_mod)
 get_risk_budget = _lc_mod.get_risk_budget
 run_position_lifecycle_report = _lc_mod.run_position_lifecycle_report
@@ -133,7 +133,7 @@ _cal_note = "休市日·上一交易日收盘" if (not _hk_td and not _us_td) el
 st.markdown(
     f"""
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
-      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.8.3</span></div>
+      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v5.0.0</span></div>
       <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 as_of: {now_cst}（{_cal_note}）｜ 来源: Tencent/Yahoo/PIT ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 · 港股 {pit_health['hk_supply_days']}/60天</div>
     </div>
     """,
@@ -145,6 +145,9 @@ with st.sidebar:
     st.markdown("### 💰 账户净值与自动 HWM")
     equity_usd = st.number_input("当前账户总净值 (USD)", min_value=100.0, value=float(desk_state["equity_usd"]), step=50.0)
     avail_cash_usd = st.number_input("可用现金 (USD)", min_value=0.0, value=float(desk_state["available_cash_usd"]), step=50.0)
+    avail_cash_hkd = st.number_input("可用现金 (HKD · 双币种合并)", min_value=0.0, value=float(desk_state.get("available_cash_hkd", 0.0)), step=500.0)
+    hkd_per_usd = st.number_input("港币汇率 (HKD/USD)", min_value=7.50, max_value=8.10, value=float(desk_state.get("hkd_per_usd", 7.78)), step=0.01)
+    max_chain_pct = st.slider("单产业链总仓位硬上限 (%)", 15, 50, int(desk_state.get("max_chain_weight_pct", 30)), 5)
     # 自动滚动维护历史最高净值 HWM（防止手填错误导致回撤失真）
     auto_hwm = max(float(desk_state.get("high_water_mark_usd") or equity_usd), equity_usd)
     manual_hwm_override = st.checkbox("手动校准历史最高净值 (HWM)", value=False)
@@ -162,16 +165,19 @@ with st.sidebar:
     base_risk_pct = st.slider("单笔基础 1R 风险上限 (%)", 0.5, 3.0, float(desk_state.get("base_risk_pct", 1.5)), 0.25)
 
 # ==================== 提前评估持仓状态机 + 账目硬校验（现金 + 持仓市值 ≡ 净值） ====================
-if "v4_desk_report" not in st.session_state or st.session_state.get("v4_desk_rev") != 3:
+if "v4_desk_report" not in st.session_state or st.session_state.get("v4_desk_rev") != 4:
     try:
         st.session_state["v4_desk_report"] = run_position_lifecycle_report(
             desk_state.get("holdings") or [],
             total_equity_usd=equity_usd,
             high_water_mark_usd=hwm_usd,
             available_cash_usd=avail_cash_usd,
+            available_cash_hkd=avail_cash_hkd,
+            max_chain_weight_pct=float(max_chain_pct),
             prev_drawdown_tier=prev_tier,
+            hkd_per_usd=hkd_per_usd,
         )
-        st.session_state["v4_desk_rev"] = 3
+        st.session_state["v4_desk_rev"] = 4
     except Exception:
         pass
 
@@ -326,6 +332,9 @@ with tab_desk:
                 "equity_usd": equity_usd,
                 "high_water_mark_usd": hwm_usd,
                 "available_cash_usd": avail_cash_usd,
+                "available_cash_hkd": avail_cash_hkd,
+                "hkd_per_usd": hkd_per_usd,
+                "max_chain_weight_pct": float(max_chain_pct),
                 "prev_tier": rb["tier"],
                 "base_risk_pct": base_risk_pct,
                 "holdings": parsed_holdings,
@@ -338,9 +347,12 @@ with tab_desk:
                     total_equity_usd=equity_usd,
                     high_water_mark_usd=hwm_usd,
                     available_cash_usd=avail_cash_usd,
+                    available_cash_hkd=avail_cash_hkd,
+                    max_chain_weight_pct=float(max_chain_pct),
                     prev_drawdown_tier=prev_tier,
+                    hkd_per_usd=hkd_per_usd,
                 )
-                st.session_state["v4_desk_rev"] = 3
+                st.session_state["v4_desk_rev"] = 4
             if run_btn:
                 st.rerun()
 

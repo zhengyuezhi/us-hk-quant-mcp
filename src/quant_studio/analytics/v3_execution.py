@@ -38,6 +38,8 @@ def generate_v3_order_ticket(
     reserve_cash_pct: float = 20.0,
     macro_cap_pct: float = 100.0,
     max_single_chain_pct: float = 30.0,
+    gap_buffer_mult: float = 1.25,
+    min_adv_multiple: float = 20.0,
     existing_holdings: list[dict[str, Any]] | None = None,
     hk_lot_size: int = 100,
     hkd_per_usd: float = 7.78,
@@ -83,9 +85,10 @@ def generate_v3_order_ticket(
     tp2 = float(ticket.tp2_price)
     per_share_risk_local = max(limit_px - sl, limit_px * 0.02)
 
-    # 1) 风险定仓上限（按单笔最大亏损折算为原币种）
+    # 1) Guard 2: 隔夜跳空风险预留定仓（默认 1.25× 跳空穿透系数，防止收盘止损被隔夜跳空击穿）
+    eff_gap_mult = max(1.0, float(gap_buffer_mult))
     max_loss_local = float(max_loss_usd) * fx
-    shares_by_risk = int(max_loss_local / max(per_share_risk_local, 1e-6))
+    shares_by_risk = int(max_loss_local / max(per_share_risk_local * eff_gap_mult, 1e-6))
 
     # 2) 可用现金与保留现金下限约束 + Day-1 无前视波动率/换手压力缩放（RV 分位 >80% 降半仓、换手 >90% 流动性告警）
     rv_vol_scale = 1.0
@@ -124,8 +127,8 @@ def generate_v3_order_ticket(
         no_trade_reasons.append(f"数据质量闸门拦截（{dq['grade']} 级：{dq['summary_reason']}）")
     if fusion.hard_veto:
         no_trade_reasons.append("触发硬避雷熔断 (HARD VETO)")
-    if fusion.fusion_score < 15.0:
-        no_trade_reasons.append(f"融合分不足入场门槛 ({fusion.fusion_score:+.1f} < +15.0)")
+    if fusion.fusion_score < 20.0:
+        no_trade_reasons.append(f"融合分不足入场门槛 ({fusion.fusion_score:+.1f} < +20.0)")
     if tp1_upside_pct < round_trip_cost_pct * 3.0:
         no_trade_reasons.append(
             f"第一止盈空间 ({tp1_upside_pct:.2f}%) 不足以覆盖 3× 往返成本 ({round_trip_cost_pct * 3.0:.2f}%)"
@@ -156,7 +159,7 @@ def generate_v3_order_ticket(
     pct_of_cash = round((est_amount_usd / max(available_cash_usd, 1e-6)) * 100.0, 2)
     remaining_cash_usd = round(max(0.0, available_cash_usd - est_amount_usd), 2)
 
-    # 同链暴露核验
+    # Guard 1: 同链集中度硬上限（总仓位严格 <= max_single_chain_pct，超限截断至剩余额度，无额度则锁 0 股）
     stress = run_theme_stress_test(
         existing_holdings or [],
         total_equity_usd=total_equity_usd,
@@ -167,8 +170,16 @@ def generate_v3_order_ticket(
     )
     chain_info = stress.get("candidate_impact") or {}
     if chain_info.get("limit_breached") and raw_shares > 0:
-        # 同链超限时再砍半
-        raw_shares = ((raw_shares // 2) // hk_lot_size) * hk_lot_size if is_hk else (raw_shares // 2)
+        cur_chain_pct = float(chain_info.get("current_chain_pct") or 0.0)
+        rem_chain_usd = max(0.0, total_equity_usd * (float(max_single_chain_pct) - cur_chain_pct) / 100.0)
+        max_chain_shares = int((rem_chain_usd * fx) / max(limit_px, 1e-6))
+        if is_hk:
+            max_chain_shares = (max_chain_shares // max(hk_lot_size, 1)) * max(hk_lot_size, 1)
+        raw_shares = min(raw_shares, max(0, max_chain_shares))
+        if raw_shares == 0:
+            no_trade_reasons.append(
+                f"CHAIN_CONCENTRATION_CAP_BLOCKED: 同链已占 {cur_chain_pct:.1f}%，已达硬上限 {max_single_chain_pct:.0f}%，禁止继续加仓同链标的！"
+            )
         est_amount_local = round(raw_shares * limit_px, 2)
         est_amount_usd = round(est_amount_local / fx, 2)
         est_fees_local = round(est_amount_local * fee_rate, 2)
@@ -176,6 +187,38 @@ def generate_v3_order_ticket(
         est_max_loss_usd = round(est_max_loss_local / fx, 2)
         pct_of_cash = round((est_amount_usd / max(available_cash_usd, 1e-6)) * 100.0, 2)
         remaining_cash_usd = round(max(0.0, available_cash_usd - est_amount_usd), 2)
+
+    # Guard 3: 流动性硬门禁（20 日日均成交额必须 >= 拟买金额 × 20 倍，防止买得进卖不出）
+    adv20_notional_local: float | None = None
+    liquidity_multiple: float | None = None
+    try:
+        _df_liq = getattr(dir_rep, "df", None)
+        if _df_liq is None or len(_df_liq) < 10:
+            _df_liq = svc.get_ohlcv(sym, period="3mo", interval="1d")
+        if _df_liq is not None and len(_df_liq) >= 5 and "Close" in _df_liq.columns and "Volume" in _df_liq.columns:
+            _notional_series = (_df_liq["Close"].astype(float) * _df_liq["Volume"].astype(float)).tail(20)
+            _adv = float(_notional_series.mean())
+            if _adv > 0:
+                adv20_notional_local = round(_adv, 2)
+                if est_amount_local > 0:
+                    liquidity_multiple = round(_adv / max(est_amount_local, 1e-6), 1)
+                    if liquidity_multiple < float(min_adv_multiple):
+                        no_trade_reasons.append(
+                            f"LIQUIDITY_GATE_BLOCKED: 20日日均成交额 {adv20_notional_local:,.0f} {ccy} 不足拟买金额 "
+                            f"{est_amount_local:,.0f} {ccy} 的 {float(min_adv_multiple):.0f} 倍（当前仅 {liquidity_multiple:.1f}×），禁止入场！"
+                        )
+                        raw_shares = 0
+                        est_amount_local = 0.0
+                        est_amount_usd = 0.0
+                        est_fees_local = 0.0
+                        est_max_loss_local = 0.0
+                        est_max_loss_usd = 0.0
+                        pct_of_cash = 0.0
+                        remaining_cash_usd = round(available_cash_usd, 2)
+    except Exception:
+        pass
+
+    gap_adjusted_max_loss_usd = round(est_max_loss_usd * eff_gap_mult, 2)
 
     cid, clbl = classify_theme_chain(sym)
     return {
@@ -187,6 +230,11 @@ def generate_v3_order_ticket(
         "no_trade_reasons": no_trade_reasons,
         "round_trip_cost_pct": round(round_trip_cost_pct, 3),
         "tp1_upside_pct": round(tp1_upside_pct, 2),
+        "gap_buffer_mult": eff_gap_mult,
+        "gap_adjusted_max_loss_usd": gap_adjusted_max_loss_usd,
+        "adv20_notional_local": adv20_notional_local,
+        "liquidity_multiple": liquidity_multiple,
+        "min_adv_multiple": float(min_adv_multiple),
         "position_tier": getattr(ticket, "position_tier", ""),
         "position_tier_pct": getattr(ticket, "position_tier_pct", 0.0),
         "kelly_raw_pct": getattr(ticket, "kelly_raw_pct", 0.0),

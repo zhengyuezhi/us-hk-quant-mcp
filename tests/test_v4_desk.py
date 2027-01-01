@@ -196,7 +196,7 @@ def test_pit_snapshot_append_only_and_derived_signals(tmp_path: Path):
 def test_v4_mcp_tool_wrappers():
     rb = json.loads(mcp_get_risk_budget(9300, 10000))
     assert rb["error_code"] is None
-    assert rb["model_version"] == "quant-studio-v4.9.2"
+    assert rb["model_version"] == "quant-studio-v5.0.0"
     assert rb["data"]["tier"] == "CAUTION"
 
     holdings_json = json.dumps([
@@ -315,3 +315,30 @@ def test_futu_readonly_snapshot_roundtrip(tmp_path: Path):
     assert status2 == "ok" and snap2 is not None
     assert snap2["status"] == "VERIFIED_READONLY"
     assert snap2["positions"][0]["ticker"] == "CBRS"
+
+
+def test_v5_chain_cap_and_dual_currency_reconciliation():
+    from quant_studio.analytics.v4_lifecycle import run_position_lifecycle_report
+
+    # Guard 1 (同链集中度 > 30% 触发 R8 TRIM) + Guard 4 (USD + HKD 双币种合并对账通过)
+    holdings = [
+        {"ticker": "NVDA", "shares": 20, "entry_price": 130.0, "stop_loss": 120.0, "current_price": 135.0, "rs_20d_pct": 12.0},
+        {"ticker": "AMD", "shares": 20, "entry_price": 120.0, "stop_loss": 110.0, "current_price": 125.0, "rs_20d_pct": 2.0},
+    ]
+    # Holdings MV = 20*135 + 20*125 = 2700 + 2500 = 5200 USD (52% of 10000 USD equity -> breaches 30% chain cap)
+    # Cash = 3800 USD + 7780 HKD / 7.78 (= 1000 USD) = 4800 USD; Total = 5200 + 4800 = 10000 USD (exact match!)
+    rep = run_position_lifecycle_report(
+        holdings,
+        total_equity_usd=10000.0,
+        high_water_mark_usd=10000.0,
+        available_cash_usd=3800.0,
+        available_cash_hkd=7780.0,
+        hkd_per_usd=7.78,
+        max_chain_weight_pct=30.0,
+        fetch_events=False,
+    )
+    assert rep["account_reconciliation"]["consistent"] is True
+    assert rep["account_reconciliation"]["total_cash_usd"] == 4800.0
+    breached_chains = [c for c in rep["chain_concentration_audit"] if c["breached"]]
+    assert len(breached_chains) == 1
+    assert any(a.get("rule_id") == "R8_CHAIN_CONCENTRATION_CAP" for a in rep["action_queue"])
