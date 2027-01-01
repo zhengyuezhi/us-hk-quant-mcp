@@ -18,7 +18,7 @@ except Exception:
     TradeLedger = None  # type: ignore
 
 PORTFOLIO_JSON_PATH = Path("data/paper_portfolio.json")
-_ACTION_TICKET_REV = 2
+_ACTION_TICKET_REV = 3
 SIGNAL_LEDGER_PATH = Path("data/signal_ledger.jsonl")
 CALIBRATED_WEIGHTS_PATH = Path("data/calibrated_weights.json")
 FULL_AUDIT_PATH = Path("data/full_audit_report.json")
@@ -409,15 +409,38 @@ def build_action_ticket(
     else:
         sl = round(max(px * 0.82, min(px * 0.96, px - 2.0 * atr_val)), 2)
 
-    # 2. 买点区间、突破价与双轨防追高红线（硬约束：sl < ideal_low <= ideal_high <= px）
-    entry_floor = round(sl + max(0.01, (px - sl) * 0.35), 2)
-    raw_low = min(anchor, px * 0.988) if px >= ema20 else (px - 0.8 * atr_val)
-    ideal_low = round(min(px, max(entry_floor, raw_low)), 2)
-    raw_high = min(px, max(ema20, vwap) * 1.002) if px >= ema20 else px
-    ideal_high = round(min(px, max(ideal_low, raw_high)), 2)
-    if ideal_low <= sl:
-        ideal_low = round(min(px, sl + max(0.01, (px - sl) * 0.35)), 2)
-        ideal_high = round(max(ideal_low, min(px, ideal_high)), 2)
+    # 2. 理想回踩买点区间（必须严格位于现价下方真实支撑位，绝不把现价本身当成“理想回踩位”）
+    # 硬约束：sl < ideal_low < ideal_high < px
+    recent_low = (
+        float(df["Low"].tail(10).min())
+        if (df is not None and "Low" in df.columns and not df.empty)
+        else (px - 1.0 * atr_val)
+    )
+    entry_floor = round(sl + max(0.01, (px - sl) * 0.30), 2)
+    # 上沿严格低于现价（至少回踩 0.5×ATR 或 1.2%，取更保守值，但不得低于 entry_floor）
+    pullback_gap = max(px * 0.012, 0.45 * atr_val)
+    max_entry_high = round(max(entry_floor + 0.01, px - pullback_gap), 2)
+
+    if px >= ema20:
+        # 多头趋势：锚定下方 EMA20 / VWAP 支撑带，严格低于现价
+        sup_high = min(max_entry_high, max(ema20, vwap))
+        if sup_high <= entry_floor:
+            sup_high = max_entry_high
+        ideal_high = round(min(px * 0.992, max(entry_floor + 0.01, sup_high)), 2)
+        sup_low = min(ideal_high - max(0.01, 0.35 * atr_val), min(ema20, vwap) * 0.995)
+        ideal_low = round(max(entry_floor, min(ideal_high - 0.01, sup_low)), 2)
+    else:
+        # 空头/回调趋势：锚定前低 / 下方 0.5~1.0×ATR 左侧支撑区，严禁把现价直接当回踩买点
+        sup_high = min(max_entry_high, px - 0.45 * atr_val)
+        ideal_high = round(min(px * 0.988, max(entry_floor + 0.01, sup_high)), 2)
+        sup_low = max(entry_floor, min(recent_low, ideal_high - max(0.01, 0.45 * atr_val)))
+        ideal_low = round(max(entry_floor, min(ideal_high - 0.01, sup_low)), 2)
+
+    # 兜底严格校验：sl < ideal_low < ideal_high < px
+    if ideal_high >= px:
+        ideal_high = round(max(sl + 0.02, px * 0.985), 2)
+    if ideal_low >= ideal_high:
+        ideal_low = round(max(sl + 0.01, ideal_high - max(0.01, (ideal_high - sl) * 0.35)), 2)
     dist_from_ema_pct = (px / max(ema20, 1e-6) - 1.0) * 100.0
 
     recent_high = float(df["High"].tail(10).max()) if (df is not None and "High" in df.columns and not df.empty) else px * 1.02
