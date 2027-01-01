@@ -85,7 +85,7 @@ async def health_check(request):
     return JSONResponse(
         {
             "status": "ok",
-            "version": "4.1.1",
+            "version": "4.1.3",
             "rss_mb": rss_mb,
             "mem_limit_mb": mem_limit_mb,
             "mem_pct": mem_pct,
@@ -99,7 +99,9 @@ async def health_check(request):
 @mcp.tool()
 def get_stock_snapshot(ticker: str) -> dict:
     """获取美股/港股实时行情与基础估值快照（自动规范 5 位港股代码如 06166.HK -> 6166.HK）。"""
-    return data_service.get_snapshot(ticker).model_dump()
+    payload = data_service.get_snapshot(ticker).model_dump()
+    payload["model_version"] = "quant-studio-v4.1.3"
+    return payload
 
 
 @mcp.tool()

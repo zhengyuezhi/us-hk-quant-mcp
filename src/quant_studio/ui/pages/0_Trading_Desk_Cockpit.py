@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any
@@ -21,18 +21,13 @@ from quant_studio.analytics.v4_chain_graph import CHAIN_GRAPH, compute_chain_lea
 from quant_studio.analytics.v4_lifecycle import get_risk_budget, run_position_lifecycle_report
 from quant_studio.jobs.sync_v4_pit_snapshots import get_pit_store_health_summary, read_pit_alpha_history
 from quant_studio.ui.shared_cache import render_admin_gate, render_glossary_and_disclaimer
-from quant_studio.ui.theme import inject_terminal_theme, render_page_header, style_terminal_chart
+from quant_studio.ui.theme import inject_terminal_theme, style_terminal_chart
 
 st.set_page_config(page_title="Trading Desk Cockpit · 开盘交易台驾驶舱", page_icon="🎛️", layout="wide")
 inject_terminal_theme()
 is_admin = render_admin_gate(sidebar_key="desk_cockpit_pwd", require_login=True)
 
-render_page_header(
-    title="Trading Desk Cockpit · v4.1.2 开盘交易台驾驶舱",
-    subtitle="回撤档位大灯 × 6状态持仓机 × 一键执行单 × 美港股产业链传导图 × PIT 数据资产监控",
-    badge_text="v4.1.2 专业交易台",
-    badge_level="green",
-)
+CST = timezone(timedelta(hours=8))
 
 DESK_STATE_PATH = Path("data/desk_state.json")
 
@@ -99,11 +94,15 @@ except Exception:
         "recent_health_logs": [],
     }
 
-now_utc = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-st.caption(
-    f"🕒 全局状态栏 ｜ 当前时间 `{now_utc}` ｜ "
-    f"PIT 美股预期/期权快照 `{pit_health['estimates_options_days']}/60 天` ｜ "
-    f"PIT 港股供给快照 `{pit_health['hk_supply_days']}/60 天` ｜ 休市日行情自动标注上一交易日收盘口径"
+now_cst = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M 北京时间")
+st.markdown(
+    f"""
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
+      <div style="font-size:18px;font-weight:700;color:#f8fafc;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:8px;">v4.1.3 专业版</span></div>
+      <div style="font-size:12px;color:#cbd5e1;">🕒 {now_cst} ｜ PIT 预期/期权 {pit_health['estimates_options_days']}/60天 ｜ 港股供给 {pit_health['hk_supply_days']}/60天</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
 # ==================== 侧边栏：自动滚动 HWM 与账户参数 ====================
@@ -127,28 +126,38 @@ with st.sidebar:
     )
     base_risk_pct = st.slider("单笔基础 1R 风险上限 (%)", 0.5, 3.0, float(desk_state.get("base_risk_pct", 1.5)), 0.25)
 
-# ==================== 第一区：回撤档位大灯（首屏 3 个核心大数字） ====================
+# ==================== 第一区：紧凑无截断 KPI 卡（安静时中性，出事时高亮） ====================
 rb = get_risk_budget(
     equity_usd=equity_usd,
     high_water_mark_usd=hwm_usd,
     base_risk_per_trade_pct=base_risk_pct,
     prev_tier=prev_tier,
 )
-tier_icon = {"NORMAL": "🟢", "CAUTION": "🟡", "LOCKDOWN": "🔴"}.get(rb["tier"], "⚪")
+tier_border = {"NORMAL": "rgba(148,163,184,0.28)", "CAUTION": "#f59e0b", "LOCKDOWN": "#ef4444"}.get(rb["tier"], "rgba(148,163,184,0.28)")
+tier_accent = {"NORMAL": "#e2e8f0", "CAUTION": "#fbbf24", "LOCKDOWN": "#f87171"}.get(rb["tier"], "#e2e8f0")
+perm_cn = {"ALLOWED": "允许新开仓", "WATCH_ONLY": "仅管旧仓", "FORBIDDEN": "禁止新开仓"}.get(rb["new_probe_permission"], rb["new_probe_permission"])
 
-st.markdown("### 1. 开盘第一屏：今日能动多少钱？")
+def _kpi_card(label: str, value: str, sub: str, border: str = "rgba(148,163,184,0.22)", val_color: str = "#f8fafc") -> str:
+    return f"""
+    <div style="padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.6);border:1px solid {border};">
+      <div style="font-size:12px;color:#94a3b8;margin-bottom:4px;white-space:nowrap;">{label}</div>
+      <div style="font-size:20px;font-weight:700;color:{val_color};line-height:1.2;word-break:keep-all;">{value}</div>
+      <div style="font-size:12px;color:#cbd5e1;margin-top:4px;white-space:nowrap;">{sub}</div>
+    </div>
+    """
+
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("组合回撤档位", f"{tier_icon} {rb['tier']}", f"回撤 {rb['drawdown_pct']:+.2f}%")
-c2.metric("新开仓许可", rb["new_probe_permission"], f"风险乘数 {rb['risk_multiplier']:.1f}×")
-c3.metric("单笔最大允许亏损", f"${rb['max_single_trade_loss_usd']:,.2f}", f"有效 1R = {rb['effective_risk_per_trade_pct']:.2f}%")
-c4.metric("滞回恢复线", f"{rb['recovery_threshold_pct']:.1f}%", f"HWM ${hwm_usd:,.0f}")
+c1.markdown(_kpi_card("组合回撤档位", rb["tier"], f"回撤 {rb['drawdown_pct']:+.2f}%", border=tier_border, val_color=tier_accent), unsafe_allow_html=True)
+c2.markdown(_kpi_card("新开仓许可", perm_cn, f"{rb['new_probe_permission']} · {rb['risk_multiplier']:.1f}×", border=tier_border, val_color=tier_accent), unsafe_allow_html=True)
+c3.markdown(_kpi_card("单笔最大亏损", f"${rb['max_single_trade_loss_usd']:,.2f}", f"有效 1R = {rb['effective_risk_per_trade_pct']:.2f}%"), unsafe_allow_html=True)
+c4.markdown(_kpi_card("滞回恢复线", f"{rb['recovery_threshold_pct']:.1f}%", f"自动 HWM ${hwm_usd:,.0f}"), unsafe_allow_html=True)
 
 if rb["tier"] == "LOCKDOWN":
     st.error(f"🚨 {rb['guidance']}")
 elif rb["tier"] == "CAUTION":
     st.warning(f"⚠️ {rb['guidance']}")
 else:
-    st.success(f"✅ {rb['guidance']}")
+    st.caption(f"规则状态：{rb['guidance']}")
 
 # ==================== 主功能标签页 ====================
 tab_desk, tab_chain, tab_pit = st.tabs([
