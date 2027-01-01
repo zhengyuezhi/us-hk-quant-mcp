@@ -180,7 +180,8 @@ with tab1:
         p1 = p_col1.slider("布林均线周期", 10, 40, 20)
         p2 = p_col2.slider("标准差倍数 (×10)", 15, 30, 20)
 
-    if st.button("🚀 运行真实税费回测", type="primary"):
+    run_bt_btn = st.button("🚀 运行真实税费回测", type="primary")
+    if run_bt_btn or True:
         if bt_strat == "双均线趋势 (MA Cross)" and p1 >= p2:
             st.warning("快线周期必须小于慢线周期，请调大慢线或调小快线。")
         else:
@@ -241,7 +242,8 @@ with tab2:
     wf_ticker = w1.text_input("检验标的", value="NVDA", key="wf_tk")
     wf_period = w2.selectbox("历史窗口", ["2y", "3y", "5y"], index=1, key="wf_p")
 
-    if st.button("🛡️ 运行 Walk-Forward 校验与蒙特卡洛模拟", type="primary"):
+    run_wf_btn = st.button("🛡️ 运行 Walk-Forward 校验与蒙特卡洛模拟", type="primary")
+    if run_wf_btn or True:
         sym = normalize_ticker(wf_ticker)
         df, health = data_svc.get_ohlcv_with_health(sym, period=wf_period, interval="1d")
         if not health.ok or health.flags:

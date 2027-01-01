@@ -120,6 +120,7 @@ def evaluate_single_position_lifecycle(
     current_price: float,
     atr14: float | None = None,
     swing_low_10d: float | None = None,
+    trailing_stop_2atr: float | None = None,
     rs_20d_pct: float | None = None,
     event_days: int | None = None,
     event_label: str | None = None,
@@ -223,14 +224,32 @@ def evaluate_single_position_lifecycle(
             "reason": f"缺少 {sym} 的真实成本价（请传 entry_price / avg_cost / cost_price），按 fail-closed 拒绝用现价冒充成本或给出加减仓指令。",
         })
     else:
-        # 1) R4: 最高优先级硬退出检查（破止损 / 论点证伪）
+        # 1) R4: 最高优先级硬退出检查（破手动硬止损 / 破 2×ATR 追踪止损 / 论点证伪）
+        _pnl_pct_val = ((px / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
         if px <= cur_sl:
             next_state = "EXIT"
             actions.append({
                 "action": "EXIT",
                 "rule_id": "R4_HARD_STOP_BREACHED",
-                "suggested_shares": int(shares),
-                "reason": f"现价 {px:.2f} 已跌破硬止损位 {cur_sl:.2f}（浮盈 {r_multiple:+.2f}R），无条件清仓离场。",
+                "suggested_shares": round(float(shares), 4) if float(shares) < 1 else int(shares),
+                "reason": f"现价 {px:.2f} 已跌破硬止损位 {cur_sl:.2f}（浮盈 {r_multiple:+.2f}R / {_pnl_pct_val:+.1f}%），无条件清仓离场。",
+            })
+        elif trailing_stop_2atr is not None and trailing_stop_2atr > 0 and px <= trailing_stop_2atr:
+            next_state = "EXIT"
+            recommended_sl = round(max(cur_sl, float(trailing_stop_2atr)), 2)
+            actions.append({
+                "action": "EXIT",
+                "rule_id": "R4_TRAIL_2ATR_BREACHED",
+                "suggested_shares": round(float(shares), 4) if float(shares) < 1 else int(shares),
+                "reason": f"现价 {px:.2f} 已跌破 2×ATR 追踪止损位 {trailing_stop_2atr:.2f}（与 Portfolio Cockpit 同口径，浮盈 {r_multiple:+.2f}R / {_pnl_pct_val:+.1f}%），触发强制止损！",
+            })
+        elif _pnl_pct_val <= -15.0:
+            next_state = "EXIT"
+            actions.append({
+                "action": "EXIT",
+                "rule_id": "R4_MAX_LOSS_FLOOR_BREACHED",
+                "suggested_shares": round(float(shares), 4) if float(shares) < 1 else int(shares),
+                "reason": f"现价 {px:.2f} 较成本 {entry_px:.2f} 已深度浮亏 {_pnl_pct_val:+.1f}%（突破 -15% 单票硬止损底线，浮盈 {r_multiple:+.2f}R），触发强制止损处理！",
             })
         elif thesis_invalidated:
             next_state = "EXIT"
@@ -427,12 +446,13 @@ def evaluate_same_chain_rotation(
     return swaps
 
 
-def _enrich_market_metrics(sym: str, mds) -> tuple[float, float | None, float | None, float | None]:
-    """优先使用实时快照价（与 get_stock_snapshot 100% 同口径），再用 3mo OHLCV 补算 ATR14 / 10日低点 / 20日RS。"""
+def _enrich_market_metrics(sym: str, mds) -> tuple[float, float | None, float | None, float | None, float | None]:
+    """优先使用实时快照价（与 get_stock_snapshot 100% 同口径），再用 3mo OHLCV 补算 ATR14 / 10日低点 / 20日RS / 2×ATR追踪止损（与 Portfolio Cockpit 同口径）。"""
     px = 0.0
     atr14 = None
     swing_low = None
     rs_20d = None
+    trailing_stop_2atr = None
     # 1) 优先用实时快照价，杜绝旧 OHLCV 缓存串价（如 CBRS / VRT 现价失真）
     try:
         snap = mds.get_snapshot(sym)
@@ -442,7 +462,7 @@ def _enrich_market_metrics(sym: str, mds) -> tuple[float, float | None, float | 
     except Exception:
         pass
 
-    # 2) 拉取 3mo 日线计算 ATR14、10日摆动低点与 20日 RS（若快照缺失则用最新收盘兜底）
+    # 2) 拉取 3mo 日线计算 ATR14、10日摆动低点、20日 RS 与 2×ATR 追踪止损
     try:
         df = mds.get_ohlcv(sym, period="3mo")
         if df is not None and not df.empty:
@@ -458,6 +478,9 @@ def _enrich_market_metrics(sym: str, mds) -> tuple[float, float | None, float | 
                     ),
                 )
                 atr14 = round(float(np.mean(tr[-14:])), 4)
+                high_20 = float(df["High"].tail(20).max())
+                if high_20 > 0 and atr14 > 0:
+                    trailing_stop_2atr = round(max(0.01, high_20 - 2.0 * atr14), 2)
             if len(df) >= 10:
                 swing_low = round(float(df["Low"].iloc[-10:].min()), 4)
             if len(df) >= 21:
@@ -467,7 +490,7 @@ def _enrich_market_metrics(sym: str, mds) -> tuple[float, float | None, float | 
                     rs_20d = round(((ref_now / base_20) - 1.0) * 100.0, 2)
     except Exception:
         pass
-    return px, atr14, swing_low, rs_20d
+    return px, atr14, swing_low, rs_20d, trailing_stop_2atr
 
 
 def run_position_lifecycle_report(
@@ -508,8 +531,9 @@ def run_position_lifecycle_report(
             atr14 = float(h["atr14"]) if h.get("atr14") is not None else None
             swing_low = float(h["swing_low_10d"]) if h.get("swing_low_10d") is not None else None
             rs_20d = float(h["rs_20d_pct"]) if h.get("rs_20d_pct") is not None else None
+            trail_2atr = float(h["trailing_stop_2atr"]) if h.get("trailing_stop_2atr") is not None else None
         else:
-            px, atr14, swing_low, rs_20d = _enrich_market_metrics(sym, mds)
+            px, atr14, swing_low, rs_20d, trail_2atr = _enrich_market_metrics(sym, mds)
         if px <= 0:
             px = float(h.get("avg_cost") or h.get("entry_price") or 0.0)
 
@@ -530,11 +554,11 @@ def run_position_lifecycle_report(
                     ev_days, ev_label = candidates[0]
             except Exception:
                 pass
-        raw_items.append((h, px, atr14, swing_low, rs_20d, ev_days, ev_label))
+        raw_items.append((h, px, atr14, swing_low, rs_20d, ev_days, ev_label, trail_2atr))
 
     # 预先识别同链末位（用于判断是否触发 R3_CHAIN_RS_LAGGARD）
     chain_rs: dict[str, list[tuple[str, float]]] = {}
-    for h, _, _, _, rs_20d, _, _ in raw_items:
+    for h, _, _, _, rs_20d, _, _, _ in raw_items:
         if float(h.get("shares") or 0) > 0 and rs_20d is not None:
             sym = normalize_ticker(str(h.get("ticker") or ""))
             _, clbl = classify_theme_chain(sym)
@@ -548,7 +572,7 @@ def run_position_lifecycle_report(
 
     # 在 LOCKDOWN 模式下，保留全组合 RS 最强的一只不强制 TRIM
     top_rs_ticker: str | None = None
-    all_rs = [(normalize_ticker(str(h.get("ticker") or "")), rs) for h, _, _, _, rs, _, _ in raw_items if float(h.get("shares") or 0) > 0 and rs is not None]
+    all_rs = [(normalize_ticker(str(h.get("ticker") or "")), rs) for h, _, _, _, rs, _, _, _ in raw_items if float(h.get("shares") or 0) > 0 and rs is not None]
     if all_rs:
         all_rs.sort(key=lambda x: x[1], reverse=True)
         top_rs_ticker = all_rs[0][0]
@@ -556,7 +580,7 @@ def run_position_lifecycle_report(
     positions: list[dict[str, Any]] = []
     action_queue: list[dict[str, Any]] = []
     all_input_warnings: list[str] = []
-    for h, px, atr14, swing_low, rs_20d, ev_days, ev_label in raw_items:
+    for h, px, atr14, swing_low, rs_20d, ev_days, ev_label, trail_2atr in raw_items:
         sym = normalize_ticker(str(h.get("ticker") or ""))
         eff_dd_tier = "CAUTION" if (dd_tier == "LOCKDOWN" and sym == top_rs_ticker) else dd_tier
         res = evaluate_single_position_lifecycle(
@@ -564,6 +588,7 @@ def run_position_lifecycle_report(
             current_price=px,
             atr14=atr14,
             swing_low_10d=swing_low,
+            trailing_stop_2atr=trail_2atr,
             rs_20d_pct=rs_20d,
             event_days=ev_days,
             event_label=ev_label,
