@@ -388,12 +388,55 @@ def read_pit_alpha_history(
         if len(ivs) >= 5:
             cur_iv = ivs[-1]
             derived["iv_percentile"] = round(float(np.mean([v <= cur_iv for v in ivs])) * 100.0, 1)
+        if isinstance(latest, dict):
+            spot_v = latest.get("spot_price")
+            tgt_v = (latest.get("estimates") or {}).get("target_mean_price")
+            if spot_v and tgt_v and float(spot_v) > 0:
+                derived["consensus_target_upside_pct"] = round(((float(tgt_v) / float(spot_v)) - 1.0) * 100.0, 2)
     else:
         frags = [float(r["supply_fragility_score"]) for r in history if r.get("supply_fragility_score") is not None]
         if frags:
             derived["latest_supply_fragility_score"] = frags[-1]
             if len(frags) >= 2:
                 derived["supply_fragility_delta"] = round(frags[-1] - frags[0], 1)
+
+    # Day-1 无前视历史冷启动增强（严格与 PIT 修订历史隔离标注，不伪造历史一致预期）
+    bootstrap_signals: dict[str, Any] = {}
+    if live_fallback:
+        try:
+            from quant_studio.data.cache import MarketDataService
+
+            df_1y = MarketDataService().get_ohlcv(sym, period="1y")
+            if df_1y is not None and len(df_1y) >= 35:
+                closes = df_1y["Close"].astype(float).values
+                log_ret = np.diff(np.log(np.maximum(closes, 1e-6)))
+                if len(log_ret) >= 25:
+                    rv_series = [float(np.std(log_ret[i - 20 : i]) * np.sqrt(252.0) * 100.0) for i in range(20, len(log_ret) + 1)]
+                    cur_rv = round(rv_series[-1], 2)
+                    rv_pct_rank = round(float(np.mean([v <= cur_rv for v in rv_series])) * 100.0, 1)
+                    bootstrap_signals["rv_20d_ann_pct"] = cur_rv
+                    bootstrap_signals["rv_20d_percentile_1y"] = rv_pct_rank
+                    bootstrap_signals["vol_regime"] = (
+                        "HIGH_VOL (>=80%分位)" if rv_pct_rank >= 80.0
+                        else ("LOW_VOL (<=20%分位)" if rv_pct_rank <= 20.0 else "NORMAL_VOL")
+                    )
+                    atm_iv = ((latest or {}).get("options") or {}).get("atm_iv") if isinstance(latest, dict) else None
+                    if atm_iv is not None and cur_rv > 1.0:
+                        bootstrap_signals["iv_vs_rv_ratio"] = round((float(atm_iv) * 100.0) / cur_rv, 2)
+
+                if "Volume" in df_1y.columns and len(df_1y) >= 30:
+                    vols = df_1y["Volume"].astype(float).values[-60:]
+                    pos_vols = vols[vols > 0]
+                    if len(pos_vols) >= 15:
+                        cur_v = float(pos_vols[-1])
+                        bootstrap_signals["turnover_stress_percentile_60d"] = round(
+                            float(np.mean(pos_vols <= cur_v)) * 100.0, 1
+                        )
+        except Exception:
+            pass
+
+    if bootstrap_signals:
+        derived["day1_bootstrap_signals"] = bootstrap_signals
 
     # 诚实计算字段覆盖率与警告，杜绝冷启动/残缺快照报 coverage=100
     latest_missing = list((latest or {}).get("missing_fields") or [])

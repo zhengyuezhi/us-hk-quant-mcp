@@ -109,7 +109,7 @@ now_cst = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M 北京时间")
 st.markdown(
     f"""
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:12px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
-      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.4.0</span></div>
+      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.5.0</span></div>
       <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 {now_cst} ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 ｜ 港股 {pit_health['hk_supply_days']}/60天</div>
     </div>
     """,
@@ -501,10 +501,17 @@ with tab_pit:
         else:
             st.info("⏳ PIT 每日管线已启动，正在积累第一批快照数据（冷启动期衍生分位为空属正常现象）。")
 
-        check_tk = st.text_input("抽查单票 PIT 快照", value="MRVL")
-        if st.button("查询 PIT 快照"):
-            with st.spinner(f"正在查询 {check_tk} PIT 历史..."):
-                st.json(read_pit_alpha_history(check_tk, live_fallback=True))
+        check_tk = st.text_input("抽查单票 PIT 快照 & Day-1 无前视波动/换手分位", value="MRVL")
+        if st.button("查询 PIT 与 Day-1 衍生信号"):
+            with st.spinner(f"正在查询 {check_tk} PIT 历史与 1 年无前视波动/换手分位..."):
+                pit_res = read_pit_alpha_history(check_tk, live_fallback=True)
+                bs = (pit_res.get("derived_signals") or {}).get("day1_bootstrap_signals") or {}
+                if bs:
+                    bc1, bc2, bc3 = st.columns(3)
+                    bc1.metric("20日年化已实现波动率", f"{bs.get('rv_20d_ann_pct', 'N/A')}%", f"1年分位 {bs.get('rv_20d_percentile_1y', 'N/A')}%")
+                    bc2.metric("波动率状态", str(bs.get("vol_regime", "N/A")), f"IV/RV={bs.get('iv_vs_rv_ratio', 'N/A')}")
+                    bc3.metric("60日成交/换手压力分位", f"{bs.get('turnover_stress_percentile_60d', 'N/A')}%", f"PIT 积累 {pit_res.get('history_days', 0)}/60 天")
+                st.json(pit_res)
     except Exception as exc:
         st.error(f"PIT 数据资产模块暂不可用（已隔离降级）：{exc}")
 
