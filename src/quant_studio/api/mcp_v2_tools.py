@@ -50,7 +50,7 @@ def run_fusion_diagnose(ticker: str, intraday_interval: str = "1h", base_cap_pct
         rep = FusionSignalEngine().evaluate(sym, intraday_interval=intraday_interval, base_single_cap_pct=base_cap_pct)
         earn_days, earn_date = fetch_upcoming_earnings_days(sym)
         out = {
-            "model_version": "quant-studio-v4.2.0",
+            "model_version": "quant-studio-v4.3.0",
             "cache_hit": False,
             "ticker": rep.ticker,
             "as_of_time": rep.as_of_time,

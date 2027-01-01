@@ -396,8 +396,24 @@ def rank_watchlist_opportunities(
 
 
 def get_account_state_readonly() -> str:
-    """v3.1 券商账户只读状态接口（未接通 Futu/券商只读授权前诚实返回 UNKNOWN，不猜测真实持仓/挂单/现金）。"""
+    """v4.3 券商账户只读状态接口：优先读取本地 FutuOpenD 扫码同步的只读快照（24h 内有效）；未同步或过期时诚实返回 UNKNOWN，绝不猜测持仓。"""
     t0 = time.perf_counter()
+    from quant_studio.portfolio.futu_readonly_sync import load_readonly_account_snapshot
+
+    snap, reason = load_readonly_account_snapshot()
+    if snap is not None:
+        return _to_json(
+            build_v3_envelope(
+                snap,
+                source="futu_opend_readonly_snapshot",
+                started_ts=t0,
+                coverage=100.0,
+                stale=False,
+                warnings=[],
+                error_code=None,
+            )
+        )
+
     payload = {
         "connected": False,
         "status": "UNKNOWN",
@@ -406,7 +422,7 @@ def get_account_state_readonly() -> str:
         "positions": [],
         "open_orders": [],
         "cash_by_currency": {},
-        "note": "尚未接通券商只读授权（如 Futu OpenD 只读）。请勿根据历史记忆猜测持仓、挂单或可用现金；如需精准定仓请先向用户做一次最小确认。",
+        "note": f"{reason}。请勿根据历史记忆猜测持仓、挂单或可用现金；如需精准定仓请先向用户做一次最小确认。",
     }
     return _to_json(
         build_v3_envelope(
@@ -415,7 +431,7 @@ def get_account_state_readonly() -> str:
             started_ts=t0,
             coverage=0.0,
             stale=True,
-            warnings=["账户只读尚未接通，当前状态为 UNKNOWN"],
+            warnings=[reason],
             error_code="ACCOUNT_NOT_CONNECTED",
         )
     )

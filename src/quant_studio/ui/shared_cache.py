@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hmac
 import os
-from datetime import datetime, timezone
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import streamlit as st
 
@@ -55,49 +58,133 @@ def _logout_admin(sidebar_key: str, auth_key: str) -> None:
     st.session_state[sidebar_key] = ""
 
 
+def generate_feishu_otp(ttl_sec: int = 300) -> dict[str, Any]:
+    """生成 6 位一次性飞书登录授权码（默认 5 分钟有效，最多 3 次校验尝试）。"""
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    now = time.time()
+    return {
+        "code": code,
+        "issued_at": now,
+        "expires_at": now + max(30, int(ttl_sec)),
+        "attempts": 0,
+        "max_attempts": 3,
+    }
+
+
+def verify_feishu_otp(challenge: dict[str, Any] | None, user_code: str, *, now: float | None = None) -> tuple[bool, str]:
+    """校验 6 位飞书一次性授权码（恒定时间比对 + 过期与防爆破检查）。"""
+    if not isinstance(challenge, dict) or not challenge.get("code"):
+        return False, "请先发送飞书授权码"
+    ts = time.time() if now is None else float(now)
+    if ts > float(challenge.get("expires_at", 0.0)):
+        return False, "授权码已过期（超过 5 分钟），请点击重新发送"
+    max_att = int(challenge.get("max_attempts", 3))
+    if int(challenge.get("attempts", 0)) >= max_att:
+        return False, "错误次数过多，当前授权码已作废，请重新发送"
+    cleaned = (user_code or "").strip()
+    if hmac.compare_digest(cleaned, str(challenge["code"])):
+        return True, "飞书二次授权通过"
+    challenge["attempts"] = int(challenge.get("attempts", 0)) + 1
+    left = max(0, max_att - int(challenge["attempts"]))
+    return False, f"授权码错误（剩余 {left} 次机会）"
+
+
+def _send_feishu_otp_card(code: str) -> bool:
+    webhook = get_secret("FEISHU_WEBHOOK_URL")
+    if not webhook:
+        return False
+    try:
+        from quant_studio.notify.feishu import send_feishu_card
+
+        now_cst = datetime.now(tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S 北京时间")
+        md = (
+            f"检测到 **Quant Studio Pro** 管理员登录请求：\n\n"
+            f"- **一次性授权码**：`{code}`\n"
+            f"- **请求时间**：{now_cst}\n"
+            f"- **有效期**：5 分钟（最多尝试 3 次）\n\n"
+            f"如非本人操作，请立即忽略并修改管理员口令。"
+        )
+        return bool(send_feishu_card(webhook_url=webhook, title="🔐 Quant Studio 登录二次授权码", markdown_content=md, header_color="blue"))
+    except Exception:
+        return False
+
+
 def render_admin_gate(
     sidebar_key: str = "global_admin_pwd",
     require_login: bool = True,
     gate_message: str = "🔒 本系统已启用访问密码保护，请输入正确的管理员口令后再进入。",
 ) -> bool:
-    """统一管理员口令校验：未配置 ADMIN_PASSWORD 时默认放行；配置后在 require_login=True 时直接阻断未认证访问。"""
+    """统一管理员口令校验（可选开启第二层飞书 6 位动态授权码 2FA：ENABLE_FEISHU_2FA=true + FEISHU_WEBHOOK_URL）。"""
     expected = get_secret("ADMIN_PASSWORD")
     if not expected:
         with st.sidebar:
             st.caption("🔓 未配置 ADMIN_PASSWORD，当前为开放模式")
         return True
 
+    feishu_2fa_enabled = get_secret("ENABLE_FEISHU_2FA").lower() in {"1", "true", "yes", "on"} and bool(
+        get_secret("FEISHU_WEBHOOK_URL")
+    )
+
     auth_key = "_admin_authenticated"
+    pwd_ok_key = "_admin_pwd_passed"
+    otp_key = "_admin_feishu_otp"
     if auth_key not in st.session_state:
         st.session_state[auth_key] = False
+    if pwd_ok_key not in st.session_state:
+        st.session_state[pwd_ok_key] = False
 
     with st.sidebar:
         ok = bool(st.session_state[auth_key])
         if ok:
-            st.caption("🔓 管理员已认证")
-            st.button(
-                "退出登录",
-                key=f"{sidebar_key}_logout",
-                on_click=_logout_admin,
-                args=(sidebar_key, auth_key),
-                width="stretch",
-            )
-        else:
+            st.caption("🔓 管理员已认证" + (" (飞书 2FA)" if feishu_2fa_enabled else ""))
+            if st.button("退出登录", key=f"{sidebar_key}_logout", width="stretch"):
+                st.session_state[auth_key] = False
+                st.session_state[pwd_ok_key] = False
+                st.session_state.pop(otp_key, None)
+                st.session_state[sidebar_key] = ""
+                st.rerun()
+        elif not st.session_state[pwd_ok_key]:
             pwd = st.text_input("访问/管理员口令", type="password", key=sidebar_key)
             if pwd:
                 if hmac.compare_digest(pwd, expected):
-                    st.session_state[auth_key] = True
+                    st.session_state[pwd_ok_key] = True
+                    if not feishu_2fa_enabled:
+                        st.session_state[auth_key] = True
+                    else:
+                        ch = generate_feishu_otp()
+                        st.session_state[otp_key] = ch
+                        _send_feishu_otp_card(ch["code"])
                     st.rerun()
                 else:
                     st.error("❌ 密码错误")
             else:
                 st.caption("🔒 请输入管理员口令解锁")
+        else:
+            # 第二层：飞书 6 位一次性授权码
+            st.info("📨 授权码已发送至飞书（5 分钟有效）")
+            otp_in = st.text_input("飞书 6 位授权码", max_chars=6, key=f"{sidebar_key}_otp")
+            c_v, c_r = st.columns(2)
+            if c_v.button("验证登录", key=f"{sidebar_key}_otp_verify", type="primary"):
+                passed, msg = verify_feishu_otp(st.session_state.get(otp_key), otp_in)
+                if passed:
+                    st.session_state[auth_key] = True
+                    st.session_state.pop(otp_key, None)
+                    st.rerun()
+                else:
+                    st.error(f"❌ {msg}")
+            if c_r.button("重发授权码", key=f"{sidebar_key}_otp_resend"):
+                ch = generate_feishu_otp()
+                st.session_state[otp_key] = ch
+                if _send_feishu_otp_card(ch["code"]):
+                    st.success("已重新发送至飞书")
+                else:
+                    st.error("飞书发送失败，请检查 FEISHU_WEBHOOK_URL")
 
-    if require_login and not ok:
-        st.warning(gate_message)
+    if require_login and not bool(st.session_state[auth_key]):
+        st.warning("🔐 请在左侧栏输入飞书 6 位动态授权码完成二次验证。" if st.session_state[pwd_ok_key] else gate_message)
         st.stop()
 
-    return ok
+    return bool(st.session_state[auth_key])
 
 
 # ==================== 宏观、政策面与无前视 HMM 共享缓存 ====================

@@ -43,7 +43,9 @@ python -m quant_studio.entrypoint
 - `APP_MODE`：`mcp`（默认）或 `ui`
 - `HOST` / `PORT`：服务监听地址与端口（本地默认 `127.0.0.1:8000`）
 - `MCP_API_KEY`：MCP HTTP 鉴权密钥
-- `QUANT_ADMIN_PASSWORD`：Streamlit 页面访问口令
+- `QUANT_ADMIN_PASSWORD` / `ADMIN_PASSWORD`：Streamlit 页面访问口令
+- `ENABLE_FEISHU_2FA` + `FEISHU_WEBHOOK_URL`：可选开启**飞书 6 位动态授权码二次验证（2FA）**与 09:00/20:30 盘前交易台自动推送
+- `FUTU_HOST` / `FUTU_PORT`：本地官方 **FutuOpenD 桌面端扫码登录**后，运行 `python -m quant_studio.portfolio.futu_readonly_sync` 自动同步只读持仓/现金/净值（严禁解锁交易密码）
 - `QUANT_CACHE_DIR`：本地行情缓存目录
 
 ## 核心能力与云端部署

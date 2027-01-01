@@ -196,7 +196,7 @@ def test_pit_snapshot_append_only_and_derived_signals(tmp_path: Path):
 def test_v4_mcp_tool_wrappers():
     rb = json.loads(mcp_get_risk_budget(9300, 10000))
     assert rb["error_code"] is None
-    assert rb["model_version"] == "quant-studio-v4.2.0"
+    assert rb["model_version"] == "quant-studio-v4.3.0"
     assert rb["data"]["tier"] == "CAUTION"
 
     holdings_json = json.dumps([
@@ -273,3 +273,45 @@ def test_tier_c_earnings_window_discounts_without_false_block():
     assert dq["executable"] is True
     assert dq["event_guard_triggered"] is True
     assert "earnings_date" not in dq["missing_fields"]
+
+
+def test_feishu_2fa_otp_lifecycle():
+    from quant_studio.ui.shared_cache import generate_feishu_otp, verify_feishu_otp
+
+    ch = generate_feishu_otp(ttl_sec=300)
+    assert len(ch["code"]) == 6 and ch["code"].isdigit()
+
+    # Wrong code increments attempts
+    ok, msg = verify_feishu_otp(ch, "000000" if ch["code"] != "000000" else "999999", now=ch["issued_at"] + 10)
+    assert ok is False and "剩余 2 次" in msg
+
+    # Correct code passes
+    ok2, _ = verify_feishu_otp(ch, ch["code"], now=ch["issued_at"] + 15)
+    assert ok2 is True
+
+    # Expired code fails
+    ok_exp, msg_exp = verify_feishu_otp(ch, ch["code"], now=ch["expires_at"] + 1)
+    assert ok_exp is False and "过期" in msg_exp
+
+
+def test_futu_readonly_snapshot_roundtrip(tmp_path: Path):
+    from quant_studio.portfolio.futu_readonly_sync import (
+        load_readonly_account_snapshot,
+        save_readonly_account_snapshot,
+    )
+
+    fp = tmp_path / "account_readonly_snapshot.json"
+    snap, reason = load_readonly_account_snapshot(fp)
+    assert snap is None and "尚未同步" in reason
+
+    save_readonly_account_snapshot(
+        positions=[{"ticker": "CBRS", "shares": 5, "entry_price": 137.0}],
+        cash_by_currency={"USD": 1671.0, "HKD": 0.0},
+        total_equity_usd=2227.0,
+        path=fp,
+        sync_desk_state=False,
+    )
+    snap2, status2 = load_readonly_account_snapshot(fp)
+    assert status2 == "ok" and snap2 is not None
+    assert snap2["status"] == "VERIFIED_READONLY"
+    assert snap2["positions"][0]["ticker"] == "CBRS"
