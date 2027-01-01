@@ -115,6 +115,8 @@ TERMINAL_CSS = """
         display: flex;
         justify-content: space-between;
         align-items: center;
+        flex-wrap: wrap;
+        gap: 12px;
         padding: 16px 22px;
         margin-bottom: 18px;
         background: linear-gradient(120deg, rgba(15, 23, 42, 0.92) 0%, rgba(17, 29, 52, 0.85) 100%);
@@ -146,6 +148,8 @@ TERMINAL_CSS = """
         font-size: 0.77rem;
         font-weight: 600;
         letter-spacing: 0.4px;
+        white-space: nowrap;
+        flex-shrink: 0;
     }
     .qs-dot {
         width: 7px;
