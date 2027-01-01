@@ -97,9 +97,9 @@ except Exception:
 now_cst = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M 北京时间")
 st.markdown(
     f"""
-    <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
-      <div style="font-size:18px;font-weight:700;color:#f8fafc;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:8px;">v4.1.3 专业版</span></div>
-      <div style="font-size:12px;color:#cbd5e1;">🕒 {now_cst} ｜ PIT 预期/期权 {pit_health['estimates_options_days']}/60天 ｜ 港股供给 {pit_health['hk_supply_days']}/60天</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:12px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
+      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.1.4</span></div>
+      <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 {now_cst} ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 ｜ 港股 {pit_health['hk_supply_days']}/60天</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -168,7 +168,12 @@ tab_desk, tab_chain, tab_pit = st.tabs([
 
 with tab_desk:
     try:
-        st.markdown("#### 📝 持仓维护（表单编辑 + 自动持久化，无需手贴 JSON）")
+        hdr_c1, hdr_c2 = st.columns([3, 1])
+        is_demo = not DESK_STATE_PATH.exists()
+        hdr_c1.markdown(
+            "#### 📝 持仓维护（表单编辑 + 自动持久化）" + ("  `当前为示例持仓，修改后点击右侧保存`" if is_demo else "")
+        )
+        run_btn = hdr_c2.button("🔄 保存并刷新状态机", type="primary", use_container_width=True)
         holdings_df_init = pd.DataFrame(desk_state.get("holdings") or [])
         for col, default_v in [
             ("ticker", ""),
@@ -218,8 +223,6 @@ with tab_desk:
                 except Exception as exc:
                     st.error(f"JSON 格式错误：{exc}")
 
-        b_col1, b_col2 = st.columns([2, 1])
-        run_btn = b_col1.button("🔄 保存持仓并刷新状态机与今日动作清单", type="primary")
         if run_btn:
             _save_desk_state({
                 "equity_usd": equity_usd,
@@ -325,17 +328,30 @@ with tab_chain:
         if sigs:
             leaders = list(dict.fromkeys(s["leader"] for s in sigs))
             followers = list(dict.fromkeys(s["follower"] for s in sigs))
+            overlap_nodes = set(leaders) & set(followers)
             pos_l = {tk: (0.0, -i) for i, tk in enumerate(leaders)}
-            pos_f = {tk: (2.2, -i * (len(leaders) / max(len(followers), 1))) for i, tk in enumerate(followers)}
+            pos_f = {tk: (2.4, -i * (len(leaders) / max(len(followers), 1))) for i, tk in enumerate(followers)}
+
+            def _ret_color(ret_val: float) -> str:
+                if ret_val >= 5.0:
+                    return "#16a34a"
+                if ret_val >= 1.0:
+                    return "#4ade80"
+                if ret_val <= -5.0:
+                    return "#dc2626"
+                if ret_val <= -1.0:
+                    return "#f87171"
+                return "#94a3b8"
 
             fig = go.Figure()
             for s in sigs:
                 x0, y0 = pos_l[s["leader"]]
                 x1, y1 = pos_f[s["follower"]]
+                is_act = s["signal_type"] in {"CONTAGION_RISK", "CATCH_UP_LONG"}
                 edge_color = (
                     "#ef4444" if s["signal_type"] == "CONTAGION_RISK"
                     else "#22c55e" if s["signal_type"] == "CATCH_UP_LONG"
-                    else "#64748b"
+                    else "rgba(148,163,184,0.22)"
                 )
                 sem_cn = _GAP_SEMANTICS_CN.get(s.get("gap_semantics", ""), s.get("gap_semantics", ""))
                 fig.add_trace(
@@ -343,7 +359,7 @@ with tab_chain:
                         x=[x0, x1],
                         y=[y0, y1],
                         mode="lines",
-                        line=dict(color=edge_color, width=2.8 if s["signal_type"] in {"CONTAGION_RISK", "CATCH_UP_LONG"} else 1.2),
+                        line=dict(color=edge_color, width=3.0 if is_act else 1.0),
                         hoverinfo="text",
                         text=f"{s['leader']} → {s['follower']}<br>缺口: {s['propagation_gap_pct']:+.1f}% ({sem_cn})<br>{s['action_hint']}",
                         showlegend=False,
@@ -357,13 +373,17 @@ with tab_chain:
                     x=[pos_l[k][0] for k in leaders],
                     y=[pos_l[k][1] for k in leaders],
                     mode="markers+text",
-                    text=[f"{k} {l_ret_map[k][2]} ({l_ret_map[k][0]:+.1f}%)" for k in leaders],
+                    text=[f"{k}{'*' if k in overlap_nodes else ''} {l_ret_map[k][0]:+.1f}%" for k in leaders],
                     textposition="middle left",
+                    textfont=dict(size=12, color="#e2e8f0"),
                     marker=dict(
-                        size=18,
-                        color=["#22c55e" if l_ret_map[k][1] >= 1.5 else ("#ef4444" if l_ret_map[k][1] <= -1.5 else "#3b82f6") for k in leaders],
+                        size=17,
+                        color=[_ret_color(l_ret_map[k][0]) for k in leaders],
+                        line=dict(width=1.5, color="#f8fafc"),
                     ),
-                    name="龙头节点（绿=大涨 / 红=大跌 / 蓝=常态）",
+                    hovertext=[f"龙头 {k} ({l_ret_map[k][2]})<br>5日涨跌: {l_ret_map[k][0]:+.1f}% | Z={l_ret_map[k][1]:+.2f}" for k in leaders],
+                    hoverinfo="text",
+                    name="左列：龙头节点（颜色按5日涨跌：绿涨/红跌/灰平）",
                 )
             )
             fig.add_trace(
@@ -371,38 +391,71 @@ with tab_chain:
                     x=[pos_f[k][0] for k in followers],
                     y=[pos_f[k][1] for k in followers],
                     mode="markers+text",
-                    text=[f"{k} {f_ret_map[k][2]} ({f_ret_map[k][0]:+.1f}% · {f_ret_map[k][1]})" for k in followers],
+                    text=[f"{k}{'*' if k in overlap_nodes else ''} {f_ret_map[k][0]:+.1f}% [{f_ret_map[k][1]}]" for k in followers],
                     textposition="middle right",
-                    marker=dict(size=16, color="#a855f7"),
-                    name="跟随节点（美港二线）",
+                    textfont=dict(size=12, color="#e2e8f0"),
+                    marker=dict(
+                        size=15,
+                        symbol="diamond",
+                        color=[_ret_color(f_ret_map[k][0]) for k in followers],
+                        line=dict(width=1.2, color="#cbd5e1"),
+                    ),
+                    hovertext=[f"跟随 {k} ({f_ret_map[k][2]})<br>5日涨跌: {f_ret_map[k][0]:+.1f}% | 语义: {f_ret_map[k][1]}" for k in followers],
+                    hoverinfo="text",
+                    name="右列：跟随节点（*号为跨链中继节点；粗绿线=补涨，粗红线=传染）",
                 )
             )
             fig.update_layout(
-                title="美港股产业链领先—滞后传导网络（绿线=补涨缺口 / 红线=传染预警 / 灰线=常态或已同步）",
-                xaxis=dict(visible=False, range=[-1.4, 4.2]),
+                title=dict(text="美港股产业链领先—滞后传导网络", y=0.98, x=0.01, xanchor="left"),
+                xaxis=dict(visible=False, range=[-1.8, 5.2]),
                 yaxis=dict(visible=False),
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-                height=500,
+                legend=dict(orientation="h", yanchor="top", y=-0.04, xanchor="left", x=0.0, font=dict(size=11)),
+                margin=dict(t=48, b=56, l=16, r=16),
+                height=540,
             )
             st.plotly_chart(style_terminal_chart(fig), use_container_width=True)
-            st.dataframe(
-                pd.DataFrame(
-                    [
-                        {
-                            "产业链": s["chain_id"],
-                            "龙头": f"{s['leader']} {s.get('leader_name', '')} ({s['leader_ret_pct']:+.1f}%, Z={s['leader_zscore']:+.1f})",
-                            "跟随": f"{s['follower']} {s.get('follower_name', '')} ({s['follower_ret_pct']:+.1f}%)",
-                            "缺口(%)": s["propagation_gap_pct"],
-                            "中文语义": _GAP_SEMANTICS_CN.get(s.get("gap_semantics", ""), s.get("gap_semantics", "")),
-                            "信号": s["signal_type"],
-                            "提示": s["action_hint"],
-                        }
-                        for s in sigs
-                    ]
-                ),
-                use_container_width=True,
-                hide_index=True,
-            )
+
+            act_sigs = cres.get("actionable_signals") or []
+            if act_sigs:
+                st.markdown("##### 🚨 今日显著传导信号（Actionable）")
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "产业链": s["chain_id"],
+                                "龙头": f"{s['leader']} ({s['leader_ret_pct']:+.1f}%, Z={s['leader_zscore']:+.1f})",
+                                "跟随": f"{s['follower']} ({s['follower_ret_pct']:+.1f}%)",
+                                "缺口(%)": s["propagation_gap_pct"],
+                                "中文语义": _GAP_SEMANTICS_CN.get(s.get("gap_semantics", ""), s.get("gap_semantics", "")),
+                                "提示": s["action_hint"],
+                            }
+                            for s in act_sigs
+                        ]
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info("✅ 今日无显著传导信号（全部传导边处于常态或已同步定价）。")
+
+            with st.expander(f"展开全部 {len(sigs)} 条传导边明细", expanded=False):
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "产业链": s["chain_id"],
+                                "龙头": f"{s['leader']} {s.get('leader_name', '')} ({s['leader_ret_pct']:+.1f}%, Z={s['leader_zscore']:+.1f})",
+                                "跟随": f"{s['follower']} {s.get('follower_name', '')} ({s['follower_ret_pct']:+.1f}%)",
+                                "缺口(%)": s["propagation_gap_pct"],
+                                "中文语义": _GAP_SEMANTICS_CN.get(s.get("gap_semantics", ""), s.get("gap_semantics", "")),
+                                "信号": s["signal_type"],
+                            }
+                            for s in sigs
+                        ]
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
     except Exception as exc:
         st.error(f"产业链传导图模块暂不可用（已隔离降级）：{exc}")
 
