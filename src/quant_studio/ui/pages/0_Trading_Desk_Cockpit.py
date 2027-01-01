@@ -373,17 +373,17 @@ with tab_chain:
                     x=[pos_l[k][0] for k in leaders],
                     y=[pos_l[k][1] for k in leaders],
                     mode="markers+text",
-                    text=[f"{k}{'*' if k in overlap_nodes else ''} {l_ret_map[k][0]:+.1f}%" for k in leaders],
+                    text=[f"{k} {l_ret_map[k][2][:5]}{'*' if k in overlap_nodes else ''} {l_ret_map[k][0]:+.1f}%" for k in leaders],
                     textposition="middle left",
-                    textfont=dict(size=12, color="#e2e8f0"),
+                    textfont=dict(size=11, color="#e2e8f0"),
                     marker=dict(
-                        size=17,
+                        size=16,
                         color=[_ret_color(l_ret_map[k][0]) for k in leaders],
                         line=dict(width=1.5, color="#f8fafc"),
                     ),
                     hovertext=[f"龙头 {k} ({l_ret_map[k][2]})<br>5日涨跌: {l_ret_map[k][0]:+.1f}% | Z={l_ret_map[k][1]:+.2f}" for k in leaders],
                     hoverinfo="text",
-                    name="左列：龙头节点（颜色按5日涨跌：绿涨/红跌/灰平）",
+                    name="左列：龙头（绿涨/红跌/灰平）",
                 )
             )
             fig.add_trace(
@@ -391,27 +391,31 @@ with tab_chain:
                     x=[pos_f[k][0] for k in followers],
                     y=[pos_f[k][1] for k in followers],
                     mode="markers+text",
-                    text=[f"{k}{'*' if k in overlap_nodes else ''} {f_ret_map[k][0]:+.1f}% [{f_ret_map[k][1]}]" for k in followers],
+                    text=[
+                        f"{k} {f_ret_map[k][2][:5]}{'*' if k in overlap_nodes else ''} {f_ret_map[k][0]:+.1f}%"
+                        + (f" [{f_ret_map[k][1]}]" if f_ret_map[k][1] not in {"", "无显著异动"} else "")
+                        for k in followers
+                    ],
                     textposition="middle right",
-                    textfont=dict(size=12, color="#e2e8f0"),
+                    textfont=dict(size=11, color="#e2e8f0"),
                     marker=dict(
-                        size=15,
+                        size=14,
                         symbol="diamond",
                         color=[_ret_color(f_ret_map[k][0]) for k in followers],
                         line=dict(width=1.2, color="#cbd5e1"),
                     ),
                     hovertext=[f"跟随 {k} ({f_ret_map[k][2]})<br>5日涨跌: {f_ret_map[k][0]:+.1f}% | 语义: {f_ret_map[k][1]}" for k in followers],
                     hoverinfo="text",
-                    name="右列：跟随节点（*号为跨链中继节点；粗绿线=补涨，粗红线=传染）",
+                    name="右列：跟随（*跨链节点；粗绿补涨/粗红传染）",
                 )
             )
             fig.update_layout(
-                title=dict(text="美港股产业链领先—滞后传导网络", y=0.98, x=0.01, xanchor="left"),
-                xaxis=dict(visible=False, range=[-1.8, 5.2]),
+                title=dict(text="美港股产业链领先—滞后传导网络", y=0.97, x=0.01, xanchor="left"),
+                xaxis=dict(visible=False, range=[-2.3, 5.4]),
                 yaxis=dict(visible=False),
-                legend=dict(orientation="h", yanchor="top", y=-0.04, xanchor="left", x=0.0, font=dict(size=11)),
-                margin=dict(t=48, b=56, l=16, r=16),
-                height=540,
+                legend=dict(orientation="h", yanchor="top", y=-0.06, xanchor="left", x=0.0, font=dict(size=11)),
+                margin=dict(t=56, b=72, l=16, r=16),
+                height=560,
             )
             st.plotly_chart(style_terminal_chart(fig), use_container_width=True)
 
