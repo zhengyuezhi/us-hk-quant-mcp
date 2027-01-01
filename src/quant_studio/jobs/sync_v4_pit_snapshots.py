@@ -268,14 +268,80 @@ def sync_all_v4_pit_snapshots(
     p_est = _write_pit_file_append_only(base_dir / "estimates_options" / f"{snap_day}.jsonl", est_records)
     p_hk = _write_pit_file_append_only(base_dir / "hk_supply" / f"{snap_day}.jsonl", hk_records)
 
+    # 同步预计算产业链传导缓存，供 MCP 与 Streamlit 驾驶舱秒读
+    chain_cache_saved = False
+    try:
+        from quant_studio.analytics.v4_chain_graph import (
+            compute_chain_lead_lag_signals,
+            save_chain_signals_cache,
+        )
+
+        chain_payload = compute_chain_lead_lag_signals("ALL", use_precomputed_cache=False)
+        save_chain_signals_cache(chain_payload)
+        chain_cache_saved = True
+    except Exception as exc:
+        logger.warning("Failed to precompute v4 chain signals cache: %s", exc)
+
+    # 落盘每日管线健康监控日志（pit_health.jsonl），便于检测连续失败或覆盖率异常
+    est_ok = sum(1 for r in est_records if r["status"] != "failed")
+    hk_ok = sum(1 for r in hk_records if r["status"] != "failed")
+    est_rate = round((est_ok / max(len(est_records), 1)) * 100.0, 1)
+    hk_rate = round((hk_ok / max(len(hk_records), 1)) * 100.0, 1)
+    health_rec = {
+        "snapshot_date": snap_day,
+        "recorded_at_utc": datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "estimates_options_ok": est_ok,
+        "estimates_options_total": len(est_records),
+        "estimates_options_ok_pct": est_rate,
+        "hk_supply_ok": hk_ok,
+        "hk_supply_total": len(hk_records),
+        "hk_supply_ok_pct": hk_rate,
+        "chain_cache_saved": chain_cache_saved,
+        "health_alert": (est_rate < 50.0) or (hk_rate < 50.0),
+    }
+    health_path = base_dir / "pit_health.jsonl"
+    health_path.parent.mkdir(parents=True, exist_ok=True)
+    with health_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(health_rec, ensure_ascii=False) + "\n")
+
     return {
         "snapshot_date": snap_day,
         "estimates_options_file": str(p_est),
         "estimates_options_count": len(est_records),
-        "estimates_options_ok": sum(1 for r in est_records if r["status"] != "failed"),
+        "estimates_options_ok": est_ok,
         "hk_supply_file": str(p_hk),
         "hk_supply_count": len(hk_records),
-        "hk_supply_ok": sum(1 for r in hk_records if r["status"] != "failed"),
+        "hk_supply_ok": hk_ok,
+        "chain_cache_saved": chain_cache_saved,
+        "health_alert": health_rec["health_alert"],
+    }
+
+
+def get_pit_store_health_summary(base_dir: Path = PIT_BASE_DIR) -> dict[str, Any]:
+    """汇总 PIT 数据资产库的积累天数、最新完整率与健康告警（供 Streamlit 驾驶舱展示）。"""
+    est_files = sorted((base_dir / "estimates_options").glob("*.jsonl")) if (base_dir / "estimates_options").exists() else []
+    hk_files = sorted((base_dir / "hk_supply").glob("*.jsonl")) if (base_dir / "hk_supply").exists() else []
+    health_path = base_dir / "pit_health.jsonl"
+    recent_health: list[dict[str, Any]] = []
+    if health_path.exists():
+        for line in health_path.read_text(encoding="utf-8").splitlines()[-10:]:
+            if line.strip():
+                try:
+                    recent_health.append(json.loads(line))
+                except Exception:
+                    continue
+    est_days = len(est_files)
+    hk_days = len(hk_files)
+    target_days = 60
+    return {
+        "estimates_options_days": est_days,
+        "hk_supply_days": hk_days,
+        "target_maturity_days": target_days,
+        "days_to_unlock_estimates": max(0, target_days - est_days),
+        "days_to_unlock_hk_supply": max(0, target_days - hk_days),
+        "latest_est_date": est_files[-1].stem if est_files else None,
+        "latest_hk_date": hk_files[-1].stem if hk_files else None,
+        "recent_health_logs": recent_health,
     }
 
 

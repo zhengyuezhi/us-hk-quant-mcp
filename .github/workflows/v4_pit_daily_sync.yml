@@ -25,17 +25,20 @@ jobs:
           pip install -e .
       - name: Capture daily PIT snapshots (append-only)
         run: python -m quant_studio.jobs.sync_v4_pit_snapshots
-      - name: Commit append-only PIT snapshots
+      - name: Commit append-only PIT snapshots & chain cache
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ -d data/pit_snapshots ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -f data/pit_snapshots/
-            if ! git diff --staged --quiet; then
-              git commit -m "chore(data): append daily v4.0 PIT snapshots"
-              git pull --rebase --autostash origin main
-              git push
-            else
-              echo "No new PIT snapshots to commit."
-            fi
+          fi
+          if [ -f data/v4_chain_signals_cache.json ]; then
+            git add -f data/v4_chain_signals_cache.json
+          fi
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(data): append daily v4.0 PIT snapshots & chain cache"
+            git pull --rebase --autostash origin main
+            git push
+          else
+            echo "No new PIT snapshots to commit."
           fi

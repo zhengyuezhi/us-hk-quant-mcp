@@ -10,12 +10,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.screener.universe import get_ticker_name
+
+CHAIN_CACHE_PATH = Path("data/v4_chain_signals_cache.json")
 
 
 @dataclass(frozen=True)
@@ -91,15 +96,42 @@ def _calc_return_and_zscore(close_series: np.ndarray, lookback_days: int = 5) ->
     return round(float(ret_n), 2), round(float(z), 2)
 
 
+def save_chain_signals_cache(payload: dict[str, Any], path: Path = CHAIN_CACHE_PATH) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wrapped = {
+        "cached_at_utc": datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        **payload,
+    }
+    path.write_text(json.dumps(wrapped, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def load_chain_signals_cache(path: Path = CHAIN_CACHE_PATH, max_age_hours: float = 18.0) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        ts = raw.get("cached_at_utc")
+        if ts:
+            dt = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            age_h = (datetime.now(tz=timezone.utc) - dt).total_seconds() / 3600.0
+            if age_h <= max_age_hours:
+                return raw
+    except Exception:
+        return None
+    return None
+
+
 def compute_chain_lead_lag_signals(
     chain_id: str = "ALL",
     *,
     lookback_days: int = 5,
     impulse_z_threshold: float = 1.5,
+    use_precomputed_cache: bool = True,
     mds=None,
     ohlcv_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """扫描美港股产业链龙头异动与下游反应缺口，输出可验证的领先-滞后传导信号。"""
+    """扫描美港股产业链龙头异动与下游反应缺口，输出可验证的领先-滞后传导信号（优先秒读预计算缓存）。"""
     key = (chain_id or "ALL").strip().upper()
     selected_chains = (
         list(CHAIN_GRAPH.keys()) if key == "ALL" else ([key] if key in CHAIN_GRAPH else [])
@@ -109,6 +141,30 @@ def compute_chain_lead_lag_signals(
             "error": f"未知产业链 ID '{chain_id}'，可选: ALL, {', '.join(CHAIN_GRAPH.keys())}",
             "signals": [],
         }
+
+    # 优先读取预计算缓存（<50ms 热路径，解决 Render 冷启动 12s 拉价问题）
+    if (
+        use_precomputed_cache
+        and ohlcv_override is None
+        and lookback_days == 5
+        and abs(impulse_z_threshold - 1.5) < 1e-6
+    ):
+        cached = load_chain_signals_cache()
+        if cached and isinstance(cached.get("all_signals"), list):
+            sigs = [s for s in cached["all_signals"] if key == "ALL" or s.get("chain_id") == key]
+            act = [s for s in sigs if s.get("signal_type") in {"CONTAGION_RISK", "CATCH_UP_LONG"}]
+            return {
+                "source_mode": "precomputed_cache",
+                "cached_at_utc": cached.get("cached_at_utc"),
+                "lookback_days": lookback_days,
+                "impulse_z_threshold": impulse_z_threshold,
+                "gap_formula_note": cached.get("gap_formula_note", ""),
+                "total_edges_evaluated": len(sigs),
+                "actionable_count": len(act),
+                "actionable_signals": act,
+                "all_signals": sigs,
+                "summary": f"[预计算缓存 {cached.get('cached_at_utc')}] 扫描 {len(sigs)} 条传导边，发现 {len(act)} 条显著缺口信号。",
+            }
 
     if mds is None and ohlcv_override is None:
         from quant_studio.data.cache import MarketDataService
