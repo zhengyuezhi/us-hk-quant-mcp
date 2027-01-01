@@ -52,8 +52,8 @@ def generate_v3_order_ticket(
         max_loss_usd = round(total_equity_usd * 0.015, 2)
         assumptions.append(f"未设定单笔最大亏损，暂按保守默认值总资产 1.5% (${max_loss_usd:,.0f}) 试算")
 
-    fusion = FusionSignalEngine(data_service=svc).evaluate(sym, intraday_interval="1h")
-    directional = DirectionalSignalEngine(data_service=svc).analyze(sym, interval="1h")
+    fusion = FusionSignalEngine().evaluate(sym, intraday_interval="1h")
+    directional = DirectionalSignalEngine().analyze(sym, interval="1h")
     ev_cal = fetch_stock_event_calendar(sym)
     ticket = build_action_ticket(fusion, directional, account_equity_usd=total_equity_usd, hkd_per_usd=hkd_per_usd, hk_lot_size=hk_lot_size, horizon=horizon)
 
@@ -201,8 +201,8 @@ def rank_v3_watchlist_opportunities(
     - 只输出 Top 1~3 可执行机会，其余仅列观察触发位，不制造噪音
     """
     svc = mds or MarketDataService()
-    f_eng = FusionSignalEngine(data_service=svc)
-    d_eng = DirectionalSignalEngine(data_service=svc)
+    f_eng = FusionSignalEngine()
+    d_eng = DirectionalSignalEngine()
 
     # 现有同链暴露用于打分惩罚
     stress_base = run_theme_stress_test(existing_holdings or [], total_equity_usd=total_equity_usd, hkd_per_usd=hkd_per_usd)
