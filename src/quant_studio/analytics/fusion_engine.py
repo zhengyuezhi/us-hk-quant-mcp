@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+_FUSION_ENGINE_REV = 2
+
 from quant_studio.analytics.directional_signal import DirectionalReport, DirectionalSignalEngine
 from quant_studio.analytics.forecaster import FiveDayForecaster
 from quant_studio.analytics.fundamental_quality import evaluate_fundamental_quality
@@ -336,16 +338,21 @@ class FusionSignalEngine:
             dim_richness["5日概率漂移"] = min(1.0, 0.55 + 0.45 * float(locals().get("rel_w", 0.5)))
         if "基本面质量" in raw_weights and raw_weights["基本面质量"] > 0:
             _fq_obj = locals().get("fq_rep")
-            _fq_metrics = getattr(_fq_obj, "metrics", None) if _fq_obj is not None else None
-            if isinstance(_fq_metrics, dict) and _fq_metrics:
-                _filled = sum(1 for v in _fq_metrics.values() if v is not None)
-                dim_richness["基本面质量"] = min(1.0, max(0.45, _filled / len(_fq_metrics)))
+            _fq_attrs = (
+                "pe_ratio", "pb_ratio", "roe_pct", "revenue_growth_pct",
+                "profit_margin_pct", "debt_to_equity", "free_cash_flow", "gross_margin_pct",
+                "market_cap", "dividend_yield_pct",
+            )
+            _fq_vals = [getattr(_fq_obj, a, None) for a in _fq_attrs] if _fq_obj is not None else []
+            _filled = sum(1 for v in _fq_vals if v is not None)
+            if _filled > 0:
+                dim_richness["基本面质量"] = min(1.0, max(0.35, _filled / len(_fq_attrs)))
             else:
                 _fq_q = float(getattr(_fq_obj, "quality_score", 50.0) or 50.0)
-                dim_richness["基本面质量"] = 0.75 if _fq_q != 50.0 else 0.50
+                dim_richness["基本面质量"] = round(min(0.85, max(0.40, 0.45 + abs(_fq_q - 50.0) / 120.0)), 3)
         if "新闻舆情" in raw_weights and raw_weights["新闻舆情"] > 0:
             _mc = int(locals().get("matched_cnt", 0) or 0)
-            dim_richness["新闻舆情"] = min(1.0, 0.45 + 0.09 * min(_mc, 6))
+            dim_richness["新闻舆情"] = min(1.0, 0.35 + 0.065 * min(_mc, 10))
         if "港股筹码" in raw_weights and raw_weights["港股筹码"] > 0:
             _hk_obj = locals().get("hk_rep")
             _hk_fields = [
@@ -394,9 +401,9 @@ class FusionSignalEngine:
 
         # ==================== 避雷熔断与最终行动指令 ====================
         if hard_veto:
-            # 保留 VETO 标的之间的区分度（严格 <= -55 且仓位 0%，不再全部压平到 -75.0）
-            veto_pen = 50.0 + 6.0 * min(max(len(veto_reasons), 1), 4)
-            fusion_score = round(float(np.clip(min(-55.0, fusion_score - veto_pen), -98.0, -55.0)), 1)
+            # 单调保序映射：raw_score ∈ [-100, +100] -> 严守 [-98, -50] 且按 veto 条数递减，彻底杜绝平顶压平
+            veto_base = -72.0 + 0.20 * float(fusion_score) - 3.5 * min(max(len(veto_reasons) - 1, 0), 4)
+            fusion_score = round(float(np.clip(veto_base, -98.0, -50.0)), 1)
             action = "🚫 避雷熔断 (VETO)"
             max_pos_pct = 0.0
             for vr in reversed(veto_reasons[:2]):
