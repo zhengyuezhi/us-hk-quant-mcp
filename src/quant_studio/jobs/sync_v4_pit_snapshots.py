@@ -202,15 +202,20 @@ def capture_hk_supply_record(ticker: str, snapshot_date: str) -> dict[str, Any]:
     if southbound_pct is None:
         missing.append("southbound_hold_pct")
 
-    # 供给脆弱性评分（0~100，越高越脆弱）
-    fragility = 15.0
-    if short_ratio is not None:
-        fragility += min(35.0, max(0.0, float(short_ratio) - 10.0) * 1.8)
-    if lockup_days is not None and 0 <= int(lockup_days) <= 30:
-        fragility += 30.0 if int(lockup_days) <= 7 else 18.0
-    if blowup_cnt > 0:
-        fragility += 30.0
-    fragility = round(min(100.0, fragility), 1)
+    # 供给脆弱性评分（0~100，越高越脆弱）；若沽空、南向与解禁均缺失则返回 None，拒绝伪精确低分
+    has_frag_input = any(x is not None for x in (short_ratio, southbound_pct, lockup_days)) or (blowup_cnt > 0)
+    fragility: float | None = None
+    fragility_note = "缺少沽空/南向/解禁有效输入，不输出伪精确脆弱性评分"
+    if has_frag_input:
+        f_score = 15.0
+        if short_ratio is not None:
+            f_score += min(35.0, max(0.0, float(short_ratio) - 10.0) * 1.8)
+        if lockup_days is not None and 0 <= int(lockup_days) <= 30:
+            f_score += 30.0 if int(lockup_days) <= 7 else 18.0
+        if blowup_cnt > 0:
+            f_score += 30.0
+        fragility = round(min(100.0, f_score), 1)
+        fragility_note = "0~100 分（越高越脆弱）：基准15 + 沽空超10%惩罚(最高35) + 30日内解禁(18~30) + 暴雷标志(30)"
 
     has_any = any(x is not None for x in (short_ratio, southbound_pct, val.get("market_cap_b"), lockup_days))
     status = "ok" if (has_any and len(missing) <= 1) else ("partial" if has_any else "failed")
@@ -230,6 +235,7 @@ def capture_hk_supply_record(ticker: str, snapshot_date: str) -> dict[str, Any]:
         "next_lockup_days": lockup_days,
         "blowup_flags_count": blowup_cnt,
         "supply_fragility_score": fragility,
+        "fragility_methodology": fragility_note,
         "status": status,
         "missing_fields": missing,
         "source": "hkex_flow+stock_events+tencent",
@@ -323,12 +329,47 @@ def read_pit_alpha_history(
             if len(frags) >= 2:
                 derived["supply_fragility_delta"] = round(frags[-1] - frags[0], 1)
 
+    # 诚实计算字段覆盖率与警告，杜绝冷启动/残缺快照报 coverage=100
+    latest_missing = list((latest or {}).get("missing_fields") or [])
+    latest_status = str((latest or {}).get("status") or "failed")
+    if not is_hk and isinstance(latest, dict):
+        est_d = latest.get("estimates") or {}
+        opt_d = latest.get("options") or {}
+        check_vals = [
+            latest.get("spot_price"),
+            est_d.get("pe_ttm"),
+            est_d.get("target_mean_price"),
+            est_d.get("forward_eps"),
+            opt_d.get("atm_iv"),
+            opt_d.get("put_call_oi_ratio"),
+        ]
+        field_coverage = round((sum(1 for v in check_vals if v is not None) / len(check_vals)) * 100.0, 1)
+    elif is_hk and isinstance(latest, dict):
+        check_vals = [
+            latest.get("market_cap_b_hkd"),
+            latest.get("short_sell_ratio_pct"),
+            latest.get("southbound_hold_pct"),
+            latest.get("next_lockup_days") if latest.get("next_lockup_date") else "ok_post_lockup",
+        ]
+        field_coverage = round((sum(1 for v in check_vals if v is not None) / len(check_vals)) * 100.0, 1)
+    else:
+        field_coverage = 0.0
+
+    pit_warnings: list[str] = []
+    if n_days == 0:
+        pit_warnings.append("尚无历史落盘 PIT 快照（当前为冷启动 live_fallback），待每日定时任务积累 10~60 天后解锁修订动量与分位信号。")
+    if latest_status != "ok":
+        pit_warnings.append(f"最新快照状态为 {latest_status}，缺失字段: {latest_missing}")
+
     return {
         "ticker": sym,
         "name": get_ticker_name(sym),
         "pipeline": sub,
         "history_days": n_days,
         "data_maturity": maturity,
+        "field_coverage_pct": field_coverage,
+        "missing_fields": latest_missing,
+        "warnings": pit_warnings,
         "derived_signals": derived,
         "latest_snapshot": latest,
     }

@@ -196,16 +196,56 @@ def test_pit_snapshot_append_only_and_derived_signals(tmp_path: Path):
 def test_v4_mcp_tool_wrappers():
     rb = json.loads(mcp_get_risk_budget(9300, 10000))
     assert rb["error_code"] is None
-    assert rb["model_version"] == "quant-studio-v4.0"
+    assert rb["model_version"] == "quant-studio-v4.0.1"
     assert rb["data"]["tier"] == "CAUTION"
 
     holdings_json = json.dumps([
-        {"ticker": "NVDA", "shares": 5, "avg_cost": 100.0, "current_price": 122.0, "initial_stop_loss": 90.0, "event_days": 30}
+        {"ticker": "NVDA", "shares": 5, "cost_price": 100.0, "stop_loss_price": 90.0, "current_price": 122.0, "event_days": 30}
     ])
     lc = json.loads(get_position_lifecycle(holdings_json))
     assert lc["error_code"] is None
+    assert lc["coverage"] == 100.0
+    assert lc["data"]["positions"][0]["entry_price"] == 100.0
     assert lc["data"]["positions"][0]["state"] == "HOLD"
+
+    # Missing cost must fail-closed (never pretend entry_price == current_price) and unknown key must warn
+    bad_json = json.dumps([
+        {"ticker": "CBRS", "shares": 5, "weird_cost_key": 120.0, "current_price": 111.16, "event_days": 30}
+    ])
+    lc_bad = json.loads(get_position_lifecycle(bad_json))
+    assert lc_bad["coverage"] == 0.0
+    assert len(lc_bad["warnings"]) >= 2
+    pos_bad = lc_bad["data"]["positions"][0]
+    assert pos_bad["cost_missing"] is True
+    assert pos_bad["entry_price"] is None
+    assert pos_bad["r_multiple"] is None
+    assert pos_bad["actions"][0]["rule_id"] == "R0_COST_MISSING_FAIL_CLOSED"
 
     acts = json.loads(evaluate_position_actions(holdings_json, total_equity_usd=2200.0, high_water_mark_usd=2200.0))
     assert acts["error_code"] is None
     assert acts["data"]["risk_budget"]["tier"] == "NORMAL"
+    assert "same_chain_rs_audit" in acts["data"]
+
+
+def test_chain_lead_lag_bearish_overshoot_semantics():
+    idx = pd.date_range("2026-09-01", periods=80, freq="B")
+    rng = np.random.default_rng(7)
+    base = 100.0 + np.cumsum(rng.normal(0.0, 0.4, size=80))
+    # Leader COHR drops -8%, follower AXTI drops -16% (overshot down)
+    l_close = base.copy()
+    l_close[-5:] = l_close[-6] * np.linspace(0.98, 0.92, 5)
+    f_close = base.copy()
+    f_close[-5:] = f_close[-6] * np.linspace(0.96, 0.84, 5)
+    res = compute_chain_lead_lag_signals(
+        "OPTICAL_INTERCONNECT",
+        lookback_days=5,
+        ohlcv_override={
+            "COHR": pd.DataFrame({"Close": l_close}, index=idx),
+            "AXTI": pd.DataFrame({"Close": f_close}, index=idx),
+        },
+    )
+    assert "gap_formula_note" in res
+    sig = res["all_signals"][0]
+    assert sig["propagation_gap_pct"] > 2.5
+    assert sig["gap_semantics"] == "FOLLOWER_OVERSHOT_DOWN"
+    assert sig["signal_type"] != "CATCH_UP_LONG"

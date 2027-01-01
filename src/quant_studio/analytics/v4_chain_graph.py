@@ -154,21 +154,39 @@ def compute_chain_lead_lag_signals(
 
             if l_z >= impulse_z_threshold and propagation_gap_pct >= 2.5:
                 signal_type = "CATCH_UP_LONG"
+                gap_semantics = "BULLISH_CATCH_UP_GAP"
                 action_hint = (
                     f"龙头 {l_tk} 近{lookback_days}日大涨 {l_ret:+.1f}% (Z={l_z:+.2f})，下游 {f_tk} 仅动 {f_ret:+.1f}%，"
                     f"存在 +{propagation_gap_pct:.1f}% 补涨反应缺口（典型时滞 {edge.typical_lag_days} 日，仍须过 fail-closed 门槛）。"
                 )
             elif l_z <= -impulse_z_threshold and propagation_gap_pct <= -2.5:
                 signal_type = "CONTAGION_RISK"
+                gap_semantics = "BEARISH_CONTAGION_GAP"
                 action_hint = (
                     f"⚠️ 龙头 {l_tk} 近{lookback_days}日大跌 {l_ret:+.1f}% (Z={l_z:+.2f})，下游 {f_tk} 尚未充分补跌 ({f_ret:+.1f}%)，"
                     f"存在 {propagation_gap_pct:.1f}% 传染补跌风险，谨慎抄底并优先检查止损！"
                 )
+            elif l_ret < 0 and propagation_gap_pct >= 2.5:
+                signal_type = "SYNCED" if abs(l_z) >= impulse_z_threshold else "NO_IMPULSE"
+                gap_semantics = "FOLLOWER_OVERSHOT_DOWN"
+                action_hint = (
+                    f"龙头 {l_tk} 下跌 {l_ret:+.1f}%（预期传导 {expected_follower_ret:+.1f}%），"
+                    f"但下游 {f_tk} 已跌 {f_ret:+.1f}%（超跌 {propagation_gap_pct:.1f}%），非补涨缺口。"
+                )
+            elif l_ret > 0 and propagation_gap_pct <= -2.5:
+                signal_type = "SYNCED" if abs(l_z) >= impulse_z_threshold else "NO_IMPULSE"
+                gap_semantics = "FOLLOWER_OVERSHOT_UP"
+                action_hint = (
+                    f"龙头 {l_tk} 上涨 {l_ret:+.1f}%（预期传导 {expected_follower_ret:+.1f}%），"
+                    f"下游 {f_tk} 已先涨 {f_ret:+.1f}%（超涨 {abs(propagation_gap_pct):.1f}%），谨防透支。"
+                )
             elif abs(l_z) >= impulse_z_threshold:
                 signal_type = "SYNCED"
+                gap_semantics = "SYNCED"
                 action_hint = f"龙头 {l_tk} ({l_ret:+.1f}%) 与下游 {f_tk} ({f_ret:+.1f}%) 已基本同步定价。"
             else:
                 signal_type = "NO_IMPULSE"
+                gap_semantics = "NEUTRAL"
                 action_hint = "龙头未出现显著异动（|Z| < 1.5），无传导交易机会。"
 
             signals.append({
@@ -186,6 +204,7 @@ def compute_chain_lead_lag_signals(
                 "typical_lag_days": edge.typical_lag_days,
                 "expected_follower_ret_pct": expected_follower_ret,
                 "propagation_gap_pct": propagation_gap_pct,
+                "gap_semantics": gap_semantics,
                 "signal_type": signal_type,
                 "rationale": edge.rationale,
                 "action_hint": action_hint,
@@ -199,6 +218,7 @@ def compute_chain_lead_lag_signals(
     return {
         "lookback_days": lookback_days,
         "impulse_z_threshold": impulse_z_threshold,
+        "gap_formula_note": "propagation_gap_pct = expected_follower_ret_pct - follower_ret_pct（需结合 gap_semantics 解读：龙头大涨时正值为补涨缺口，龙头大跌时正值为下游已超跌）",
         "total_edges_evaluated": len(signals),
         "actionable_count": len(actionable),
         "actionable_signals": actionable,

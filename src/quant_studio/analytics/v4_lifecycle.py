@@ -28,6 +28,13 @@ from quant_studio.screener.universe import get_ticker_name
 
 VALID_STATES = ("WATCH", "PROBE", "CONFIRMED", "HOLD", "TRIM", "EXIT")
 THESIS_DEFAULT_DAYS = {"event": 3, "swing": 20, "trend": None}
+KNOWN_HOLDING_KEYS = {
+    "ticker", "shares", "avg_cost", "entry_price", "cost_price",
+    "initial_stop_loss", "stop_loss", "stop_loss_price", "current_stop_loss",
+    "state", "entry_date", "thesis_type", "thesis_expiry_date", "thesis_expiry_days",
+    "thesis_invalidated", "hk_lot_size", "current_price", "atr14",
+    "swing_low_10d", "rs_20d_pct", "event_days", "event_label",
+}
 
 
 def get_risk_budget(
@@ -130,33 +137,59 @@ def evaluate_single_position_lifecycle(
     today = as_of_date or date.today()
 
     shares = float(holding.get("shares") or 0.0)
-    entry_px = float(holding.get("avg_cost") or holding.get("entry_price") or current_price)
+    unknown_keys = sorted(k for k in holding.keys() if k not in KNOWN_HOLDING_KEYS)
+    input_warnings: list[str] = []
+    if unknown_keys:
+        input_warnings.append(
+            f"{sym}: 检测到未识别字段 {unknown_keys}（标准字段为 entry_price/avg_cost、stop_loss/initial_stop_loss、entry_date、thesis_type 等）"
+        )
+
+    raw_cost = holding.get("avg_cost")
+    if raw_cost is None:
+        raw_cost = holding.get("entry_price")
+    if raw_cost is None:
+        raw_cost = holding.get("cost_price")
+    cost_missing = shares > 0 and (raw_cost is None or float(raw_cost) <= 0)
+    if cost_missing:
+        input_warnings.append(
+            f"{sym}: 缺少持仓成本价（avg_cost/entry_price/cost_price），按 fail-closed 原则拒绝用现价冒充成本"
+        )
+
+    entry_px = float(raw_cost) if (raw_cost is not None and float(raw_cost) > 0) else float(current_price)
     px = float(current_price)
     atr = float(atr14) if (atr14 is not None and atr14 > 0) else round(px * 0.03, 4)
 
-    # 初始止损与 1R 定义（若未提供，默认 entry - 2*ATR 或 -8%）
-    raw_init_sl = holding.get("initial_stop_loss") or holding.get("stop_loss")
-    init_sl = float(raw_init_sl) if (raw_init_sl is not None and float(raw_init_sl) > 0) else round(max(entry_px - 2.0 * atr, entry_px * 0.92), 4)
+    # 初始止损与 1R 定义（支持 initial_stop_loss / stop_loss / stop_loss_price 别名）
+    raw_init_sl = holding.get("initial_stop_loss")
+    if raw_init_sl is None:
+        raw_init_sl = holding.get("stop_loss")
+    if raw_init_sl is None:
+        raw_init_sl = holding.get("stop_loss_price")
+    stop_inferred = raw_init_sl is None or float(raw_init_sl) <= 0
+    if shares > 0 and stop_inferred and not cost_missing:
+        input_warnings.append(f"{sym}: 未传入止损价（stop_loss/initial_stop_loss），暂按默认 max(成本-2×ATR, -8%) 试算")
+    init_sl = float(raw_init_sl) if (not stop_inferred) else round(max(entry_px - 2.0 * atr, entry_px * 0.92), 4)
     cur_sl = float(holding.get("current_stop_loss") or init_sl)
     one_r = max(entry_px - init_sl, entry_px * 0.02)
 
     unrealized_pnl_local = (px - entry_px) * shares
-    unrealized_pnl_usd = round(unrealized_pnl_local / fx, 2)
-    unrealized_pct = round(((px - entry_px) / max(entry_px, 1e-6)) * 100.0, 2)
-    r_multiple = round((px - entry_px) / max(one_r, 1e-6), 2)
+    unrealized_pnl_usd = None if cost_missing else round(unrealized_pnl_local / fx, 2)
+    unrealized_pct = None if cost_missing else round(((px - entry_px) / max(entry_px, 1e-6)) * 100.0, 2)
+    r_multiple = None if cost_missing else round((px - entry_px) / max(one_r, 1e-6), 2)
     market_value_usd = round((px * shares) / fx, 2)
 
     cur_state = str(holding.get("state") or ("WATCH" if shares <= 0 else "PROBE")).strip().upper()
     if cur_state not in VALID_STATES:
         cur_state = "WATCH" if shares <= 0 else "PROBE"
 
-    # 论点保质期计算
+    # 论点保质期计算（支持显式 thesis_expiry_days）
     thesis_type = str(holding.get("thesis_type") or "swing").strip().lower()
     entry_d = _parse_date(holding.get("entry_date"))
     explicit_exp = _parse_date(holding.get("thesis_expiry_date"))
     thesis_invalidated = bool(holding.get("thesis_invalidated", False))
     days_held = _trading_days_between(entry_d, today) if entry_d else None
-    default_ttl = THESIS_DEFAULT_DAYS.get(thesis_type)
+    custom_ttl = holding.get("thesis_expiry_days")
+    default_ttl = int(custom_ttl) if (custom_ttl is not None and int(custom_ttl) > 0) else THESIS_DEFAULT_DAYS.get(thesis_type)
 
     thesis_expired = False
     thesis_days_remaining: int | None = None
@@ -180,6 +213,14 @@ def evaluate_single_position_lifecycle(
             "rule_id": "R0_WATCH_NO_POS",
             "suggested_shares": 0,
             "reason": "当前无持仓，保持观察并等待触发位与 fail-closed 门槛通过。",
+        })
+    elif cost_missing:
+        next_state = "WATCH"
+        actions.append({
+            "action": "NEED_INPUT",
+            "rule_id": "R0_COST_MISSING_FAIL_CLOSED",
+            "suggested_shares": 0,
+            "reason": f"缺少 {sym} 的真实成本价（请传 entry_price / avg_cost / cost_price），按 fail-closed 拒绝用现价冒充成本或给出加减仓指令。",
         })
     else:
         # 1) R4: 最高优先级硬退出检查（破止损 / 论点证伪）
@@ -276,18 +317,19 @@ def evaluate_single_position_lifecycle(
                 })
 
     # 下一迁移触发条件说明
+    can_pyr_final = bool(
+        shares > 0
+        and not cost_missing
+        and next_state in {"CONFIRMED", "HOLD"}
+        and drawdown_tier == "NORMAL"
+        and (unrealized_pnl_usd or 0.0) > 0
+    )
     next_triggers = {
-        "upgrade_to_confirmed_price": round(entry_px + one_r, 2) if next_state == "PROBE" else None,
-        "upgrade_to_hold_trailing_price": round(entry_px + 2.0 * one_r, 2) if next_state in {"PROBE", "CONFIRMED"} else None,
-        "hard_exit_stop_price": round(recommended_sl, 2),
-        "pyramiding_allowed": bool(
-            shares > 0 and next_state in {"CONFIRMED", "HOLD"} and drawdown_tier == "NORMAL" and unrealized_pnl_local > 0
-        ),
-        "pyramiding_max_new_risk_usd": (
-            round(max(0.0, unrealized_pnl_usd * 0.5), 2)
-            if (shares > 0 and next_state in {"CONFIRMED", "HOLD"} and drawdown_tier == "NORMAL" and unrealized_pnl_local > 0)
-            else 0.0
-        ),
+        "upgrade_to_confirmed_price": None if cost_missing else (round(entry_px + one_r, 2) if next_state == "PROBE" else None),
+        "upgrade_to_hold_trailing_price": None if cost_missing else (round(entry_px + 2.0 * one_r, 2) if next_state in {"PROBE", "CONFIRMED"} else None),
+        "hard_exit_stop_price": None if cost_missing else round(recommended_sl, 2),
+        "pyramiding_allowed": can_pyr_final,
+        "pyramiding_max_new_risk_usd": round(max(0.0, float(unrealized_pnl_usd or 0.0) * 0.5), 2) if can_pyr_final else 0.0,
     }
 
     return {
@@ -297,23 +339,26 @@ def evaluate_single_position_lifecycle(
         "theme_chain": clbl,
         "chain_id": cid,
         "shares": shares,
-        "entry_price": round(entry_px, 4),
+        "entry_price": None if cost_missing else round(entry_px, 4),
+        "cost_missing": cost_missing,
+        "stop_inferred": stop_inferred,
         "current_price": round(px, 4),
         "market_value_usd": market_value_usd,
         "unrealized_pnl_usd": unrealized_pnl_usd,
         "unrealized_pct": unrealized_pct,
         "r_multiple": r_multiple,
-        "one_r_local": round(one_r, 4),
+        "one_r_local": None if cost_missing else round(one_r, 4),
         "prev_state": cur_state,
         "state": next_state,
-        "current_stop_loss": round(cur_sl, 2),
-        "recommended_stop_loss": round(recommended_sl, 2),
+        "current_stop_loss": None if cost_missing else round(cur_sl, 2),
+        "recommended_stop_loss": None if cost_missing else round(recommended_sl, 2),
         "rs_20d_pct": round(float(rs_20d_pct), 2) if rs_20d_pct is not None else None,
         "thesis_type": thesis_type,
         "thesis_days_remaining": thesis_days_remaining,
         "thesis_expired": thesis_expired,
         "next_triggers": next_triggers,
         "actions": actions,
+        "input_warnings": input_warnings,
     }
 
 
@@ -322,7 +367,8 @@ def evaluate_same_chain_rotation(
     *,
     min_rs_spread_pct: float = 8.0,
     round_trip_cost_pct: float = 0.4,
-) -> list[dict[str, Any]]:
+    return_audit: bool = False,
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """同链 20 日相对强度（RS）换强去弱评估（必须跨过 RS 价差阈值与往返成本门槛）。"""
     by_chain: dict[str, list[dict[str, Any]]] = {}
     for p in positions:
@@ -330,6 +376,7 @@ def evaluate_same_chain_rotation(
             by_chain.setdefault(p["theme_chain"], []).append(p)
 
     swaps: list[dict[str, Any]] = []
+    audit: list[dict[str, Any]] = []
     min_hurdle = max(float(min_rs_spread_pct), float(round_trip_cost_pct) * 5.0)
     for chain_lbl, members in by_chain.items():
         if len(members) < 2:
@@ -338,7 +385,29 @@ def evaluate_same_chain_rotation(
         leader = ranked[0]
         laggard = ranked[-1]
         spread = round(float(leader["rs_20d_pct"]) - float(laggard["rs_20d_pct"]), 2)
-        if spread >= min_hurdle and float(laggard["r_multiple"]) < 1.0:
+        lag_r = laggard.get("r_multiple")
+        triggered = (spread >= min_hurdle) and (lag_r is not None) and (float(lag_r) < 1.0)
+        reason = (
+            f"触发换仓：价差 +{spread:.1f}% >= 门槛 {min_hurdle:.1f}% 且弱势仓浮盈 {lag_r:+.2f}R < 1.0R"
+            if triggered
+            else (
+                f"未触发：同链 RS 价差 +{spread:.1f}% < 换仓门槛 {min_hurdle:.1f}%（往返成本 {round_trip_cost_pct:.2f}%）"
+                if spread < min_hurdle
+                else f"未触发：弱势仓 {laggard['ticker']} 浮盈已达 {lag_r}R >= 1.0R（或成本缺失）"
+            )
+        )
+        audit.append({
+            "theme_chain": chain_lbl,
+            "members_rs_20d_pct": {m["ticker"]: m["rs_20d_pct"] for m in ranked},
+            "leader": leader["ticker"],
+            "laggard": laggard["ticker"],
+            "rs_spread_pct": spread,
+            "min_hurdle_pct": min_hurdle,
+            "round_trip_cost_pct": round_trip_cost_pct,
+            "swap_triggered": triggered,
+            "reason": reason,
+        })
+        if triggered:
             swaps.append({
                 "theme_chain": chain_lbl,
                 "sell_laggard": laggard["ticker"],
@@ -353,6 +422,8 @@ def evaluate_same_chain_rotation(
                     f"建议减仓/卖出弱势仓 {laggard['ticker']}，资金优先留现金或等回踩切入龙头 {leader['ticker']}。"
                 ),
             })
+    if return_audit:
+        return swaps, audit
     return swaps
 
 
@@ -475,6 +546,7 @@ def run_position_lifecycle_report(
 
     positions: list[dict[str, Any]] = []
     action_queue: list[dict[str, Any]] = []
+    all_input_warnings: list[str] = []
     for h, px, atr14, swing_low, rs_20d, ev_days, ev_label in raw_items:
         sym = normalize_ticker(str(h.get("ticker") or ""))
         eff_dd_tier = "CAUTION" if (dd_tier == "LOCKDOWN" and sym == top_rs_ticker) else dd_tier
@@ -492,8 +564,9 @@ def run_position_lifecycle_report(
             as_of_date=as_of_date,
         )
         positions.append(res)
+        all_input_warnings.extend(res.get("input_warnings") or [])
         for act in res["actions"]:
-            if act["action"] in {"EXIT", "TRIM", "RAISE_STOP"}:
+            if act["action"] in {"EXIT", "TRIM", "RAISE_STOP", "NEED_INPUT"}:
                 action_queue.append({
                     "ticker": res["ticker"],
                     "name": res["name"],
@@ -501,11 +574,11 @@ def run_position_lifecycle_report(
                     **act,
                 })
 
-    # 按优先级排序动作清单：EXIT > TRIM > RAISE_STOP
-    prio = {"EXIT": 0, "TRIM": 1, "RAISE_STOP": 2}
+    # 按优先级排序动作清单：NEED_INPUT / EXIT > TRIM > RAISE_STOP
+    prio = {"NEED_INPUT": 0, "EXIT": 1, "TRIM": 2, "RAISE_STOP": 3}
     action_queue.sort(key=lambda x: prio.get(x["action"], 9))
 
-    chain_swaps = evaluate_same_chain_rotation(positions)
+    chain_swaps, chain_rs_audit = evaluate_same_chain_rotation(positions, return_audit=True)
 
     return {
         "risk_budget": risk_budget,
@@ -513,10 +586,13 @@ def run_position_lifecycle_report(
         "positions": positions,
         "action_queue": action_queue,
         "same_chain_swaps": chain_swaps,
+        "same_chain_rs_audit": chain_rs_audit,
+        "input_warnings": all_input_warnings,
         "summary": (
             f"共评估 {len(positions)} 只持仓，触发 {len(action_queue)} 条硬规则动作"
             + (f"，发现 {len(chain_swaps)} 组同链换强去弱机会" if chain_swaps else "")
             + (f"；组合回撤档位：{dd_tier}" if risk_budget else "")
+            + (f"；⚠️ {len(all_input_warnings)} 条输入校验警告" if all_input_warnings else "")
             + "。"
         ),
     }
