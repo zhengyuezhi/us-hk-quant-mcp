@@ -61,7 +61,7 @@ render_admin_gate(sidebar_key="inst_alpha_pwd", require_login=True)
 render_page_header(
     title="Institutional Alpha & Forecast Desk · 机构级预测与风控实验室",
     subtitle="三重障碍策略预测 × 证据归因瀑布图 × 正交因子 ICIR 门禁 × 树状 HERC × 实盘滑点对账",
-    badge_text="INSTITUTIONAL DESK v2.5 · LIVE",
+    badge_text="INSTITUTIONAL DESK v4.7.1 · LIVE",
     badge_level="green",
 )
 

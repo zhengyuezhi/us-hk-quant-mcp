@@ -106,6 +106,25 @@ def _load_portfolio_initial() -> list[dict]:
         except Exception:
             pass
 
+    # 优先读取交易台驾驶舱单一事实源 data/desk_state.json，保持两页持仓 100% 同步
+    desk_state_file = Path("data/desk_state.json")
+    if desk_state_file.exists():
+        try:
+            ds = json.loads(desk_state_file.read_text(encoding="utf-8"))
+            ds_h = ds.get("holdings") or []
+            if ds_h:
+                return [
+                    {
+                        "ticker": str(h.get("ticker") or ""),
+                        "shares": float(h.get("shares") or 0.0),
+                        "avg_cost": float(h.get("entry_price") or h.get("avg_cost") or 0.0),
+                    }
+                    for h in ds_h
+                    if float(h.get("shares") or 0.0) > 0
+                ]
+        except Exception:
+            pass
+
     if PORTFOLIO_LOCAL.exists():
         try:
             raw = json.loads(PORTFOLIO_LOCAL.read_text(encoding="utf-8"))

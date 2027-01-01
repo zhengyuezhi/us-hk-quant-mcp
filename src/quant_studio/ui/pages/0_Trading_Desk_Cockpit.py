@@ -84,6 +84,18 @@ def _save_desk_state(state: dict[str, Any]) -> None:
     try:
         DESK_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         DESK_STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 同步写入 paper_portfolio.json，确保 Portfolio Cockpit 与驾驶舱持仓完全一致
+        pp_path = Path("data/paper_portfolio.json")
+        pp_holdings = [
+            {
+                "ticker": str(h.get("ticker") or ""),
+                "shares": float(h.get("shares") or 0.0),
+                "avg_cost": float(h.get("entry_price") or h.get("avg_cost") or 0.0),
+            }
+            for h in (state.get("holdings") or [])
+            if float(h.get("shares") or 0.0) > 0
+        ]
+        pp_path.write_text(json.dumps({"holdings": pp_holdings}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except Exception:
         pass
 

@@ -151,6 +151,19 @@ TERMINAL_CSS = """
         white-space: nowrap;
         flex-shrink: 0;
     }
+    /* 全局 st.metric 防省略号截断（统一解决 Home / Alpha / Strategy / Review 指标卡裁切） */
+    [data-testid="stMetricValue"] {
+        font-size: clamp(1.0rem, 1.45vw, 1.45rem) !important;
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
+        line-height: 1.25 !important;
+    }
+    [data-testid="stMetricLabel"],
+    [data-testid="stMetricDelta"] {
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
+        font-size: 0.80rem !important;
+    }
     .qs-dot {
         width: 7px;
         height: 7px;

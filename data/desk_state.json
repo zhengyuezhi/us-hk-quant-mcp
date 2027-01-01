@@ -1,0 +1,25 @@
+{
+  "equity_usd": 2227.0,
+  "high_water_mark_usd": 2227.0,
+  "available_cash_usd": 1671.0,
+  "prev_tier": "NORMAL",
+  "base_risk_pct": 1.5,
+  "holdings": [
+    {
+      "ticker": "VRT",
+      "shares": 0.99,
+      "entry_price": 297.9,
+      "stop_loss": 160.0,
+      "entry_date": "2026-12-10",
+      "thesis_type": "swing"
+    },
+    {
+      "ticker": "CBRS",
+      "shares": 2.0,
+      "entry_price": 137.0,
+      "stop_loss": 100.0,
+      "entry_date": "2026-12-15",
+      "thesis_type": "swing"
+    }
+  ]
+}
