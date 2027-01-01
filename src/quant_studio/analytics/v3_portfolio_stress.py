@@ -27,7 +27,7 @@ THEME_CHAIN_LABELS: dict[str, str] = {
 
 _THEME_TICKERS: dict[str, set[str]] = {
     "AI_HARDWARE_SEMI": {
-        "NVDA", "AMD", "TSM", "AVGO", "ASML", "MU", "INTC", "QCOM", "TXN", "ARM", "SMH", "SOXX",
+        "NVDA", "AMD", "TSM", "AVGO", "ASML", "MU", "INTC", "QCOM", "TXN", "ARM", "SMH", "SOXX", "CBRS",
         "0981.HK", "1347.HK", "9660.HK", "0992.HK",
     },
     "OPTICAL_AI_INFRA": {
@@ -80,19 +80,40 @@ def run_theme_stress_test(
     """
     fx = 1.0 / max(float(hkd_per_usd), 1e-6)
     normalized_pos: list[dict[str, Any]] = []
+    unpriced_positions: list[dict[str, Any]] = []
     tot_mv = 0.0
+    mds = None
 
     for h in holdings or []:
         sym = normalize_ticker(str(h.get("ticker") or ""))
         if not sym:
             continue
         mv_usd = h.get("market_value_usd")
+        sh = float(h.get("shares") or 0.0)
         if mv_usd is None:
-            sh = float(h.get("shares") or 0.0)
             px = float(h.get("price") or h.get("avg_cost") or 0.0)
+            if px <= 0 and sh > 0:
+                # 若调用方只传了 ticker + shares 而未传 price，自动拉取实时现价补算市值
+                try:
+                    if mds is None:
+                        from quant_studio.data.cache import MarketDataService
+
+                        mds = MarketDataService()
+                    snap = mds.get_snapshot(sym)
+                    px = float(getattr(snap, "current_price", None) or 0.0)
+                except Exception:
+                    px = 0.0
             mv_usd = (sh * px * fx) if sym.endswith(".HK") else (sh * px)
         mv_usd = max(0.0, float(mv_usd))
         if mv_usd <= 0:
+            if sh > 0:
+                cid_u, clbl_u = classify_theme_chain(sym)
+                unpriced_positions.append({
+                    "ticker": sym,
+                    "shares": sh,
+                    "chain_label": clbl_u,
+                    "reason": "未传入价格且公开行情暂无法定价（请传入 price 或 market_value_usd 以便计入组合暴露）",
+                })
             continue
         cid, clbl = classify_theme_chain(sym)
         lev_info = LEVERAGED_ETF_CATALOG.get(sym)
@@ -221,6 +242,8 @@ def run_theme_stress_test(
     return {
         "total_equity_usd": round(equity, 2),
         "invested_mv_usd": round(tot_mv, 2),
+        "priced_positions_count": len(normalized_pos),
+        "unpriced_positions": unpriced_positions,
         "chain_exposure_before_pct": {
             THEME_CHAIN_LABELS.get(k, k): v for k, v in chain_before_pct.items()
         },
