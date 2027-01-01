@@ -27,6 +27,7 @@ from quant_studio.config.markets import normalize_ticker
 from quant_studio.screener.universe import get_ticker_name
 
 VALID_STATES = ("WATCH", "PROBE", "CONFIRMED", "HOLD", "TRIM", "EXIT")
+_V4_LIFECYCLE_REV = 2
 THESIS_DEFAULT_DAYS = {"event": 3, "swing": 20, "trend": None}
 KNOWN_HOLDING_KEYS = {
     "ticker", "shares", "avg_cost", "entry_price", "cost_price",

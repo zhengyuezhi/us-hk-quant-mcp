@@ -16,10 +16,16 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import importlib
 from quant_studio.analytics.v3_decision_ledger import backfill_v3_ledger_outcomes, evaluate_v3_calibration
 from quant_studio.analytics.v3_execution import generate_v3_order_ticket
 from quant_studio.analytics.v4_chain_graph import CHAIN_GRAPH, compute_chain_lead_lag_signals
-from quant_studio.analytics.v4_lifecycle import get_risk_budget, run_position_lifecycle_report
+import quant_studio.analytics.v4_lifecycle as _lc_mod
+
+if getattr(_lc_mod, "_V4_LIFECYCLE_REV", 0) < 2:
+    _lc_mod = importlib.reload(_lc_mod)
+get_risk_budget = _lc_mod.get_risk_budget
+run_position_lifecycle_report = _lc_mod.run_position_lifecycle_report
 from quant_studio.config.market_calendar import MarketCalendar
 from quant_studio.jobs.sync_v4_pit_snapshots import get_pit_store_health_summary, read_pit_alpha_history
 from quant_studio.ui.shared_cache import render_admin_gate, render_glossary_and_disclaimer
@@ -127,7 +133,7 @@ _cal_note = "休市日·上一交易日收盘" if (not _hk_td and not _us_td) el
 st.markdown(
     f"""
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
-      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.8.0</span></div>
+      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.8.2</span></div>
       <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 as_of: {now_cst}（{_cal_note}）｜ 来源: Tencent/Yahoo/PIT ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 · 港股 {pit_health['hk_supply_days']}/60天</div>
     </div>
     """,
@@ -189,7 +195,7 @@ else:
     st.caption(f"规则状态：{rb['guidance']}")
 
 # ==================== P1-4 置顶红色止损/强制离场动作卡（永不埋在 Tab 里） ====================
-if "v4_desk_report" not in st.session_state:
+if "v4_desk_report" not in st.session_state or st.session_state.get("v4_desk_rev") != 2:
     try:
         st.session_state["v4_desk_report"] = run_position_lifecycle_report(
             desk_state.get("holdings") or [],
@@ -197,6 +203,7 @@ if "v4_desk_report" not in st.session_state:
             high_water_mark_usd=hwm_usd,
             prev_drawdown_tier=prev_tier,
         )
+        st.session_state["v4_desk_rev"] = 2
     except Exception:
         pass
 
