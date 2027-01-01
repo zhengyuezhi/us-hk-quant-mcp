@@ -12,13 +12,15 @@ from quant_studio.execution_oms.forward_tracker import ForwardPaperTracker
 from quant_studio.ops.health_monitor import render_system_health_bar
 import quant_studio.screener.universe as _universe_mod
 import quant_studio.ui.theme as _theme_mod
-from quant_studio.ui.shared_cache import (
-    cached_geo_report,
-    cached_hmm_regime,
-    cached_market_regime,
-    render_admin_gate,
-    render_glossary_and_disclaimer,
-)
+import quant_studio.ui.shared_cache as _sc_mod
+
+if getattr(_sc_mod, "_SHARED_CACHE_REV", 0) < 2:
+    _sc_mod = importlib.reload(_sc_mod)
+cached_geo_report = _sc_mod.cached_geo_report
+cached_hmm_regime = _sc_mod.cached_hmm_regime
+cached_market_regime = _sc_mod.cached_market_regime
+render_admin_gate = _sc_mod.render_admin_gate
+render_glossary_and_disclaimer = _sc_mod.render_glossary_and_disclaimer
 
 if not hasattr(_universe_mod, "get_ticker_name"):
     _universe_mod = importlib.reload(_universe_mod)

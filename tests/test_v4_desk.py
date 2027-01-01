@@ -342,3 +342,29 @@ def test_v5_chain_cap_and_dual_currency_reconciliation():
     breached_chains = [c for c in rep["chain_concentration_audit"] if c["breached"]]
     assert len(breached_chains) == 1
     assert any(a.get("rule_id") == "R8_CHAIN_CONCENTRATION_CAP" for a in rep["action_queue"])
+
+
+def test_send_feishu_otp_card_signature(monkeypatch):
+    from quant_studio.ui import shared_cache
+
+    captured = {}
+
+    def _fake_send(*, title, markdown_body, template="blue", webhook_url=None, secret=None):
+        captured.update(
+            title=title,
+            markdown_body=markdown_body,
+            template=template,
+            webhook_url=webhook_url,
+            secret=secret,
+        )
+        return {"code": 0, "msg": "success"}
+
+    monkeypatch.setenv("FEISHU_WEBHOOK_URL", "https://open.feishu.cn/open-apis/bot/v2/hook/test")
+    monkeypatch.setenv("FEISHU_WEBHOOK_SECRET", "sec123")
+    monkeypatch.setattr("quant_studio.notify.feishu.send_feishu_card", _fake_send)
+
+    ok, msg = shared_cache._send_feishu_otp_card("123456")
+    assert ok is True and msg == "ok"
+    assert "123456" in captured["markdown_body"]
+    assert captured["template"] == "blue"
+    assert captured["secret"] == "sec123"

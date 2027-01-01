@@ -21,6 +21,8 @@ from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.news_events import fetch_news_event_report
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 
+_SHARED_CACHE_REV = 2
+
 
 def get_secret(key: str, default: str = "") -> str:
     try:
@@ -89,10 +91,10 @@ def verify_feishu_otp(challenge: dict[str, Any] | None, user_code: str, *, now: 
     return False, f"授权码错误（剩余 {left} 次机会）"
 
 
-def _send_feishu_otp_card(code: str) -> bool:
+def _send_feishu_otp_card(code: str) -> tuple[bool, str]:
     webhook = get_secret("FEISHU_WEBHOOK_URL")
     if not webhook:
-        return False
+        return False, "未配置 FEISHU_WEBHOOK_URL"
     try:
         from quant_studio.notify.feishu import send_feishu_card
 
@@ -104,9 +106,18 @@ def _send_feishu_otp_card(code: str) -> bool:
             f"- **有效期**：5 分钟（最多尝试 3 次）\n\n"
             f"如非本人操作，请立即忽略并修改管理员口令。"
         )
-        return bool(send_feishu_card(webhook_url=webhook, title="🔐 Quant Studio 登录二次授权码", markdown_content=md, header_color="blue"))
-    except Exception:
-        return False
+        secret = get_secret("FEISHU_WEBHOOK_SECRET") or None
+        resp = send_feishu_card(
+            title="🔐 Quant Studio 登录二次授权码",
+            markdown_body=md,
+            template="blue",
+            webhook_url=webhook,
+            secret=secret,
+        )
+        ok = isinstance(resp, dict) and (resp.get("code", 0) == 0 and resp.get("StatusCode", 0) == 0)
+        return (True, "ok") if ok else (False, f"飞书返回异常：{resp}")
+    except Exception as exc:
+        return False, str(exc)
 
 
 def render_admin_gate(
@@ -114,20 +125,22 @@ def render_admin_gate(
     require_login: bool = True,
     gate_message: str = "🔒 本系统已启用访问密码保护，请输入正确的管理员口令后再进入。",
 ) -> bool:
-    """统一管理员口令校验（可选开启第二层飞书 6 位动态授权码 2FA：ENABLE_FEISHU_2FA=true + FEISHU_WEBHOOK_URL）。"""
+    """统一管理员口令校验 + 第二层飞书 6 位动态授权码 2FA（配置 FEISHU_WEBHOOK_URL 后默认启用，可用 ENABLE_FEISHU_2FA=false 关闭）。"""
     expected = get_secret("ADMIN_PASSWORD")
     if not expected:
         with st.sidebar:
             st.caption("🔓 未配置 ADMIN_PASSWORD，当前为开放模式")
         return True
 
-    feishu_2fa_enabled = get_secret("ENABLE_FEISHU_2FA").lower() in {"1", "true", "yes", "on"} and bool(
+    _raw_2fa = get_secret("ENABLE_FEISHU_2FA", "true").lower()
+    feishu_2fa_enabled = (_raw_2fa not in {"0", "false", "no", "off"}) and bool(
         get_secret("FEISHU_WEBHOOK_URL")
     )
 
     auth_key = "_admin_authenticated"
     pwd_ok_key = "_admin_pwd_passed"
     otp_key = "_admin_feishu_otp"
+    otp_err_key = "_admin_feishu_otp_err"
     if auth_key not in st.session_state:
         st.session_state[auth_key] = False
     if pwd_ok_key not in st.session_state:
@@ -141,6 +154,7 @@ def render_admin_gate(
                 st.session_state[auth_key] = False
                 st.session_state[pwd_ok_key] = False
                 st.session_state.pop(otp_key, None)
+                st.session_state.pop(otp_err_key, None)
                 st.session_state[sidebar_key] = ""
                 st.rerun()
         elif not st.session_state[pwd_ok_key]:
@@ -153,15 +167,19 @@ def render_admin_gate(
                     else:
                         ch = generate_feishu_otp()
                         st.session_state[otp_key] = ch
-                        _send_feishu_otp_card(ch["code"])
+                        sent_ok, sent_msg = _send_feishu_otp_card(ch["code"])
+                        st.session_state[otp_err_key] = "" if sent_ok else sent_msg
                     st.rerun()
                 else:
                     st.error("❌ 密码错误")
             else:
-                st.caption("🔒 请输入管理员口令解锁")
+                st.caption("🔒 请输入管理员口令解锁" + ("（通过后自动发送飞书 6 位授权码）" if feishu_2fa_enabled else ""))
         else:
             # 第二层：飞书 6 位一次性授权码
-            st.info("📨 授权码已发送至飞书（5 分钟有效）")
+            if st.session_state.get(otp_err_key):
+                st.error(f"⚠️ 飞书授权码发送失败：{st.session_state[otp_err_key]}")
+            else:
+                st.info("📨 6 位授权码已发送至飞书（5 分钟有效）")
             otp_in = st.text_input("飞书 6 位授权码", max_chars=6, key=f"{sidebar_key}_otp")
             c_v, c_r = st.columns(2)
             if c_v.button("验证登录", key=f"{sidebar_key}_otp_verify", type="primary"):
@@ -169,16 +187,24 @@ def render_admin_gate(
                 if passed:
                     st.session_state[auth_key] = True
                     st.session_state.pop(otp_key, None)
+                    st.session_state.pop(otp_err_key, None)
                     st.rerun()
                 else:
                     st.error(f"❌ {msg}")
             if c_r.button("重发授权码", key=f"{sidebar_key}_otp_resend"):
                 ch = generate_feishu_otp()
                 st.session_state[otp_key] = ch
-                if _send_feishu_otp_card(ch["code"]):
+                sent_ok, sent_msg = _send_feishu_otp_card(ch["code"])
+                st.session_state[otp_err_key] = "" if sent_ok else sent_msg
+                if sent_ok:
                     st.success("已重新发送至飞书")
                 else:
-                    st.error("飞书发送失败，请检查 FEISHU_WEBHOOK_URL")
+                    st.error(f"飞书发送失败：{sent_msg}")
+            if st.button("← 返回重新输入口令", key=f"{sidebar_key}_otp_back", width="stretch"):
+                st.session_state[pwd_ok_key] = False
+                st.session_state.pop(otp_key, None)
+                st.session_state.pop(otp_err_key, None)
+                st.rerun()
 
     if require_login and not bool(st.session_state[auth_key]):
         st.warning("🔐 请在左侧栏输入飞书 6 位动态授权码完成二次验证。" if st.session_state[pwd_ok_key] else gate_message)
