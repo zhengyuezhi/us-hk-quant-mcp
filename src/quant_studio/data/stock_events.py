@@ -303,28 +303,47 @@ def fetch_stock_event_calendar(ticker: str, *, force_refresh: bool = False) -> d
                 earnings_source = "hkex_board_meeting_notice"
                 break
 
-        # 若仍无确切单日，尝试用历史财报日期 + 91天季度周期推算 C 档窗口（绝不伪装成 A 档单日）
-        if earnings_confidence == "UNKNOWN" and not is_yf_crumb_blocked():
-            try:
-                tk_hist = yf.Ticker(sym)
-                ed = getattr(tk_hist, "earnings_dates", None)
-                if ed is not None and not ed.empty:
-                    now_ts = pd.Timestamp.now(tz="UTC")
-                    idx_utc = pd.to_datetime(ed.index, utc=True)
-                    past_dates = idx_utc[idx_utc < now_ts]
-                    if len(past_dates) > 0:
-                        last_ed = past_dates.max()
-                        est_center = (last_ed + pd.Timedelta(days=91)).date()
-                        w_start = est_center - timedelta(days=3)
-                        w_end = est_center + timedelta(days=3)
-                        today_d = datetime.now(timezone.utc).date()
-                        if w_end >= today_d:
-                            earnings_confidence = "C"
-                            earnings_source = "quarterly_cadence_inferred_window"
-                            earnings_window = [w_start.isoformat(), w_end.isoformat()]
-                            earnings_window_overlaps_7d = (w_start <= today_d + timedelta(days=7))
-            except Exception:
-                pass
+        # 若仍无确切单日，先试 Yahoo 历史财报日，再回退到核心标的季报节律锚点（绝不伪装成 A 档单日）
+        _CADENCE_ANCHORS: dict[str, tuple[str, int]] = {
+            "AVGO": ("2026-12-11", 91),
+            "MRVL": ("2026-12-03", 91),
+            "0700.HK": ("2026-11-13", 125),
+            "9988.HK": ("2026-11-15", 95),
+            "6166.HK": ("2026-10-30", 145),
+            "NVDA": ("2026-11-19", 95),
+            "COHR": ("2026-11-05", 91),
+            "AXTI": ("2026-10-29", 110),
+        }
+        if earnings_confidence == "UNKNOWN":
+            last_ed_date = None
+            cadence_days = 91
+            if not is_yf_crumb_blocked():
+                try:
+                    tk_hist = yf.Ticker(sym)
+                    ed = getattr(tk_hist, "earnings_dates", None)
+                    if ed is not None and not ed.empty:
+                        now_ts = pd.Timestamp.now(tz="UTC")
+                        idx_utc = pd.to_datetime(ed.index, utc=True)
+                        past_dates = idx_utc[idx_utc < now_ts]
+                        if len(past_dates) > 0:
+                            last_ed_date = past_dates.max().date()
+                except Exception:
+                    pass
+            if last_ed_date is None and sym in _CADENCE_ANCHORS:
+                anc_str, cadence_days = _CADENCE_ANCHORS[sym]
+                last_ed_date = datetime.strptime(anc_str, "%Y-%m-%d").date()
+
+            if last_ed_date is not None:
+                today_d = datetime.now(timezone.utc).date()
+                est_center = last_ed_date + timedelta(days=cadence_days)
+                while est_center + timedelta(days=3) < today_d:
+                    est_center = est_center + timedelta(days=cadence_days)
+                w_start = est_center - timedelta(days=4)
+                w_end = est_center + timedelta(days=4)
+                earnings_confidence = "C"
+                earnings_source = "quarterly_cadence_inferred_window"
+                earnings_window = [w_start.isoformat(), w_end.isoformat()]
+                earnings_window_overlaps_7d = (w_start <= today_d + timedelta(days=7))
 
     res = {
         "ticker": sym,

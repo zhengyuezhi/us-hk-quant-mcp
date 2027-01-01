@@ -98,7 +98,7 @@ now_cst = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M 北京时间")
 st.markdown(
     f"""
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:12px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
-      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.1.4</span></div>
+      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.3.1</span></div>
       <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 {now_cst} ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 ｜ 港股 {pit_health['hk_supply_days']}/60天</div>
     </div>
     """,
@@ -373,7 +373,7 @@ with tab_chain:
                     x=[pos_l[k][0] for k in leaders],
                     y=[pos_l[k][1] for k in leaders],
                     mode="markers+text",
-                    text=[f"{k} {l_ret_map[k][2][:5]}{'*' if k in overlap_nodes else ''} {l_ret_map[k][0]:+.1f}%" for k in leaders],
+                    text=[f"{k} {l_ret_map[k][2]}{'*' if k in overlap_nodes else ''} {l_ret_map[k][0]:+.1f}%" for k in leaders],
                     textposition="middle left",
                     textfont=dict(size=11, color="#e2e8f0"),
                     marker=dict(
@@ -392,7 +392,7 @@ with tab_chain:
                     y=[pos_f[k][1] for k in followers],
                     mode="markers+text",
                     text=[
-                        f"{k} {f_ret_map[k][2][:5]}{'*' if k in overlap_nodes else ''} {f_ret_map[k][0]:+.1f}%"
+                        f"{k} {f_ret_map[k][2]}{'*' if k in overlap_nodes else ''} {f_ret_map[k][0]:+.1f}%"
                         + (f" [{f_ret_map[k][1]}]" if f_ret_map[k][1] not in {"", "无显著异动"} else "")
                         for k in followers
                     ],
@@ -409,15 +409,16 @@ with tab_chain:
                     name="右列：跟随（*跨链节点；粗绿补涨/粗红传染）",
                 )
             )
+            fig = style_terminal_chart(fig)
             fig.update_layout(
                 title=dict(text="美港股产业链领先—滞后传导网络", y=0.97, x=0.01, xanchor="left"),
-                xaxis=dict(visible=False, range=[-2.3, 5.4]),
+                xaxis=dict(visible=False, range=[-2.8, 5.8]),
                 yaxis=dict(visible=False),
                 legend=dict(orientation="h", yanchor="top", y=-0.06, xanchor="left", x=0.0, font=dict(size=11)),
-                margin=dict(t=56, b=72, l=16, r=16),
-                height=560,
+                margin=dict(t=58, b=82, l=16, r=16),
+                height=580,
             )
-            st.plotly_chart(style_terminal_chart(fig), use_container_width=True)
+            st.plotly_chart(fig, use_container_width=True)
 
             act_sigs = cres.get("actionable_signals") or []
             if act_sigs:
