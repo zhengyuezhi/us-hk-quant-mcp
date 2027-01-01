@@ -26,6 +26,7 @@ from quant_studio.analytics.institutional_sizing import (
 from quant_studio.analytics.optimizer import StrategyOptimizer
 from quant_studio.analytics.risk import PortfolioRiskAnalyzer
 from quant_studio.api.mcp_v2_tools import register_institutional_v2_tools
+from quant_studio.api.mcp_v3_tools import register_v3_tools
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.config.settings import get_settings
 from quant_studio.data.cache import MarketDataService
@@ -48,9 +49,9 @@ optimizer = StrategyOptimizer(backtester=backtester)
 risk_analyzer = PortfolioRiskAnalyzer(data_service=data_service)
 recommender = StockRecommender(data_service=data_service)
 
-# 无损挂载 4 个机构级 v2 工具：
-# run_fusion_diagnose / run_macro_hmm_regime / run_portfolio_institutional_audit / run_signal_ledger_audit
+# 无损挂载 4 个机构级 v2 工具 + 10 个 v3.1 决策闭环工具
 register_institutional_v2_tools(mcp)
+register_v3_tools(mcp)
 
 
 @mcp.custom_route("/health", methods=["GET"])
