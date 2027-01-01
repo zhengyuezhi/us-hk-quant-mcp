@@ -9,7 +9,7 @@ import quant_studio.data.news_events as _nw_ev_mod
 import quant_studio.data.sec_edgar as _sec_mod
 
 _need_sc_reload = False
-if getattr(_at_mod, "_ACTION_TICKET_REV", 0) < 3:
+if getattr(_at_mod, "_ACTION_TICKET_REV", 0) < 4:
     importlib.reload(_at_mod)
 if getattr(_hk_sent_mod, "_HK_SENTIMENT_REV", 0) < 3:
     importlib.reload(_hk_sent_mod)
@@ -640,6 +640,21 @@ if should_render_detail:
             f"{ticket.tp1_price} / {ticket.tp2_price}",
             f"含费保本 {ticket.net_breakeven_price} (触发 {ticket.breakeven_trigger_price})",
         )
+
+        # 6 档分数凯利仓位级别 + 3 态入仓时机提示（立即入仓 vs 等回踩 vs 突破）
+        _ptier = getattr(ticket, "position_tier", "")
+        _tmode = getattr(ticket, "entry_timing_mode", "")
+        _tnote = getattr(ticket, "entry_timing_note", "")
+        if _ptier:
+            _k_info = f"（0.30×凯利 `{getattr(ticket, 'kelly_raw_pct', 0.0)}%` × 波动率缩放 `{getattr(ticket, 'vol_scale_factor', 1.0)}×`）"
+            if _tmode == "IMMEDIATE_ENTRY":
+                st.success(f"**🎯 仓位等级：{_ptier}** {_k_info}\n\n{_tnote}")
+            elif _ptier.startswith(("🔴", "🟠")):
+                st.error(f"**🎯 仓位等级：{_ptier}** {_k_info}\n\n{_tnote}")
+            elif _tmode in ("WAIT_PULLBACK", "BREAKOUT_OR_PULLBACK"):
+                st.warning(f"**🎯 仓位等级：{_ptier}** {_k_info}\n\n{_tnote}")
+            else:
+                st.info(f"**🎯 仓位等级：{_ptier}** {_k_info}\n\n{_tnote}")
 
         st.caption(f"📌 **分批节奏**：{ticket.batch_plan} ｜ **止损执行**：{ticket.stop_loss_rule}")
         if ticket.track_record_note:
