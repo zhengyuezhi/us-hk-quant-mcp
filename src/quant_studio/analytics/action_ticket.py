@@ -18,7 +18,7 @@ except Exception:
     TradeLedger = None  # type: ignore
 
 PORTFOLIO_JSON_PATH = Path("data/paper_portfolio.json")
-_ACTION_TICKET_REV = 3
+_ACTION_TICKET_REV = 4
 SIGNAL_LEDGER_PATH = Path("data/signal_ledger.jsonl")
 CALIBRATED_WEIGHTS_PATH = Path("data/calibrated_weights.json")
 FULL_AUDIT_PATH = Path("data/full_audit_report.json")
@@ -59,6 +59,12 @@ class ActionTicket:
     net_breakeven_price: float = 0.0
     market_gate_note: str | None = None
     drift_warning: str | None = None
+    position_tier: str = "⚪ 空仓观望 (0%)"
+    position_tier_pct: float = 0.0
+    kelly_raw_pct: float = 0.0
+    vol_scale_factor: float = 1.0
+    entry_timing_mode: str = "NO_ENTRY"        # IMMEDIATE_ENTRY / WAIT_PULLBACK / BREAKOUT_OR_PULLBACK / NO_ENTRY
+    entry_timing_note: str = ""
 
 
 def _load_horizon_params(ticker: str, horizon: str) -> dict[str, Any]:
@@ -582,6 +588,71 @@ def build_action_ticket(
     trust_warn = "\n\n".join(warn_parts) if warn_parts else None
     track_note = load_signal_track_record(fusion.action)
 
+    # ==================== 分数凯利 (Fractional Kelly) × 波动率目标缩放 6 档仓位 + 3 态入仓时机 ====================
+    import math as _math
+
+    conv_w = max(0.4, min(1.0, float(getattr(fusion, "conviction_pct", 60.0) or 60.0) / 100.0))
+    est_p = max(0.35, min(0.72, 0.50 + (float(fusion.fusion_score) / 220.0) * conv_w))
+    payoff_b = max(0.6, (tp1 - px) / max(px - sl, px * 0.01))
+    kelly_full = (est_p * payoff_b - (1.0 - est_p)) / payoff_b
+    kelly_frac_pct = max(0.0, kelly_full * 0.30 * 100.0)  # 0.30x 保守分数凯利
+
+    ann_vol = (atr_val / max(px, 1e-6)) * _math.sqrt(252.0)
+    vol_scale = max(0.45, min(1.25, 0.25 / max(ann_vol, 0.12)))
+
+    gate_mult = 0.0 if (market_gate_open is False) else 1.0
+    hk_mult = 0.0 if hk_short_discouraged else 1.0
+    veto_mult = 0.0 if (fusion.hard_veto or is_data_degraded or not in_entry_band) else 1.0
+    kelly_target_pct = round(min(15.0, kelly_frac_pct * vol_scale * drift_mult * gate_mult * hk_mult * veto_mult), 1)
+    if veto_mult > 0 and gate_mult > 0 and hk_mult > 0 and st_bullish and kelly_target_pct < 3.0 and fusion.fusion_score >= entry_min:
+        kelly_target_pct = 3.0
+
+    if holding is not None and holding.shares > 0:
+        pnl_pct_h = (px / max(holding.avg_cost, 1e-6) - 1.0) * 100.0
+        if fusion.hard_veto or px <= sl:
+            pos_tier, pos_tier_pct = "🔴 清仓 / 止损离场 (0%)", 0.0
+        elif fusion.fusion_score <= -20 or (short_overheated and pnl_pct_h >= 5.0):
+            pos_tier, pos_tier_pct = "🟠 减仓 / 锁定利润 (降半仓)", round(holding.weight_pct * 0.5, 1)
+        elif kelly_target_pct >= 11.0 and st_bullish and chase_warning is None:
+            pos_tier, pos_tier_pct = f"🔥 建议重仓 / 核心持有 ({kelly_target_pct:.1f}%)", kelly_target_pct
+        elif kelly_target_pct >= 6.0:
+            pos_tier, pos_tier_pct = f"🟢 标准配置 / 顺势持有 ({kelly_target_pct:.1f}%)", kelly_target_pct
+        else:
+            pos_tier, pos_tier_pct = f"🟡 轻仓持有观察 ({holding.weight_pct:.1f}%)", holding.weight_pct
+    else:
+        if fusion.hard_veto:
+            pos_tier, pos_tier_pct = "🔴 避雷禁买 / 清仓回避 (0%)", 0.0
+        elif kelly_target_pct < 2.0:
+            pos_tier, pos_tier_pct = "⚪ 空仓观望 / NO-TRADE (0%)", 0.0
+        elif kelly_target_pct < 6.0:
+            pos_tier, pos_tier_pct = f"🟡 轻仓试探 ({kelly_target_pct:.1f}%)", kelly_target_pct
+        elif kelly_target_pct < 11.0:
+            pos_tier, pos_tier_pct = f"🟢 标准建仓 ({kelly_target_pct:.1f}%)", kelly_target_pct
+        else:
+            pos_tier, pos_tier_pct = f"🔥 建议重仓 / 核心仓 ({kelly_target_pct:.1f}%)", kelly_target_pct
+
+    if pos_tier_pct <= 0.0 or (holding is not None and holding.shares > 0 and pos_tier.startswith(("🔴", "🟠"))):
+        timing_mode = "NO_ENTRY"
+        timing_note = "当前处于风控回避/观望或减仓阶段，不建议开新仓，严守止损或等待右侧翻转信号。"
+    elif st_bullish and chase_warning is None and not short_overheated and dist_from_ema_pct <= (2.5 if is_short else 4.5):
+        timing_mode = "IMMEDIATE_ENTRY"
+        timing_note = (
+            f"⚡ 无需苦等回踩，可立即分批入仓：现价 ({round(px, 2)}) 贴近均线支撑且多头共振，"
+            f"建议现价附近先建 50% 首仓，若给到回踩区 {ideal_low}~{ideal_high} 再补齐剩余 50%。"
+        )
+    elif chase_warning is not None or short_overheated:
+        timing_mode = "WAIT_PULLBACK"
+        timing_note = (
+            f"⏳ 短期偏离过大，建议挂限价单等回踩：严禁市价追高，挂单在 {ideal_low}~{ideal_high} 低吸，"
+            f"止损严格放在 {sl}。"
+        )
+    else:
+        timing_mode = "BREAKOUT_OR_PULLBACK"
+        timing_note = (
+            f"🎯 轻仓回踩低吸或等放量突破：可在 {ideal_low}~{ideal_high} 轻仓试探，"
+            f"或等放量站稳突破价 {breakout_px} 再右侧跟进。"
+        )
+
     return ActionTicket(
         ticker=fusion.ticker,
         mode=mode,
@@ -608,6 +679,12 @@ def build_action_ticket(
         net_breakeven_price=net_be_px,
         market_gate_note=market_gate_note,
         drift_warning=drift_warn,
+        position_tier=pos_tier,
+        position_tier_pct=pos_tier_pct,
+        kelly_raw_pct=round(kelly_frac_pct, 1),
+        vol_scale_factor=round(vol_scale, 2),
+        entry_timing_mode=timing_mode,
+        entry_timing_note=timing_note,
     )
 
 
