@@ -3,11 +3,14 @@ import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import quant_studio.analytics.action_ticket as _at_mod
 import quant_studio.data.hk_sentiment as _hk_sent_mod
 import quant_studio.data.news_events as _nw_ev_mod
 import quant_studio.data.sec_edgar as _sec_mod
 
 _need_sc_reload = False
+if getattr(_at_mod, "_ACTION_TICKET_REV", 0) < 2:
+    importlib.reload(_at_mod)
 if getattr(_hk_sent_mod, "_HK_SENTIMENT_REV", 0) < 3:
     importlib.reload(_hk_sent_mod)
     _need_sc_reload = True
