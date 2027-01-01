@@ -27,7 +27,7 @@ from quant_studio.config.markets import normalize_ticker
 from quant_studio.screener.universe import get_ticker_name
 
 VALID_STATES = ("WATCH", "PROBE", "CONFIRMED", "HOLD", "TRIM", "EXIT")
-_V4_LIFECYCLE_REV = 2
+_V4_LIFECYCLE_REV = 3
 THESIS_DEFAULT_DAYS = {"event": 3, "swing": 20, "trend": None}
 KNOWN_HOLDING_KEYS = {
     "ticker", "shares", "avg_cost", "entry_price", "cost_price",
@@ -499,6 +499,7 @@ def run_position_lifecycle_report(
     *,
     total_equity_usd: float | None = None,
     high_water_mark_usd: float | None = None,
+    available_cash_usd: float | None = None,
     prev_drawdown_tier: str = "NORMAL",
     hkd_per_usd: float = 7.78,
     mds=None,
@@ -615,8 +616,51 @@ def run_position_lifecycle_report(
 
     chain_swaps, chain_rs_audit = evaluate_same_chain_rotation(positions, return_audit=True)
 
+    # 账目硬校验（Fail-Closed）：现金 + 持仓市值 ≡ 总净值；对不上时标不一致并暂停新开仓位建议
+    holdings_mv_usd = round(sum(float(p.get("market_value_usd") or 0.0) for p in positions), 2)
+    account_reconciliation: dict[str, Any] = {
+        "checked": False,
+        "consistent": True,
+        "total_equity_usd": round(float(total_equity_usd), 2) if total_equity_usd is not None else None,
+        "available_cash_usd": round(float(available_cash_usd), 2) if available_cash_usd is not None else None,
+        "holdings_market_value_usd": holdings_mv_usd,
+        "implied_equity_usd": None,
+        "discrepancy_usd": 0.0,
+        "discrepancy_pct": 0.0,
+        "warning": None,
+    }
+    if total_equity_usd is not None and available_cash_usd is not None:
+        implied_eq = round(float(available_cash_usd) + holdings_mv_usd, 2)
+        disc_usd = round(float(total_equity_usd) - implied_eq, 2)
+        disc_pct = round(abs(disc_usd) / max(float(total_equity_usd), 1.0) * 100.0, 2)
+        tol_usd = max(5.0, float(total_equity_usd) * 0.005)
+        is_ok = abs(disc_usd) <= tol_usd
+        account_reconciliation.update({
+            "checked": True,
+            "consistent": is_ok,
+            "implied_equity_usd": implied_eq,
+            "discrepancy_usd": disc_usd,
+            "discrepancy_pct": disc_pct,
+        })
+        if not is_ok:
+            warn_msg = (
+                f"账户账目不一致：净值 ${float(total_equity_usd):,.2f} ≠ 现金 ${float(available_cash_usd):,.2f} "
+                f"+ 持仓市值 ${holdings_mv_usd:,.2f}（合计 ${implied_eq:,.2f}，差额 ${disc_usd:+,.2f} / {disc_pct:.1f}%）。"
+                "按 Fail-Closed 原则已暂停新开仓位建议，请先核对券商真实余额并校准！"
+            )
+            account_reconciliation["warning"] = warn_msg
+            all_input_warnings.append(warn_msg)
+            if isinstance(risk_budget, dict):
+                risk_budget = dict(risk_budget)
+                risk_budget["new_probe_permission"] = "RECONCILIATION_BLOCKED"
+                risk_budget["risk_multiplier"] = 0.0
+                risk_budget["effective_risk_per_trade_pct"] = 0.0
+                risk_budget["max_single_trade_loss_usd"] = 0.0
+                risk_budget["guidance"] = warn_msg
+
     return {
         "risk_budget": risk_budget,
+        "account_reconciliation": account_reconciliation,
         "positions_count": len(positions),
         "positions": positions,
         "action_queue": action_queue,
@@ -627,6 +671,7 @@ def run_position_lifecycle_report(
             f"共评估 {len(positions)} 只持仓，触发 {len(action_queue)} 条硬规则动作"
             + (f"，发现 {len(chain_swaps)} 组同链换强去弱机会" if chain_swaps else "")
             + (f"；组合回撤档位：{dd_tier}" if risk_budget else "")
+            + ("；🚨 账户账目不一致（已暂停新开仓建议）" if not account_reconciliation["consistent"] else "")
             + (f"；⚠️ {len(all_input_warnings)} 条输入校验警告" if all_input_warnings else "")
             + "。"
         ),

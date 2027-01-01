@@ -22,7 +22,7 @@ from quant_studio.analytics.v3_execution import generate_v3_order_ticket
 from quant_studio.analytics.v4_chain_graph import CHAIN_GRAPH, compute_chain_lead_lag_signals
 import quant_studio.analytics.v4_lifecycle as _lc_mod
 
-if getattr(_lc_mod, "_V4_LIFECYCLE_REV", 0) < 2:
+if getattr(_lc_mod, "_V4_LIFECYCLE_REV", 0) < 3:
     _lc_mod = importlib.reload(_lc_mod)
 get_risk_budget = _lc_mod.get_risk_budget
 run_position_lifecycle_report = _lc_mod.run_position_lifecycle_report
@@ -133,7 +133,7 @@ _cal_note = "休市日·上一交易日收盘" if (not _hk_td and not _us_td) el
 st.markdown(
     f"""
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 14px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2);margin-bottom:10px;">
-      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.8.2</span></div>
+      <div style="font-size:17px;font-weight:700;color:#f8fafc;white-space:nowrap;">🎛️ 开盘交易台驾驶舱 <span style="font-size:12px;font-weight:500;color:#94a3b8;margin-left:6px;">v4.8.3</span></div>
       <div style="font-size:12px;color:#cbd5e1;white-space:nowrap;">🕒 as_of: {now_cst}（{_cal_note}）｜ 来源: Tencent/Yahoo/PIT ｜ PIT 美股 {pit_health['estimates_options_days']}/60天 · 港股 {pit_health['hk_supply_days']}/60天</div>
     </div>
     """,
@@ -161,16 +161,39 @@ with st.sidebar:
     )
     base_risk_pct = st.slider("单笔基础 1R 风险上限 (%)", 0.5, 3.0, float(desk_state.get("base_risk_pct", 1.5)), 0.25)
 
+# ==================== 提前评估持仓状态机 + 账目硬校验（现金 + 持仓市值 ≡ 净值） ====================
+if "v4_desk_report" not in st.session_state or st.session_state.get("v4_desk_rev") != 3:
+    try:
+        st.session_state["v4_desk_report"] = run_position_lifecycle_report(
+            desk_state.get("holdings") or [],
+            total_equity_usd=equity_usd,
+            high_water_mark_usd=hwm_usd,
+            available_cash_usd=avail_cash_usd,
+            prev_drawdown_tier=prev_tier,
+        )
+        st.session_state["v4_desk_rev"] = 3
+    except Exception:
+        pass
+
+_top_rep = st.session_state.get("v4_desk_report") or {}
+_acct_rec = _top_rep.get("account_reconciliation") or {}
+_acct_consistent = bool(_acct_rec.get("consistent", True))
+
 # ==================== 第一区：紧凑无截断 KPI 卡（安静时中性，出事时高亮） ====================
-rb = get_risk_budget(
+rb = (_top_rep.get("risk_budget") if isinstance(_top_rep.get("risk_budget"), dict) else None) or get_risk_budget(
     equity_usd=equity_usd,
     high_water_mark_usd=hwm_usd,
     base_risk_per_trade_pct=base_risk_pct,
     prev_tier=prev_tier,
 )
-tier_border = {"NORMAL": "rgba(148,163,184,0.28)", "CAUTION": "#f59e0b", "LOCKDOWN": "#ef4444"}.get(rb["tier"], "rgba(148,163,184,0.28)")
-tier_accent = {"NORMAL": "#e2e8f0", "CAUTION": "#fbbf24", "LOCKDOWN": "#f87171"}.get(rb["tier"], "#e2e8f0")
-perm_cn = {"ALLOWED": "允许新开仓", "WATCH_ONLY": "仅管旧仓", "FORBIDDEN": "禁止新开仓"}.get(rb["new_probe_permission"], rb["new_probe_permission"])
+tier_border = "#ef4444" if not _acct_consistent else {"NORMAL": "rgba(148,163,184,0.28)", "CAUTION": "#f59e0b", "LOCKDOWN": "#ef4444"}.get(rb["tier"], "rgba(148,163,184,0.28)")
+tier_accent = "#f87171" if not _acct_consistent else {"NORMAL": "#e2e8f0", "CAUTION": "#fbbf24", "LOCKDOWN": "#f87171"}.get(rb["tier"], "#e2e8f0")
+perm_cn = {
+    "ALLOWED": "允许新开仓",
+    "WATCH_ONLY": "仅管旧仓",
+    "FORBIDDEN": "禁止新开仓",
+    "RECONCILIATION_BLOCKED": "账目不一致·停仓位建议",
+}.get(rb["new_probe_permission"], rb["new_probe_permission"])
 
 def _kpi_card(label: str, value: str, sub: str, border: str = "rgba(148,163,184,0.22)", val_color: str = "#f8fafc") -> str:
     return f"""
@@ -187,7 +210,16 @@ c2.markdown(_kpi_card("新开仓许可", perm_cn, f"{rb['new_probe_permission']}
 c3.markdown(_kpi_card("单笔最大亏损", f"${rb['max_single_trade_loss_usd']:,.2f}", f"有效 1R = {rb['effective_risk_per_trade_pct']:.2f}%"), unsafe_allow_html=True)
 c4.markdown(_kpi_card("滞回恢复线", f"{rb['recovery_threshold_pct']:.1f}%", f"自动 HWM ${hwm_usd:,.0f}"), unsafe_allow_html=True)
 
-if rb["tier"] == "LOCKDOWN":
+if not _acct_consistent:
+    _mv = float(_acct_rec.get("holdings_market_value_usd") or 0.0)
+    _imp = float(_acct_rec.get("implied_equity_usd") or 0.0)
+    _disc = float(_acct_rec.get("discrepancy_usd") or 0.0)
+    st.error(
+        f"🚨 **账户账目硬校验未通过（Fail-Closed 拦截新开仓位建议）**："
+        f"当前净值 `${equity_usd:,.2f}` ≠ 现金 `${avail_cash_usd:,.2f}` + 持仓市值 `${_mv:,.2f}`（合计 `${_imp:,.2f}`，差额 `${_disc:+,.2f}`）。"
+        "请先核对券商真实余额，在左侧栏更正净值或现金后点击「保存并刷新状态机」解锁新开仓建议。"
+    )
+elif rb["tier"] == "LOCKDOWN":
     st.error(f"🚨 {rb['guidance']}")
 elif rb["tier"] == "CAUTION":
     st.warning(f"⚠️ {rb['guidance']}")
@@ -195,19 +227,6 @@ else:
     st.caption(f"规则状态：{rb['guidance']}")
 
 # ==================== P1-4 置顶红色止损/强制离场动作卡（永不埋在 Tab 里） ====================
-if "v4_desk_report" not in st.session_state or st.session_state.get("v4_desk_rev") != 2:
-    try:
-        st.session_state["v4_desk_report"] = run_position_lifecycle_report(
-            desk_state.get("holdings") or [],
-            total_equity_usd=equity_usd,
-            high_water_mark_usd=hwm_usd,
-            prev_drawdown_tier=prev_tier,
-        )
-        st.session_state["v4_desk_rev"] = 2
-    except Exception:
-        pass
-
-_top_rep = st.session_state.get("v4_desk_report") or {}
 _urgent_exits = [
     a for a in (_top_rep.get("action_queue") or [])
     if str(a.get("action", "")).upper() in ("EXIT", "STOP_LOSS", "TRIM")
@@ -318,8 +337,12 @@ with tab_desk:
                     parsed_holdings,
                     total_equity_usd=equity_usd,
                     high_water_mark_usd=hwm_usd,
+                    available_cash_usd=avail_cash_usd,
                     prev_drawdown_tier=prev_tier,
                 )
+                st.session_state["v4_desk_rev"] = 3
+            if run_btn:
+                st.rerun()
 
         rep: dict[str, Any] | None = st.session_state.get("v4_desk_report")
         if rep:
