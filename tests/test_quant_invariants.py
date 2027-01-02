@@ -376,3 +376,21 @@ def test_us_hk_market_separation_caps_and_pairs_invariants():
     hedges = compute_portfolio_hedge_by_market([{"ticker": "VRT", "shares": 1.0, "price": 180.0}])
     assert hedges["US"]["has_holdings"] is True and hedges["US"]["currency"] == "USD"
     assert hedges["HK"]["has_holdings"] is False and hedges["HK"]["currency"] == "HKD"
+
+
+def test_ui_modules_import_and_compile_smoke():
+    """v5.9.2 杜绝 UI 模块导入崩溃（如 theme.py NameError）：强制校验 theme / shared_cache 导入及全部 7 个页面语法编译。"""
+    from pathlib import Path
+    import quant_studio.ui.theme as _th
+    import quant_studio.ui.shared_cache as _sc
+
+    assert hasattr(_th, "render_split_market_dataframe")
+    assert hasattr(_th, "render_buy_list_matrix")
+    assert hasattr(_sc, "cached_fusion_evaluate")
+
+    ui_root = Path("src/quant_studio/ui")
+    page_files = [ui_root / "Home.py", *sorted((ui_root / "pages").glob("*.py"))]
+    assert len(page_files) >= 7
+    for pf in page_files:
+        src = pf.read_text(encoding="utf-8")
+        compile(src, str(pf), "exec")
