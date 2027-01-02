@@ -196,7 +196,7 @@ def test_pit_snapshot_append_only_and_derived_signals(tmp_path: Path):
 def test_v4_mcp_tool_wrappers():
     rb = json.loads(mcp_get_risk_budget(9300, 10000))
     assert rb["error_code"] is None
-    assert rb["model_version"] == "quant-studio-v5.3.0"
+    assert rb["model_version"] == "quant-studio-v5.4.0"
     assert rb["data"]["tier"] == "CAUTION"
 
     holdings_json = json.dumps([
@@ -455,3 +455,28 @@ def test_v53_tracker_multicurrency_fx_fail_closed(tmp_path: Path):
     # Fail-closed when FX missing/invalid
     with pytest.raises(ValueError, match="Fail-Closed"):
         ledger.evaluate(base_currency="USD", hkd_per_usd=0.0)
+
+
+def test_v54_oms_cash_reservation_and_sortino_finite(tmp_path: Path):
+    import math
+    import pandas as pd
+    from quant_studio.analytics.metrics import compute_performance_metrics
+    from quant_studio.execution_oms.broker_adapter import OMSPreTradeRiskConfig, PaperBrokerAdapter, PreTradeRiskGate
+
+    # 1. Sortino 在恒定 +1% / -1% 交替收益下必须有限且准确（不再因为负收益 std=0 归零或无穷大）
+    dates = pd.bdate_range("2026-01-02", periods=60)
+    rets = pd.Series([0.01 if i % 2 == 0 else -0.01 for i in range(60)], index=dates)
+    eq = (1.0 + rets).cumprod() * 10000.0
+    m = compute_performance_metrics(eq, rets, trades=[], risk_free_rate=0.04)
+    assert math.isfinite(m["sortino"]) and m["sortino"] < 0.0
+
+    # 2. OMS 混仓调仓单：总 BUY 金额严格不超过可用现金（扣减 min_cash_buffer 与费用/汇率缓冲）
+    gate = PreTradeRiskGate(OMSPreTradeRiskConfig(max_single_weight_pct=60.0, min_cash_buffer_pct=5.0))
+    broker = PaperBrokerAdapter(initial_cash=10000.0, state_path=tmp_path / "oms.json", risk_gate=gate)
+    orders, _ = broker.generate_rebalance_orders(
+        target_weights_pct={"NVDA": 50.0, "0700.HK": 50.0},
+        prices={"NVDA": 100.0, "0700.HK": 77.8},
+        hkd_per_usd=7.78,
+    )
+    total_buy_usd = sum((o.shares * o.ref_price / 7.78 if o.ticker.endswith(".HK") else o.shares * o.ref_price) for o in orders if o.side == "BUY")
+    assert total_buy_usd <= 9500.0  # 严守 5% 现金缓冲，绝不把同一笔现金花两次

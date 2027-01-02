@@ -27,9 +27,10 @@ def compute_performance_metrics(
     excess = daily_ret - rf_daily
     sharpe = float((excess.mean() / std) * np.sqrt(trading_days_per_year)) if std > 0 else 0.0
 
-    downside = daily_ret[daily_ret < 0]
-    down_std = float(downside.std()) if len(downside) > 1 else 0.0
-    sortino = float((excess.mean() / down_std) * np.sqrt(trading_days_per_year)) if down_std > 0 else 0.0
+    # P1: 标准机构 Sortino 下行偏差（全样本 N 对 MAR=rf_daily 算均方根，避免恒定负收益时 std=0 爆炸）
+    downside_diff = np.minimum(0.0, daily_ret.to_numpy(dtype=float) - rf_daily)
+    down_std = float(np.sqrt(np.mean(downside_diff ** 2))) if len(downside_diff) > 0 else 0.0
+    sortino = float((excess.mean() / down_std) * np.sqrt(trading_days_per_year)) if down_std > 1e-12 else 0.0
 
     dd = equity / equity.cummax() - 1.0
     max_dd = float(dd.min())

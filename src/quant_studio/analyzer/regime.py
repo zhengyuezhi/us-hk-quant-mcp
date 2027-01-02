@@ -49,7 +49,8 @@ class MarketRegimeAnalyzer:
                 last_px = round(float(close.iloc[-1]), 2)
                 ma200_val = float(sma(close, 200).iloc[-1]) if len(close) >= 200 else float(sma(close, 60).iloc[-1])
                 above = last_px > ma200_val
-                chg_20d = round((last_px / float(close.iloc[-20]) - 1) * 100, 2)
+                ref_20 = float(close.iloc[-21]) if len(close) >= 21 else float(close.iloc[0])
+                chg_20d = round((last_px / ref_20 - 1) * 100, 2) if ref_20 > 0 else 0.0
                 valid_count += 1
                 if above:
                     bull_count += 1

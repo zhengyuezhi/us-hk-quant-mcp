@@ -14,7 +14,7 @@ from typing import Any
 from quant_studio.config.markets import normalize_ticker
 from quant_studio.screener.universe import get_ticker_name
 
-MODEL_VERSION_V3 = "quant-studio-v5.3.0"
+MODEL_VERSION_V3 = "quant-studio-v5.4.0"
 
 
 def build_v3_envelope(

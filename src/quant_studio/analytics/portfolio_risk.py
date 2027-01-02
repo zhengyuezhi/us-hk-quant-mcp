@@ -42,9 +42,10 @@ def evaluate_portfolio_risk(
     if not valid_syms:
         return None
 
-    close_df = pd.DataFrame(
+    close_raw = pd.DataFrame(
         {s: _norm_date_index(ohlcv_map[s]["Close"].astype(float)) for s in valid_syms}
-    ).ffill().dropna()
+    ).sort_index()
+    close_df = close_raw.ffill().dropna()
     if len(close_df) < 30:
         return None
 
@@ -60,20 +61,23 @@ def evaluate_portfolio_risk(
     port_ret = rets.to_numpy(dtype=float) @ w
     ann_vol = float(np.std(port_ret, ddof=1) * np.sqrt(252.0)) * 100.0
 
-    # 1. 历史模拟法 VaR 与 CVaR (Expected Shortfall)
-    q05 = float(np.percentile(port_ret, 5))
-    q01 = float(np.percentile(port_ret, 1))
-    tail_05 = port_ret[port_ret <= q05]
+    # 1. 历史模拟法 VaR 与 CVaR（剔除双市场全休市的人工 0 收益行，防止 5% 分位向 0 稀释）
+    active_port_ret = port_ret[np.abs(port_ret) > 1e-12]
+    var_sample = active_port_ret if len(active_port_ret) >= 20 else port_ret
+    q05 = float(np.percentile(var_sample, 5))
+    q01 = float(np.percentile(var_sample, 1))
+    tail_05 = var_sample[var_sample <= q05]
     cvar_05 = float(tail_05.mean()) if len(tail_05) > 0 else q05
 
-    # 2. 有效分散度与高相关性聚类预警
+    # 2. 有效分散度与高相关性聚类预警（相关性严格用共同交易日 raw_rets，不被休市日 ffill 稀释向 0）
     eff_n = float(1.0 / max(float(np.sum(w ** 2)), 1e-9))
     indiv_vols = rets.std(ddof=1).to_numpy(dtype=float)
     weighted_vol_sum = float(np.dot(w, indiv_vols))
     port_daily_vol = float(np.std(port_ret, ddof=1))
     div_ratio = (weighted_vol_sum / port_daily_vol) if port_daily_vol > 1e-9 else 1.0
 
-    corr_mat = rets.corr().round(2)
+    common_rets = close_raw.dropna(how="any").pct_change().dropna()
+    corr_mat = (common_rets.corr() if len(common_rets) >= 15 else rets.corr()).round(2)
     high_corr_pairs: list[str] = []
     for i in range(len(cols)):
         for j in range(i + 1, len(cols)):

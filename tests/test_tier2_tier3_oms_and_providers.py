@@ -86,7 +86,8 @@ def test_oms_pretrade_risk_gate_and_paper_broker_lifecycle(tmp_path: Path) -> No
     reloaded = PaperBrokerAdapter(state_path=state_file, initial_cash=200_000.0, risk_gate=gate)
     st = reloaded.get_account_state()
     assert st.positions["0700.HK"] % 100 == 0
-    assert st.positions["0700.HK"] == 100
+    # $200,000 USD * 20% = $40,000 USD = HK$311,200 (@7.78) / HK$350 -> 800 股（8 手）
+    assert st.positions["0700.HK"] == 800
     assert st.cash < 200_000.0
 
 

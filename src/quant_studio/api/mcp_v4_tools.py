@@ -54,7 +54,7 @@ def _wrap_v4(
         warnings=warnings,
         error_code=error_code,
     )
-    env["model_version"] = "quant-studio-v5.3.0"
+    env["model_version"] = "quant-studio-v5.4.0"
     return json.dumps(_sanitize(env), ensure_ascii=False, indent=2)
 
 
