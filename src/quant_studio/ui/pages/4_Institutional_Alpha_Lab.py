@@ -775,120 +775,131 @@ with tab_ls:
             st.info(f"**🧭 宏观多空净敞口指导（{mg.get('regime_band')}）** — {mg.get('guidance', '')}")
 
         m1, m2, m3, m4 = st.columns(4)
+        mkt_caps_ui = mg.get("market_caps") or {}
+        us_cap_ui = (mkt_caps_ui.get("US") or {}).get("cap_pct", mg.get("combined_gross_cap_pct", 0))
+        hk_cap_ui = (mkt_caps_ui.get("HK") or {}).get("cap_pct", mg.get("combined_gross_cap_pct", 0))
         m1.metric("目标净敞口 (Net Exposure)", str(mg.get("target_net_exposure_range", "N/A")))
-        m2.metric("综合仓位上限", f"{mg.get('combined_gross_cap_pct', 0)}%", "做多已冻结" if mg.get("long_frozen") else f"单票多头 ≤ {mg.get('base_single_long_cap_pct')}%")
+        m2.metric("🇺🇸 美股 / 🇭🇰 港股上限", f"US {us_cap_ui}% / HK {hk_cap_ui}%", "做多已冻结" if mg.get("long_frozen") else "按各自 HMM 分市场计算")
         m3.metric("单票方向性空头上限", f"≤ {mg.get('base_single_directional_short_cap_pct')}%", "HIGH_ALERT 已砍半" if mg.get("long_frozen") else "常规上限")
         m4.metric("组合空头总上限", f"≤ {mg.get('max_portfolio_short_pct')}% NAV", f"扫描 {ls_res.get('universe_scanned', 0)} 只")
 
-        # 1) 存量对冲计算器
-        hp = ls_res.get("portfolio_hedge_plan") or {}
-        if hp.get("has_holdings"):
-            st.markdown("### 🛡️ 存量持仓对冲计算器（优先保护现有仓位）")
-            hk1, hk2, hk3, hk4 = st.columns(4)
-            hk1.metric("当前持仓总市值", f"${hp['total_mv_usd']:,.2f}", f"组合 Beta {hp['portfolio_beta']}")
-            hk2.metric("大盘跳空 -5% 预计损失", f"-${hp['gap_5pct_est_loss_usd']:,.2f}", f"-10% 约 -${hp['gap_10pct_est_loss_usd']:,.2f}", delta_color="inverse")
-            etf_rec = hp.get("recommended_inverse_etf") or {}
-            hk3.metric(
-                f"推荐反向 ETF ({etf_rec.get('ticker', '')})",
-                f"半额 ${etf_rec.get('half_hedge_cash_usd', 0):,.2f} / 全额 ${etf_rec.get('full_hedge_cash_usd', etf_rec.get('suggested_cash_usd', 0)):,.2f}",
-                f"杠杆 {etf_rec.get('leverage')}x · 占持仓 {etf_rec.get('half_hedge_pct_of_holdings', 0)}% / {etf_rec.get('full_hedge_pct_of_holdings', 0)}%",
-            )
-            put_rec = hp.get("recommended_put_option") or {}
-            hk4.metric(
-                f"买 Put 对冲参考 ({put_rec.get('underlying', '')})",
-                f"权利金 ≤ ${put_rec.get('max_premium_budget_usd', 0):,.2f}",
-                str(put_rec.get("strike_rule", "")),
-            )
-            if etf_rec.get("decay_warning"):
-                st.warning(etf_rec["decay_warning"])
+        # v5.9.0 彻底分市场渲染（🇺🇸 美股独立区 · USD vs 🇭🇰 港股独立区 · HKD，绝不混排）
+        markets_map = ls_res.get("markets") or {}
+        for mk_key, mk_title in [("US", "🇺🇸 美股多空与对冲区（US Equities · USD · 支持碎股）"), ("HK", "🇭🇰 港股多空与对冲区（HK Equities · HKD · 整手交易）")]:
+            mk_data = markets_map.get(mk_key)
+            if not mk_data:
+                continue
+            ccy_sym = "HK$" if mk_key == "HK" else "$"
+            st.markdown("---")
+            st.subheader(f"{mk_title} ｜ 市场上限 `{mk_data.get('market_cap_pct')}%`（HMM `{mk_data.get('hmm_multiplier')}` · 扫描 `{mk_data.get('universe_scanned')}` 只）")
 
-        # 2) 做多 vs 做空双边推荐池
-        col_long, col_short = st.columns(2)
-        with col_long:
-            st.markdown("### 🟢 做多推荐池（Long Candidates）")
-            l_recs = ls_res.get("long_recommendations") or []
-            if not l_recs:
-                st.caption("当前扫描池内暂无达到融合多头门槛（≥ +20）的标的。")
+            hp_m = mk_data.get("hedge_plan") or {}
+            if hp_m.get("has_holdings"):
+                hk1, hk2, hk3, hk4 = st.columns(4)
+                hk1.metric(f"{mk_key} 持仓市值 ({hp_m.get('currency')})", f"{ccy_sym}{hp_m.get('total_mv_local', 0):,.2f}", f"Beta({hp_m.get('benchmark')}) {hp_m.get('portfolio_beta')}")
+                hk2.metric("大盘跳空 -5% 预计损失", f"-{ccy_sym}{hp_m.get('gap_5pct_est_loss_local', 0):,.2f}", f"-10% 约 -{ccy_sym}{hp_m.get('gap_10pct_est_loss_local', 0):,.2f}", delta_color="inverse")
+                etf_rec = hp_m.get("recommended_inverse_etf") or {}
+                hk3.metric(
+                    f"推荐反向 ETF ({etf_rec.get('ticker', '')})",
+                    f"半额 {ccy_sym}{etf_rec.get('half_hedge_cash_local', 0):,.2f} / 全额 {ccy_sym}{etf_rec.get('full_hedge_cash_local', 0):,.2f}",
+                    f"杠杆 {etf_rec.get('leverage')}x · 占持仓 {etf_rec.get('half_hedge_pct_of_holdings', 0)}% / {etf_rec.get('full_hedge_pct_of_holdings', 0)}%",
+                )
+                put_rec = hp_m.get("recommended_put_option") or {}
+                hk4.metric(
+                    f"买 Put 对冲参考 ({put_rec.get('underlying', '')})",
+                    f"权利金 ≤ {ccy_sym}{put_rec.get('max_premium_budget_local', 0):,.2f}",
+                    str(put_rec.get("strike_rule", "")),
+                )
+                if etf_rec.get("decay_warning"):
+                    st.warning(etf_rec["decay_warning"])
             else:
+                st.caption(f"🛡️ 存量对冲：{hp_m.get('message', '当前无该市场存量持仓。')}")
+
+            col_long, col_short = st.columns(2)
+            with col_long:
+                st.markdown(f"#### 🟢 {mk_key} 做多推荐池（独立 Top-N）")
+                l_recs = mk_data.get("long_top_n") or []
+                if not l_recs:
+                    st.caption(f"当前 {mk_key} 扫描池内暂无达到融合多头门槛（≥ +20）的标的。")
+                else:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "代码": x["ticker"],
+                                    "名称": x["name"],
+                                    f"现价({ccy_sym})": x["last_price"],
+                                    "融合分": x["fusion_score"],
+                                    "分歧%": x["conflict_pct"],
+                                    "覆盖%": x["data_coverage_pct"],
+                                    "建议上限%": x["suggested_max_weight_pct"],
+                                    "指令": x["action"],
+                                }
+                                for x in l_recs
+                            ]
+                        ),
+                        width="stretch",
+                        hide_index=True,
+                    )
+
+            with col_short:
+                st.markdown(f"#### 🔴 {mk_key} 做空独立推荐池（5 门禁 + 4 因子）")
+                s_recs = mk_data.get("short_top_n") or []
+                if not s_recs:
+                    st.caption(f"当前 {mk_key} 扫描池内暂无同时通过 5 条硬门禁且满足「空头 4 因子 ≥60 & 趋势破位 ≥15」的做空标的。")
+                else:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "代码": x["ticker"],
+                                    "名称": x["name"],
+                                    f"现价({ccy_sym})": x["last_price"],
+                                    "空头总分": x["short_score"],
+                                    "趋势破位": x["factors"]["趋势破位"],
+                                    "RSI14": x["rsi14"],
+                                    "上方止损": x["stop_loss_above"],
+                                    "单票上限%": x["suggested_max_weight_pct"],
+                                }
+                                for x in s_recs
+                            ]
+                        ),
+                        width="stretch",
+                        hide_index=True,
+                    )
+                    for x in s_recs[:3]:
+                        fq = x.get("five_questions") or {}
+                        with st.expander(f"📋 做空 5 问直答 · {x['ticker']} ({x['name']}) · 独立空头分 {x['short_score']}/100", expanded=False):
+                            for qk, qv in fq.items():
+                                st.markdown(f"- **{qk}**：{qv}")
+                            inv_inst = (x.get("execution_instruments") or [{}])[0]
+                            if inv_inst.get("decay_warning"):
+                                st.warning(inv_inst["decay_warning"])
+
+            pairs = mk_data.get("same_chain_pairs") or []
+            if pairs:
+                st.markdown(f"#### ⚖️ {mk_key} 同市场同链多空配对（Beta 中性）")
                 st.dataframe(
                     pd.DataFrame(
                         [
                             {
-                                "代码": x["ticker"],
-                                "名称": x["name"],
-                                "现价": x["last_price"],
-                                "融合分": x["fusion_score"],
-                                "分歧%": x["conflict_pct"],
-                                "覆盖%": x["data_coverage_pct"],
-                                "建议上限%": x["suggested_max_weight_pct"],
-                                "指令": x["action"],
+                                "产业链": p["chain_label"],
+                                "做多龙头": f"{p['long_ticker']} ({p['long_name']})",
+                                "做空弱势": f"{p['short_ticker']} ({p['short_name']})",
+                                "相关性": p["correlation"],
+                                "Beta配平比": p["beta_hedge_ratio"],
+                                "1Y价差分位%": p["spread_1y_percentile"],
+                                "配平建议": p["execution_note"],
                             }
-                            for x in l_recs
+                            for p in pairs
                         ]
                     ),
                     width="stretch",
                     hide_index=True,
                 )
 
-        with col_short:
-            st.markdown("### 🔴 做空独立推荐池（Short Candidates · 5 门禁 + 4 因子）")
-            s_recs = ls_res.get("short_recommendations") or []
-            if not s_recs:
-                st.caption("当前扫描池内暂无同时通过 5 条硬门禁且满足「空头 4 因子 ≥60 & 趋势破位 ≥15」的做空标的。")
-            else:
-                st.dataframe(
-                    pd.DataFrame(
-                        [
-                            {
-                                "代码": x["ticker"],
-                                "名称": x["name"],
-                                "现价": x["last_price"],
-                                "空头总分": x["short_score"],
-                                "趋势破位": x["factors"]["趋势破位"],
-                                "RSI14": x["rsi14"],
-                                "上方止损": x["stop_loss_above"],
-                                "单票上限%": x["suggested_max_weight_pct"],
-                            }
-                            for x in s_recs
-                        ]
-                    ),
-                    width="stretch",
-                    hide_index=True,
-                )
-                for x in s_recs[:3]:
-                    fq = x.get("five_questions") or {}
-                    with st.expander(f"📋 做空 5 问直答 · {x['ticker']} ({x['name']}) · 独立空头分 {x['short_score']}/100", expanded=False):
-                        for qk, qv in fq.items():
-                            st.markdown(f"- **{qk}**：{qv}")
-                        inv_inst = (x.get("execution_instruments") or [{}])[0]
-                        if inv_inst.get("decay_warning"):
-                            st.warning(inv_inst["decay_warning"])
-
-        # 3) 同链多空配对 + 被拦截做空明细
-        pairs = ls_res.get("same_chain_pairs") or []
-        if pairs:
-            st.markdown("### ⚖️ 同链多空配对（Long/Short Pair · Beta 中性）")
-            st.dataframe(
-                pd.DataFrame(
-                    [
-                        {
-                            "产业链": p["chain_label"],
-                            "做多龙头": f"{p['long_ticker']} ({p['long_name']})",
-                            "做空弱势": f"{p['short_ticker']} ({p['short_name']})",
-                            "相关性": p["correlation"],
-                            "Beta配平比": p["beta_hedge_ratio"],
-                            "1Y价差分位%": p["spread_1y_percentile"],
-                            "配平建议": p["execution_note"],
-                        }
-                        for p in pairs
-                    ]
-                ),
-                width="stretch",
-                hide_index=True,
-            )
-
-        blocked = ls_res.get("blocked_short_candidates") or []
-        if blocked:
-            with st.expander(f"🛡️ Fail-Closed 门禁已拦截 {len(blocked)} 只高危做空候选（防逼空/低流动性/临近财报）", expanded=False):
-                for b in blocked:
-                    st.markdown(f"- **`{b['ticker']}` ({b['name']})** 空头分 {b['short_score']} → `NO-TRADE`：{'；'.join(b['block_reasons'])}")
+            blocked = mk_data.get("blocked_short_candidates") or []
+            if blocked:
+                with st.expander(f"🛡️ {mk_key} Fail-Closed 门禁已拦截 {len(blocked)} 只高危做空候选", expanded=False):
+                    for b in blocked:
+                        st.markdown(f"- **`{b['ticker']}` ({b['name']})** 空头分 {b['short_score']} → `NO-TRADE`：{'；'.join(b['block_reasons'])}")

@@ -337,3 +337,42 @@ def test_realtime_black_swan_alert_state_machine_and_4_locks(tmp_path):
     )
     assert dup_muse["pushed"] is False and "DEDUPE" in dup_muse["reason"]
     assert (tmp_path / "audit.jsonl").exists()
+
+
+def test_us_hk_market_separation_caps_and_pairs_invariants():
+    from quant_studio.analytics.long_short_engine import (
+        build_same_chain_pairs,
+        compute_market_specific_caps,
+        compute_portfolio_hedge_by_market,
+    )
+    import numpy as np
+    import pandas as pd
+
+    # 1. SPY 高波防御 (0.82) vs HSI 低波多头 (1.00) -> 美股上限必须严格低于港股上限
+    caps = compute_market_specific_caps(
+        rule_position_mult=0.50,
+        geo_haircut=0.69,
+        spy_hmm_mult=0.82,
+        hsi_hmm_mult=1.00,
+    )
+    assert caps["US"]["cap_pct"] < caps["HK"]["cap_pct"]
+    assert caps["US"]["currency"] == "USD" and caps["HK"]["currency"] == "HKD"
+
+    # 2. 跨市场配对（多 US NVDA 空 HK 0981.HK）必须被禁止，即使同产业链高相关
+    idx = pd.date_range("2025-01-01", periods=100, freq="B")
+    base = 100.0 * np.exp(np.cumsum(np.random.default_rng(7).normal(0, 0.015, 100)))
+    ohlcv = {
+        "NVDA": pd.DataFrame({"Close": base}, index=idx),
+        "0981.HK": pd.DataFrame({"Close": base * 0.5}, index=idx),
+    }
+    pairs = build_same_chain_pairs(
+        [{"ticker": "NVDA", "market": "US", "chain_id": "AI_HARDWARE_SEMI", "fusion_score": 50.0}],
+        [{"ticker": "0981.HK", "market": "HK", "chain_id": "AI_HARDWARE_SEMI", "short_score": 70.0}],
+        ohlcv,
+    )
+    assert pairs == []
+
+    # 3. 仅有美股持仓时，港股对冲块必须返回 has_holdings=False（绝不串市场/串货币）
+    hedges = compute_portfolio_hedge_by_market([{"ticker": "VRT", "shares": 1.0, "price": 180.0}])
+    assert hedges["US"]["has_holdings"] is True and hedges["US"]["currency"] == "USD"
+    assert hedges["HK"]["has_holdings"] is False and hedges["HK"]["currency"] == "HKD"

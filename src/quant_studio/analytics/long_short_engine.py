@@ -443,6 +443,145 @@ def compute_portfolio_hedge_plan(
     }
 
 
+def compute_market_specific_caps(
+    *,
+    rule_position_mult: float,
+    geo_haircut: float,
+    spy_hmm_mult: float | None = None,
+    hsi_hmm_mult: float | None = None,
+) -> dict[str, Any]:
+    """v5.9.0 分市场宏观仓位上限：当 SPY 与 HSI 状态背离时（如美股高波防御 0.82 vs 港股低波多头 1.00），两市场上限自动拉开差距。"""
+    s_m = float(spy_hmm_mult) if spy_hmm_mult is not None else 1.0
+    h_m = float(hsi_hmm_mult) if hsi_hmm_mult is not None else 1.0
+    us_cap_pct = int(round(max(0.20, min(1.0, float(rule_position_mult) * s_m * float(geo_haircut))) * 100))
+    hk_cap_pct = int(round(max(0.20, min(1.0, float(rule_position_mult) * h_m * float(geo_haircut))) * 100))
+    return {
+        "US": {"cap_pct": us_cap_pct, "hmm_multiplier": round(s_m, 2), "currency": "USD", "lot_rule": "支持碎股/1股起买"},
+        "HK": {"cap_pct": hk_cap_pct, "hmm_multiplier": round(h_m, 2), "currency": "HKD", "lot_rule": "整手交易约束（每手 100~500 股）"},
+    }
+
+
+def compute_portfolio_hedge_by_market(
+    holdings: list[dict[str, Any]],
+    *,
+    target_net_beta: float = 0.30,
+    hkd_per_usd: float = 7.78,
+) -> dict[str, dict[str, Any]]:
+    """v5.9.0 分市场存量对冲计算器：美股对 SPY 算 Beta（USD / SOXS·SQQQ），港股对 ^HSI 算 Beta（HKD / 7552.HK·7500.HK），绝不串市场。"""
+    us_h = [h for h in (holdings or []) if not normalize_ticker(str(h.get("ticker") or "")).endswith(".HK")]
+    hk_h = [h for h in (holdings or []) if normalize_ticker(str(h.get("ticker") or "")).endswith(".HK")]
+
+    def _calc_one_market(mkt_holdings: list[dict[str, Any]], market: str) -> dict[str, Any]:
+        is_hk = market == "HK"
+        ccy = "HKD" if is_hk else "USD"
+        bench_sym = "^HSI" if is_hk else "SPY"
+        if not mkt_holdings:
+            return {
+                "has_holdings": False,
+                "market": market,
+                "currency": ccy,
+                "benchmark": bench_sym,
+                "message": f"当前无{'港股' if is_hk else '美股'}存量持仓，无需{'港股' if is_hk else '美股'}对冲。",
+            }
+        mds = MarketDataService()
+        bench_df = None
+        try:
+            bench_df = mds.get_ohlcv(bench_sym, period="1y", interval="1d")
+        except Exception:
+            pass
+        bench_ret = bench_df["Close"].pct_change().dropna() if (bench_df is not None and len(bench_df) > 40) else None
+
+        total_mv_local = 0.0
+        semi_or_tech_mv = 0.0
+        weighted_beta_num = 0.0
+        pos_details: list[dict[str, Any]] = []
+
+        for h in mkt_holdings:
+            sym = normalize_ticker(str(h.get("ticker") or ""))
+            sh = float(h.get("shares") or 0.0)
+            if not sym or sh <= 0:
+                continue
+            px = float(h.get("price") or h.get("entry_price") or h.get("avg_cost") or 0.0)
+            beta = 1.05 if is_hk else 1.35
+            try:
+                df = mds.get_ohlcv(sym, period="1y", interval="1d")
+                if df is not None and len(df) > 40:
+                    px = float(df["Close"].iloc[-1])
+                    if bench_ret is not None:
+                        r = df["Close"].pct_change().dropna()
+                        idx = r.index.tz_localize(None).intersection(bench_ret.index.tz_localize(None))
+                        if len(idx) >= 35:
+                            r1 = pd.Series(r.values, index=r.index.tz_localize(None)).loc[idx]
+                            r2 = pd.Series(bench_ret.values, index=bench_ret.index.tz_localize(None)).loc[idx]
+                            var_b = float(np.var(r2, ddof=1))
+                            if var_b > 1e-10:
+                                beta = round(float(np.clip(np.cov(r1, r2)[0, 1] / var_b, 0.3, 3.0)), 2)
+            except Exception:
+                pass
+            if px <= 0:
+                continue
+            mv_local = sh * px
+            chain_id, chain_lbl = classify_theme_chain(sym)
+            total_mv_local += mv_local
+            weighted_beta_num += mv_local * beta
+            if (not is_hk and chain_id in ("AI_HARDWARE_SEMI", "OPTICAL_AI_INFRA")) or (
+                is_hk and chain_id in ("PLATFORM_INTERNET", "AI_MODEL_SOFTWARE", "AI_HARDWARE_SEMI", "EV_AUTO")
+            ):
+                semi_or_tech_mv += mv_local
+            pos_details.append({"ticker": sym, "mv_local": round(mv_local, 2), "currency": ccy, "beta": beta, "chain": chain_lbl})
+
+        if total_mv_local <= 0:
+            return {"has_holdings": False, "market": market, "currency": ccy, "benchmark": bench_sym, "message": "持仓无法定价。"}
+
+        port_beta = round(weighted_beta_num / total_mv_local, 2)
+        excess_beta = max(0.0, port_beta - float(target_net_beta))
+        hedge_1x_local = round(total_mv_local * excess_beta, 2)
+        if is_hk:
+            etf = dict(INVERSE_ETF_MAP["PLATFORM_INTERNET_HK"] if semi_or_tech_mv >= total_mv_local * 0.5 else INVERSE_ETF_MAP["HK_BROAD"])
+            put_under = "3033.HK" if etf["ticker"] == "7552.HK" else "2800.HK"
+        else:
+            etf = dict(INVERSE_ETF_MAP["AI_HARDWARE_SEMI"] if semi_or_tech_mv >= total_mv_local * 0.5 else INVERSE_ETF_MAP["US_BROAD"])
+            put_under = "SMH" if etf["ticker"] == "SOXS" else "QQQ"
+
+        abs_lev = abs(float(etf["leverage"]))
+        full_cash_local = round(hedge_1x_local / max(abs_lev, 1.0), 2)
+        half_cash_local = round(full_cash_local * 0.5, 2)
+        return {
+            "has_holdings": True,
+            "market": market,
+            "currency": ccy,
+            "benchmark": bench_sym,
+            "total_mv_local": round(total_mv_local, 2),
+            "total_mv_usd": round(total_mv_local / hkd_per_usd, 2) if is_hk else round(total_mv_local, 2),
+            "portfolio_beta": port_beta,
+            "target_net_beta": target_net_beta,
+            "gap_5pct_est_loss_local": round(total_mv_local * port_beta * 0.05, 2),
+            "gap_10pct_est_loss_local": round(total_mv_local * port_beta * 0.10, 2),
+            "hedge_1x_notional_local": hedge_1x_local,
+            "recommended_inverse_etf": {
+                "ticker": etf["ticker"],
+                "name": etf["name"],
+                "leverage": etf["leverage"],
+                "currency": ccy,
+                "full_hedge_cash_local": full_cash_local,
+                "half_hedge_cash_local": half_cash_local,
+                "full_hedge_pct_of_holdings": round((full_cash_local / max(total_mv_local, 1e-6)) * 100.0, 1),
+                "half_hedge_pct_of_holdings": round((half_cash_local / max(total_mv_local, 1e-6)) * 100.0, 1),
+                "decay_warning": etf["decay_warning"],
+            },
+            "recommended_put_option": {
+                "underlying": put_under,
+                "currency": ccy,
+                "strike_rule": "虚值 5%~10% Put（到期 3~6 周）",
+                "max_premium_budget_local": round(total_mv_local * 0.01, 2),
+                "note": "买 Put 亏损封顶为权利金，天然防逼空。",
+            },
+            "positions": pos_details,
+        }
+
+    return {"US": _calc_one_market(us_h, "US"), "HK": _calc_one_market(hk_h, "HK")}
+
+
 def build_same_chain_pairs(
     long_items: list[dict[str, Any]],
     short_items: list[dict[str, Any]],
@@ -451,7 +590,7 @@ def build_same_chain_pairs(
     min_corr: float = 0.50,
     max_pairs: int = 3,
 ) -> list[dict[str, Any]]:
-    """同链多空配对（Beta 中性）：同产业链做多最强龙头 + 做空最弱股，要求历史相关性 > 0.50。"""
+    """同市场同链多空配对（Beta 中性）：严禁跨市场配对（避免汇率与交易时段错位），要求历史相关性 > 0.50。"""
     pairs: list[dict[str, Any]] = []
     if not long_items or not short_items:
         return pairs
@@ -459,6 +598,7 @@ def build_same_chain_pairs(
     for l_it in long_items:
         l_sym = l_it["ticker"]
         l_chain = l_it.get("chain_id", "OTHER")
+        l_mkt = l_it.get("market") or ("HK" if l_sym.endswith(".HK") else "US")
         if l_chain == "OTHER":
             continue
         df_l = ohlcv_map.get(l_sym)
@@ -466,7 +606,9 @@ def build_same_chain_pairs(
             continue
         for s_it in short_items:
             s_sym = s_it["ticker"]
-            if s_sym == l_sym or s_it.get("chain_id") != l_chain:
+            s_mkt = s_it.get("market") or ("HK" if s_sym.endswith(".HK") else "US")
+            # v5.9.0 严禁跨市场配对（如多 NVDA 空剑桥有汇率和时段错位，不是真对冲）
+            if s_sym == l_sym or s_mkt != l_mkt or s_it.get("chain_id") != l_chain:
                 continue
             df_s = ohlcv_map.get(s_sym)
             if df_s is None or len(df_s) < 60:
@@ -715,7 +857,31 @@ def run_long_short_recommendation(
     long_candidates.sort(key=lambda x: float(x.get("fusion_score") or 0.0), reverse=True)
     short_candidates.sort(key=lambda x: float(x.get("short_score") or 0.0), reverse=True)
 
-    # 3) 存量对冲计算器（若未传 holdings，自动尝试读取 data/desk_state.json）
+    # 3) 分市场 HMM 状态与独立仓位上限（SPY vs HSI 状态背离时两市场上限自动拉开差距）
+    spy_hmm_mult, hsi_hmm_mult = 1.0, 1.0
+    try:
+        from quant_studio.analytics.hmm_regime import GaussianHMMRegime
+
+        hmm_eng = GaussianHMMRegime()
+        try:
+            spy_hmm_mult = float(hmm_eng.fit_predict("SPY", period="3y", causal_mode="expanding").position_multiplier)
+        except Exception:
+            pass
+        try:
+            hsi_hmm_mult = float(hmm_eng.fit_predict("^HSI", period="3y", causal_mode="expanding").position_multiplier)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    mkt_caps = compute_market_specific_caps(
+        rule_position_mult=float(regime.position_multiplier),
+        geo_haircut=float(geo.position_haircut),
+        spy_hmm_mult=spy_hmm_mult,
+        hsi_hmm_mult=hsi_hmm_mult,
+    )
+
+    # 4) 存量对冲计算器（分市场独立计算 + 保留合并旧字段向后兼容）
     eff_holdings = holdings
     if eff_holdings is None:
         try:
@@ -729,9 +895,33 @@ def run_long_short_recommendation(
         except Exception:
             eff_holdings = []
     hedge_plan = compute_portfolio_hedge_plan(eff_holdings or [], target_net_beta=target_net_beta)
+    hedge_by_market = compute_portfolio_hedge_by_market(eff_holdings or [], target_net_beta=target_net_beta)
 
-    # 4) 同链多空配对
-    pairs = build_same_chain_pairs(long_candidates[:8], short_candidates[:8], ohlcv_map)
+    # 5) 严格按市场分池（US 与 HK 独立取 Top-N、独立被拦名单、独立同市场配对，互不挤占名额）
+    n_lim = max(1, int(top_n))
+    markets_out: dict[str, Any] = {}
+    target_markets = ["US", "HK"] if mkt == "ALL" else [mkt]
+    for mk in target_markets:
+        mk_u = [s for s in universe if (s.endswith(".HK") if mk == "HK" else (not s.endswith(".HK")))]
+        mk_long = [x for x in long_candidates if x.get("market") == mk]
+        mk_short = [x for x in short_candidates if x.get("market") == mk]
+        mk_blocked = [x for x in blocked_shorts if (normalize_ticker(x["ticker"]).endswith(".HK") if mk == "HK" else (not normalize_ticker(x["ticker"]).endswith(".HK")))]
+        mk_pairs = build_same_chain_pairs(mk_long[:8], mk_short[:8], ohlcv_map)
+        markets_out[mk] = {
+            "market": mk,
+            "currency": mkt_caps[mk]["currency"],
+            "lot_rule": mkt_caps[mk]["lot_rule"],
+            "market_cap_pct": mkt_caps[mk]["cap_pct"],
+            "hmm_multiplier": mkt_caps[mk]["hmm_multiplier"],
+            "universe_scanned": len(mk_u),
+            "long_top_n": mk_long[:n_lim],
+            "short_top_n": mk_short[:n_lim],
+            "blocked_short_candidates": mk_blocked[:8],
+            "same_chain_pairs": mk_pairs,
+            "hedge_plan": hedge_by_market[mk],
+        }
+
+    pairs_all = [p for mk in target_markets for p in markets_out[mk]["same_chain_pairs"]]
 
     return {
         "model_version": MODEL_VERSION,
@@ -739,6 +929,7 @@ def run_long_short_recommendation(
         "universe_scanned": len(universe),
         "macro_governance": {
             **alloc,
+            "market_caps": mkt_caps,
             "vix_level": regime.vix_level,
             "rule_regime": regime.regime_cn,
             "geo_stress_score": geo.stress_score,
@@ -746,9 +937,13 @@ def run_long_short_recommendation(
             "session_state": geo.session_state,
             "unpriced_events_count": geo.unpriced_events_count,
         },
+        "markets": markets_out,
+        "portfolio_hedge_by_market": hedge_by_market,
+        # 以下顶层合并字段仅作 1 个版本向后兼容（deprecated），新调用方请优先读取 markets["US"] / markets["HK"]
+        "deprecated_notice": "顶层合并字段已废弃，请读取 markets['US'] 与 markets['HK'] 分市场独立池。",
         "portfolio_hedge_plan": hedge_plan,
-        "long_recommendations": long_candidates[: max(1, int(top_n))],
-        "short_recommendations": short_candidates[: max(1, int(top_n))],
+        "long_recommendations": long_candidates[:n_lim],
+        "short_recommendations": short_candidates[:n_lim],
         "blocked_short_candidates": blocked_shorts[:8],
-        "same_chain_pairs": pairs,
+        "same_chain_pairs": pairs_all,
     }

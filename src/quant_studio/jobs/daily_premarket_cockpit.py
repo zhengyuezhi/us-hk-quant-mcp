@@ -167,57 +167,73 @@ def build_premarket_cockpit_brief(
         ls_res = {}
 
     mg = ls_res.get("macro_governance") or {}
+    markets_map = ls_res.get("markets") or {}
     if mg:
+        mkt_caps = mg.get("market_caps") or {}
+        us_cap = (mkt_caps.get("US") or {}).get("cap_pct", mg.get("combined_gross_cap_pct"))
+        hk_cap = (mkt_caps.get("HK") or {}).get("cap_pct", mg.get("combined_gross_cap_pct"))
         lines.append(
             f"\n**🧭 多空宏观净敞口（`{market_session}` 场 · `{MODEL_VERSION}`）**"
         )
         lines.append(
             f"- 压力 **`{mg.get('geo_stress_score')}/100` (`{mg.get('geo_risk_level')}`)** ｜ "
-            f"**综合仓位上限 `{mg.get('combined_gross_cap_pct')}%`** ｜ 净敞口目标 `{mg.get('target_net_exposure_range')}` ｜ "
+            f"分市场上限：**美股 `{us_cap}%` / 港股 `{hk_cap}%`** ｜ 净敞口目标 `{mg.get('target_net_exposure_range')}` ｜ "
             f"{'⛔ 今日做多冻结' if mg.get('long_frozen') else '✅ 做多放行'}"
         )
 
-    hp = ls_res.get("portfolio_hedge_plan") or {}
-    if hp.get("has_holdings"):
-        etf_r = hp.get("recommended_inverse_etf") or {}
-        lines.append("\n**🛡️ 存量持仓对冲方案（半额 / 全额双档）**")
-        lines.append(
-            f"- 持仓市值 `${hp['total_mv_usd']:,.2f}` ｜ Beta `{hp['portfolio_beta']}` ｜ "
-            f"-5%/-10% 跳空损 `-${hp['gap_5pct_est_loss_usd']:,.2f} / -${hp['gap_10pct_est_loss_usd']:,.2f}`"
-        )
-        lines.append(
-            f"- 推荐反向 ETF **`{etf_r.get('ticker')}`**（{etf_r.get('leverage')}x）："
-            f"半额 `${etf_r.get('half_hedge_cash_usd', 0):,.2f}`（占持仓 `{etf_r.get('half_hedge_pct_of_holdings', 0)}%`）｜ "
-            f"全额 `${etf_r.get('full_hedge_cash_usd', 0):,.2f}`（占持仓 `{etf_r.get('full_hedge_pct_of_holdings', 0)}%`）"
-        )
-        lines.append(f"- {etf_r.get('decay_warning', '')}")
+    for mk_key, mk_label in [("US", "🇺🇸 美股市场（USD）"), ("HK", "🇭🇰 港股市场（HKD · 整手）")]:
+        mk_d = markets_map.get(mk_key)
+        if not mk_d:
+            continue
+        ccy_s = "HK$" if mk_key == "HK" else "$"
+        lines.append(f"\n---\n**{mk_label} · 市场上限 `{mk_d.get('market_cap_pct')}%`**")
+        hp_m = mk_d.get("hedge_plan") or {}
+        if hp_m.get("has_holdings"):
+            etf_r = hp_m.get("recommended_inverse_etf") or {}
+            lines.append(
+                f"- **🛡️ 存量对冲**：市值 `{ccy_s}{hp_m.get('total_mv_local', 0):,.2f}` ｜ Beta({hp_m.get('benchmark')}) `{hp_m.get('portfolio_beta')}` ｜ "
+                f"-5%/-10% 跳空损 `-{ccy_s}{hp_m.get('gap_5pct_est_loss_local', 0):,.2f} / -{ccy_s}{hp_m.get('gap_10pct_est_loss_local', 0):,.2f}`"
+            )
+            lines.append(
+                f"- **反向 ETF `{etf_r.get('ticker')}`（{etf_r.get('leverage')}x）**："
+                f"半额 `{ccy_s}{etf_r.get('half_hedge_cash_local', 0):,.2f}`（`{etf_r.get('half_hedge_pct_of_holdings', 0)}%`）｜ "
+                f"全额 `{ccy_s}{etf_r.get('full_hedge_cash_local', 0):,.2f}`（`{etf_r.get('full_hedge_pct_of_holdings', 0)}%`）"
+            )
+            if etf_r.get("decay_warning"):
+                lines.append(f"- {etf_r['decay_warning']}")
+        else:
+            lines.append(f"- **🛡️ 存量对冲**：{hp_m.get('message', '当前无该市场存量持仓。')}")
+
+        l_recs_m = mk_d.get("long_top_n") or []
+        if mg.get("long_frozen"):
+            lines.append("- **🟢 做多池**：⛔ 今日做多新开仓全面冻结，优先管旧仓与对冲。")
+        elif not l_recs_m:
+            lines.append("- **🟢 做多池**：⚪ 无达到融合多头门槛（≥+20）的标的。")
+        else:
+            lines.append("- **🟢 做多 Top-N（含止损/失效条件）**：")
+            for x in l_recs_m[:4]:
+                lines.append(
+                    f"  - **{x['ticker']} ({x['name']})** 现价 `{ccy_s}{x['last_price']}` ｜ 融合 `{x['fusion_score']:+.1f}` ｜ "
+                    f"上限 `{x['suggested_max_weight_pct']}%` ｜ 止损 `{x['stop_loss']}` ｜ 目标 `{x['take_profit']}`"
+                )
+
+        s_recs_m = mk_d.get("short_top_n") or []
+        blk_m = mk_d.get("blocked_short_candidates") or []
+        if not s_recs_m:
+            blk_txt = f"（门禁已拦截 {len(blk_m)} 只高危/超卖标的）" if blk_m else ""
+            lines.append(f"- **🔴 做空池**：⚪ 无同时通过 5 门禁与 4 因子 ≥60 的方向性做空标的{blk_txt}。")
+        else:
+            lines.append("- **🔴 做空 Top-N（5 门禁 + 4 因子 ≥60）**：")
+            for x in s_recs_m[:4]:
+                inv0 = (x.get("execution_instruments") or [{}])[0]
+                lines.append(
+                    f"  - **{x['ticker']} ({x['name']})** 空头分 `{x['short_score']}/100` ｜ 上限 `≤{x['suggested_max_weight_pct']}%` ｜ "
+                    f"上方止损 `{x['stop_loss_above']}` 或站回 MA20 失效 ｜ 工具 `{inv0.get('ticker', 'Put')}`"
+                )
 
     l_recs = ls_res.get("long_recommendations") or []
-    lines.append("\n**🟢 今日做多推荐池（含止损/失效条件）**")
-    if mg.get("long_frozen"):
-        lines.append("- ⛔ **今日做多新开仓全面冻结**（黑天鹅/高危防护生效，严禁追高开新多，优先执行存量对冲）。")
-    elif not l_recs:
-        lines.append("- ⚪ 今日无达到融合多头门槛（≥+20 且无避雷）的标的，空仓观望。")
-    else:
-        for x in l_recs[:4]:
-            lines.append(
-                f"- **{x['ticker']} ({x['name']})** 现价 `{x['last_price']}` ｜ 融合 `{x['fusion_score']:+.1f}` ｜ "
-                f"上限 `{x['suggested_max_weight_pct']}%` ｜ 止损/失效 `{x['stop_loss']}` ｜ 目标 `{x['take_profit']}`"
-            )
-
     s_recs = ls_res.get("short_recommendations") or []
     blocked_s = ls_res.get("blocked_short_candidates") or []
-    lines.append("\n**🔴 今日做空推荐池（5 门禁 + 独立 4 因子 ≥60）**")
-    if not s_recs:
-        blk_txt = f"（门禁已拦截 {len(blocked_s)} 只超卖/小票/临近财报标的防逼空）" if blocked_s else ""
-        lines.append(f"- ⚪ 今日无同时满足 5 条防逼空硬门禁与 4 因子 ≥60 的方向性做空标的{blk_txt}。")
-    else:
-        for x in s_recs[:4]:
-            inv0 = (x.get("execution_instruments") or [{}])[0]
-            lines.append(
-                f"- **{x['ticker']} ({x['name']})** 空头分 `{x['short_score']}/100` ｜ 上限 `≤{x['suggested_max_weight_pct']}%` ｜ "
-                f"上方止损 `{x['stop_loss_above']}` 或站回 MA20 失效 ｜ 工具 `{inv0.get('ticker', 'Put')}`（10日时间止损）"
-            )
 
     markdown = "\n".join(lines)
     payload = {

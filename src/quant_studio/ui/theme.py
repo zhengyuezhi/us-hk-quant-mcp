@@ -421,10 +421,11 @@ def render_section_title(icon: str, title: str, tag: str = "") -> None:
     )
 
 
-def render_buy_list_matrix(rows: list[dict]) -> None:
-    """渲染华尔街机构级 60/40 精选配置矩阵（支持 Fail-Closed 门禁过滤、真实胜率或「数据不足」标注）。"""
+def _render_single_market_matrix(rows: list[dict], heading: str | None = None) -> None:
     if not rows:
         return
+    if heading:
+        st.markdown(f"**{heading}**")
     max_w = max((float(r.get("weight", 0.0)) for r in rows), default=15.0)
     max_w = max(max_w, 15.0)
     has_gate = any("gate_status" in r or "p_win_pct" in r for r in rows)
@@ -488,6 +489,22 @@ def render_buy_list_matrix(rows: list[dict]) -> None:
         '</div>'
     )
     st.markdown(html, unsafe_allow_html=True)
+
+
+def render_buy_list_matrix(rows: list[dict]) -> None:
+    """v5.9.0 美港股彻底分表渲染：严格拆分「🇺🇸 美股精选配置池（USD）」与「🇭🇰 港股精选配置池（HKD · 整手）」，绝不跨市场混排。"""
+    if not rows:
+        return
+    us_rows = [r for r in rows if not str(r.get("ticker", "")).upper().endswith(".HK")]
+    hk_rows = [r for r in rows if str(r.get("ticker", "")).upper().endswith(".HK")]
+    if us_rows and hk_rows:
+        _render_single_market_matrix(us_rows, heading="🇺🇸 美股精选配置池（US Equities · USD · 60% 资产配额）")
+        st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+        _render_single_market_matrix(hk_rows, heading="🇭🇰 港股精选配置池（HK Equities · HKD · 40% 资产配额 · 整手交易）")
+    elif us_rows:
+        _render_single_market_matrix(us_rows, heading="🇺🇸 美股精选配置池（US Equities · USD）")
+    else:
+        _render_single_market_matrix(hk_rows, heading="🇭🇰 港股精选配置池（HK Equities · HKD · 整手交易）")
 
 
 def render_quant_ticket_card(
