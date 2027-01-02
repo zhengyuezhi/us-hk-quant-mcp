@@ -4,15 +4,37 @@ import pandas as pd
 import yfinance as yf
 
 
+_THEME_CHAIN_TO_SECTOR: dict[str, str] = {
+    "AI_HARDWARE_SEMI": "Technology",
+    "OPTICAL_AI_INFRA": "Technology",
+    "AI_MODEL_SOFTWARE": "Technology",
+    "PLATFORM_INTERNET": "Communication Services",
+    "EV_AUTO": "Consumer Cyclical",
+    "BANK_HIGH_DIVIDEND": "Financial Services / Defensive",
+    "LEVERAGED_INVERSE_ETF": "Leveraged / Inverse ETF",
+}
+
+
 @lru_cache(maxsize=256)
 def fetch_sector_industry(ticker: str) -> tuple[str, str]:
-    """拉取标的所属行业与细分板块（进程内缓存 + 全局 Crumb 熔断，异常时安全回退 Unknown）。"""
+    """拉取标的所属行业与细分板块（进程内缓存 + 全局 Crumb 熔断；Yahoo 缺失时回退本地主题链映射）。"""
     from quant_studio.data.yf_guard import safe_yf_info
 
     info = safe_yf_info(yf.Ticker(ticker))
     sector = str(info.get("sector") or "Unknown").strip()
     industry = str(info.get("industry") or "Unknown").strip()
-    return sector, industry
+    if sector == "Unknown" or not sector:
+        try:
+            from quant_studio.analytics.v3_portfolio_stress import classify_theme_chain
+
+            chain_id, chain_label = classify_theme_chain(ticker)
+            if chain_id != "OTHER":
+                sector = _THEME_CHAIN_TO_SECTOR.get(chain_id, chain_label)
+                if industry == "Unknown" or not industry:
+                    industry = f"{chain_label} (Fallback)"
+        except Exception:
+            pass
+    return sector or "Unknown", industry or "Unknown"
 
 
 @dataclass

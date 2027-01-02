@@ -105,13 +105,18 @@ def run_macro_hmm_regime() -> str:
                 hmm_info[sym] = {"error": str(exc)}
 
         hmm_avg = (sum(hmm_mults) / len(hmm_mults)) if hmm_mults else regime.position_multiplier
-        final_mult = round(
+        rule_cap = round(max(0.25, min(1.0, regime.position_multiplier * geo.position_haircut)), 2)
+        hmm_blended = round(
             max(0.25, min(1.0, (0.55 * regime.position_multiplier + 0.45 * hmm_avg) * geo.position_haircut)),
             2,
         )
+        # v5.4.2 宏观仓位上限单一事实源（保守取 min）：避免 HMM 乐观时给出高于规则温度计/融合引擎的仓位上限
+        final_mult = min(rule_cap, hmm_blended)
 
         out = {
-            "final_position_cap_pct": int(final_mult * 100),
+            "final_position_cap_pct": int(round(final_mult * 100)),
+            "rule_position_cap_pct": int(round(rule_cap * 100)),
+            "hmm_reference_cap_pct": int(round(hmm_blended * 100)),
             "rule_regime": regime.regime_cn,
             "vix_level": regime.vix_level,
             "hmm": hmm_info,

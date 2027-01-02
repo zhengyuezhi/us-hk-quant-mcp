@@ -72,6 +72,11 @@ class PreTradeRiskGate:
     ) -> tuple[dict[str, float], list[str]]:
         warnings: list[str] = []
         clean: dict[str, float] = {}
+        raw_vals = [max(0.0, float(w)) for w in target_weights_pct.values()]
+        if raw_vals and 0.0 < sum(raw_vals) <= 1.05:
+            warnings.append(
+                "[格式提示] 检测到目标权重之和 <= 1.0（疑似误传小数格式如 0.5/0.5）；本接口使用百分比口径 0~100（如 50.0 表示 50%），请核对！"
+            )
         for raw_tk, w in target_weights_pct.items():
             tk = normalize_ticker(raw_tk)
             val = max(0.0, float(w))
