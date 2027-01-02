@@ -2,11 +2,11 @@ name: Premarket Long/Short & Post-Close Review Feishu Push
 
 on:
   schedule:
-    - cron: "30 0 * * 1-5"   # UTC 00:30 = 北京时间 08:30（港股盘前 Top-10 做多卡 + 做空/对冲卡）
-    - cron: "0 2 * * 1-5"    # UTC 02:00 = 北京时间 10:00（港股开盘 30 分钟后条件确认：仅破位/状态变化推送）
-    - cron: "0 13 * * 1-5"   # UTC 13:00 = 北京时间 21:00（美股盘前 Top-10 做多卡 + 做空/对冲卡）
-    - cron: "0 15 * * 1-5"   # UTC 15:00 = 北京时间 23:00（美股开盘 30 分钟后条件确认：仅破位/状态变化推送）
-    - cron: "30 21 * * 1-5"  # UTC 21:30 = 北京时间 05:30（美股收盘后复盘 + 台账回填卡）
+    - cron: "15 0 * * 1-5"      # UTC 00:15 = 北京时间 08:15（港股盘前提前预热，抵消调度抖动，08:30 前送达）
+    - cron: "0 2 * * 1-5"       # UTC 02:00 = 北京时间 10:00（港股开盘 30 分钟后条件确认）
+    - cron: "45 12,13 * * 1-5"  # 美东夏/冬令时双槽唤醒（脚本按 America/New_York 精确在 08:45 ET = 开盘前 45m 推送）
+    - cron: "0 14,15 * * 1-5"   # 美东夏/冬令时双槽唤醒（脚本按 America/New_York 精确在 10:00 ET = 开盘后 30m 确认）
+    - cron: "30 21 * * 1-5"     # UTC 21:30 = 北京时间 05:30（美股收盘后复盘 + 台账回填卡）
   workflow_dispatch:
     inputs:
       mode:
@@ -38,12 +38,18 @@ jobs:
           CRON="${{ github.event.schedule }}"
           if [ "$MODE" = "CLOSE_REVIEW" ] || [ "$CRON" = "30 21 * * 1-5" ]; then
             python -m quant_studio.jobs.daily_premarket_cockpit --close-review
-          elif [ "$CRON" = "0 2 * * 1-5" ] || [ "$CRON" = "0 15 * * 1-5" ]; then
-            python -m quant_studio.jobs.daily_premarket_cockpit --alerts-only
-          elif [ "$MODE" = "HK" ] || [ "$CRON" = "30 0 * * 1-5" ]; then
-            python -m quant_studio.jobs.daily_premarket_cockpit --session HK
-          elif [ "$MODE" = "US" ] || [ "$CRON" = "0 13 * * 1-5" ]; then
-            python -m quant_studio.jobs.daily_premarket_cockpit --session US
+          elif [ "$CRON" = "0 2 * * 1-5" ]; then
+            python -m quant_studio.jobs.daily_premarket_cockpit --session HK --alerts-only --respect-schedule
+          elif [ "$CRON" = "0 14,15 * * 1-5" ]; then
+            python -m quant_studio.jobs.daily_premarket_cockpit --session US --alerts-only --respect-schedule
+          elif [ "$MODE" = "HK" ] || [ "$CRON" = "15 0 * * 1-5" ]; then
+            FLAG=""
+            [ -n "$CRON" ] && FLAG="--respect-schedule"
+            python -m quant_studio.jobs.daily_premarket_cockpit --session HK $FLAG
+          elif [ "$MODE" = "US" ] || [ "$CRON" = "45 12,13 * * 1-5" ]; then
+            FLAG=""
+            [ -n "$CRON" ] && FLAG="--respect-schedule"
+            python -m quant_studio.jobs.daily_premarket_cockpit --session US $FLAG
           else
             python -m quant_studio.jobs.daily_premarket_cockpit --session ALL
           fi

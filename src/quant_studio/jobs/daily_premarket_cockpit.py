@@ -235,8 +235,9 @@ def build_premarket_cockpit_brief(
     s_recs = ls_res.get("short_recommendations") or []
     blocked_s = ls_res.get("blocked_short_candidates") or []
 
-    # v6.0.0 生成每个市场独立的「做多 Top-10 卡」与「做空 Top-10 & 对冲卡」（每只 1 行紧凑格式，避免单卡塞 20 只变小字墙）
+    # v6.0.1 生成每个市场独立的「做多 Top-10 卡」与「做空 Top-10 & 对冲卡」（无反引号、短标题不换行、冻结用 ⛔、空池必带被拦 Top-3）
     dual_cards: list[dict[str, str]] = []
+    short_ts = datetime.now(tz=CST).strftime("%H:%M BJT")
     for mk_key, mk_cn in [("US", "美股 US"), ("HK", "港股 HK")]:
         mk_d = markets_map.get(mk_key)
         if not mk_d:
@@ -248,34 +249,38 @@ def build_premarket_cockpit_brief(
         s_list = mk_d.get("short_top_n") or []
         blk_list = mk_d.get("blocked_short_candidates") or []
         hp_m = mk_d.get("hedge_plan") or {}
+        is_frz = bool(mg.get("long_frozen"))
+        hdr_line = (
+            f"**{short_ts}** · 压力 **{mg.get('geo_stress_score')}/100 {mg.get('geo_risk_level')}** · "
+            f"{'⛔ 冻结新多' if is_frz else '✅ 做多放行'} · 上限 **{cap_m}%**（扫描 {scanned_m} 只）"
+        )
 
         # 卡 1：做多 Top-10
-        l_lines = [
-            f"**📊 宏观口径（`{now_cst}` · `{MODEL_VERSION}`）**：压力 `{mg.get('geo_stress_score')}/100` (`{mg.get('geo_risk_level')}`) ｜ **{mk_cn} 仓位上限 `{cap_m}%`**（扫描 `{scanned_m}` 只）",
-            "",
-        ]
-        if mg.get("long_frozen"):
-            l_lines.append("⛔ **今日做多新开仓全面冻结**（黑天鹅/高危防护生效，0 只可买，严禁追高，请先看做空/对冲卡保护存量）。")
+        l_lines = [hdr_line, ""]
+        if is_frz:
+            l_lines.append("⛔ **今日做多新开仓全面冻结**（黑天鹅/高危防护生效，0 只可买，严禁追高，请优先查看做空/对冲卡保护存量）。")
         elif not l_list:
             l_lines.append(f"⚪ 今日 {mk_cn} 池（{scanned_m} 只）无达到融合多头硬门槛（≥+20 且无避雷）的标的，宁缺毋滥空仓观望。")
         else:
-            l_lines.append(f"**🟢 {mk_cn} 做多 Top-{len(l_list)}（最多 10 只 · 含排名/止损/失效条件）**")
+            l_lines.append(f"**{mk_cn} 做多 Top-{len(l_list)}（最多 10 只 · 含排名/止损/失效条件）**")
             for x in l_list[:10]:
                 rk = x.get("pool_rank", "")
                 l_lines.append(
-                    f"- **{x['ticker']} {x['name']}**（{rk}）｜ 融合 `{x['fusion_score']:+.1f}` ｜ 上限 `{x['suggested_max_weight_pct']}%` ｜ 止损 `{ccy_s}{x['stop_loss']}` ｜ 目标 `{ccy_s}{x['take_profit']}`"
+                    f"- **{x['ticker']} {x['name']}**（{rk}）｜ 融合 **{x['fusion_score']:+.1f}** ｜ 上限 **{x['suggested_max_weight_pct']}%** ｜ 止损 **{ccy_s}{x['stop_loss']}** ｜ 目标 **{ccy_s}{x['take_profit']}**"
                 )
+        l_lines.append(f"\n*{MODEL_VERSION}*")
         dual_cards.append({
             "market": mk_key,
             "side": "LONG",
-            "title": f"🟢 [{mk_cn}] 盘前做多 Top-10 推荐卡（上限 {cap_m}% · {MODEL_VERSION}）",
-            "template": "red" if mg.get("long_frozen") else "green",
+            "title": f"{'⛔' if is_frz else '🟢'} [{mk_cn}] 盘前做多 Top-10{'（已冻结）' if is_frz else ''}",
+            "template": "red" if is_frz else "green",
             "markdown": "\n".join(l_lines),
         })
 
         # 卡 2：做空 Top-10 + 存量对冲
         s_lines = [
-            f"**📊 宏观口径（`{now_cst}` · `{MODEL_VERSION}`）**：压力 `{mg.get('geo_stress_score')}/100` (`{mg.get('geo_risk_level')}`) ｜ 单票方向性空头上限 `≤{mg.get('base_single_directional_short_cap_pct')}%` ｜ 组合总空头 `≤{mg.get('max_portfolio_short_pct')}%`",
+            f"**{short_ts}** · 压力 **{mg.get('geo_stress_score')}/100 {mg.get('geo_risk_level')}** · "
+            f"单票空头 **≤{mg.get('base_single_directional_short_cap_pct')}%** · 总空头 **≤{mg.get('max_portfolio_short_pct')}%**",
             "",
         ]
         if not s_list:
@@ -283,31 +288,32 @@ def build_premarket_cockpit_brief(
             if blk_list:
                 s_lines.append("\n**🛡️ 防逼空门禁拦截 Top-3（严禁追空）：**")
                 for b in blk_list[:3]:
-                    s_lines.append(f"- `{b['ticker']}` {b['name']}（空头分 `{b['short_score']}`）：{b['block_reasons'][0]}")
+                    s_lines.append(f"- **{b['ticker']} {b['name']}**（空头分 **{b['short_score']}**）：{b['block_reasons'][0]}")
         else:
-            s_lines.append(f"**🔴 {mk_cn} 做空 Top-{len(s_list)}（最多 10 只 · 5 门禁 + 4 因子 ≥60）**")
+            s_lines.append(f"**{mk_cn} 做空 Top-{len(s_list)}（最多 10 只 · 5 门禁 + 4 因子 ≥60）**")
             for x in s_list[:10]:
                 inv0 = (x.get("execution_instruments") or [{}])[0]
                 rk = x.get("pool_rank", "")
                 s_lines.append(
-                    f"- **{x['ticker']} {x['name']}**（{rk}）｜ 空头分 `{x['short_score']}` ｜ 上限 `≤{x['suggested_max_weight_pct']}%` ｜ 上方止损 `{ccy_s}{x['stop_loss_above']}`/MA20失效 ｜ 工具 `{inv0.get('ticker', 'Put')}`"
+                    f"- **{x['ticker']} {x['name']}**（{rk}）｜ 空头分 **{x['short_score']}** ｜ 上限 **≤{x['suggested_max_weight_pct']}%** ｜ 上方止损 **{ccy_s}{x['stop_loss_above']}**/MA20失效 ｜ 工具 **{inv0.get('ticker', 'Put')}**"
                 )
         if hp_m.get("has_holdings"):
             etf_r = hp_m.get("recommended_inverse_etf") or {}
             s_lines.extend([
                 "",
-                f"**🛡️ {mk_cn} 存量对冲方案（市值 `{ccy_s}{hp_m.get('total_mv_local', 0):,.2f}` · Beta `{hp_m.get('portfolio_beta')}`）：**",
-                f"- 反向 ETF **`{etf_r.get('ticker')}`（{etf_r.get('leverage')}x）**：半额 `{ccy_s}{etf_r.get('half_hedge_cash_local', 0):,.2f}`（`{etf_r.get('half_hedge_pct_of_holdings', 0)}%`）｜ 全额 `{ccy_s}{etf_r.get('full_hedge_cash_local', 0):,.2f}`（`{etf_r.get('full_hedge_pct_of_holdings', 0)}%`）",
+                f"**🛡️ {mk_cn} 存量对冲方案（市值 {ccy_s}{hp_m.get('total_mv_local', 0):,.2f} · Beta {hp_m.get('portfolio_beta')}）：**",
+                f"- 反向 ETF **{etf_r.get('ticker')}（{etf_r.get('leverage')}x）**：半额 **{ccy_s}{etf_r.get('half_hedge_cash_local', 0):,.2f}**（{etf_r.get('half_hedge_pct_of_holdings', 0)}%）｜ 全额 **{ccy_s}{etf_r.get('full_hedge_cash_local', 0):,.2f}**（{etf_r.get('full_hedge_pct_of_holdings', 0)}%）",
                 f"- {etf_r.get('decay_warning', '')}",
             ])
         else:
             s_lines.extend(["", f"**🛡️ 存量对冲**：{hp_m.get('message', '当前无该市场存量持仓。')}"])
+        s_lines.append(f"\n*{MODEL_VERSION}*")
 
         dual_cards.append({
             "market": mk_key,
             "side": "SHORT_HEDGE",
-            "title": f"🔴 [{mk_cn}] 盘前做空 Top-10 与存量对冲卡（{MODEL_VERSION}）",
-            "template": "red" if mg.get("long_frozen") else "orange",
+            "title": f"🔴 [{mk_cn}] 盘前做空与存量对冲",
+            "template": "red" if is_frz else "orange",
             "markdown": "\n".join(s_lines),
         })
 
@@ -381,11 +387,35 @@ def main() -> None:
 
     alerts_only = "--alerts-only" in sys.argv
     close_review = "--close-review" in sys.argv
+    respect_schedule = "--respect-schedule" in sys.argv
     session = "ALL"
     if "--session" in sys.argv:
         idx = sys.argv.index("--session")
         if idx + 1 < len(sys.argv):
             session = sys.argv[idx + 1].strip().upper() or "ALL"
+
+    # v6.0.1 休市日历自动静默 + 美东夏/冬令时动态校验（仅在 --respect-schedule 定时任务模式下生效，手动 workflow_dispatch 始终执行）
+    if respect_schedule:
+        from zoneinfo import ZoneInfo
+        from quant_studio.config.market_calendar import MarketCalendar
+
+        now_ny = datetime.now(tz=ZoneInfo("America/New_York"))
+        now_hk = datetime.now(tz=CST)
+        if session == "HK" and not MarketCalendar.is_trading_day(now_hk.date(), "HK"):
+            print(f"HK market holiday ({now_hk.date()}); skipping HK premarket push.")
+            return
+        if session == "US":
+            if not MarketCalendar.is_trading_day(now_ny.date(), "US"):
+                print(f"US market holiday ({now_ny.date()}); skipping US premarket push.")
+                return
+            # 美东开盘 09:30 ET：盘前卡仅在 08:00~09:20 ET 窗口推送；开盘 30m 确认仅在 09:45~10:35 ET 窗口推送
+            et_min = now_ny.hour * 60 + now_ny.minute
+            if (not alerts_only) and not (8 * 60 <= et_min <= 9 * 60 + 20):
+                print(f"Outside US premarket DST window ({now_ny.strftime('%H:%M ET')}); skipping duplicate UTC slot.")
+                return
+            if alerts_only and not (9 * 60 + 45 <= et_min <= 10 * 60 + 35):
+                print(f"Outside US 30m post-open DST window ({now_ny.strftime('%H:%M ET')}); skipping duplicate UTC slot.")
+                return
 
     webhook = os.environ.get("FEISHU_WEBHOOK_URL", "").strip()
     secret = os.environ.get("FEISHU_WEBHOOK_SECRET", "").strip() or None

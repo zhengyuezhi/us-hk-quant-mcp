@@ -352,9 +352,9 @@ class RealtimeBlackSwanAlertEngine:
                 f"**⚡ 什么变了{merged_note}：** {changes[0]}",
                 *[f"- {c}" for c in changes[1:4]],
                 "",
-                f"**📊 当前状态（`{as_of_utc}`）：** `{eff_lvl}` ｜ 综合压力 **`{score}/100`** ｜ 时段 `{session_state}` ｜ 休市未定价事件 `{unpriced}` 类",
-                f"**🛡️ 动作指令：** **综合仓位上限 `{combined_cap_pct}%`**（宏观 `{rule_pct}%` × 地缘 `{haircut_pct}%`）｜ {'⛔ 强制冻结新开仓' if freeze_new else '✅ 允许按上限开仓'} ｜ {'⚠️ 必须执行存量持仓跳空/对冲体检' if audit_req else '存量常规跟踪'}",
-                f"**🕒 下次巡检：** `{next_sec // 60}` 分钟后自动复核（周末/夜间不降频）",
+                f"**📊 当前状态（{as_of_utc}）：** **{eff_lvl}** ｜ 综合压力 **{score}/100** ｜ 时段 {session_state} ｜ 休市未定价事件 **{unpriced}** 类",
+                f"**🛡️ 动作指令：** **综合仓位上限 {combined_cap_pct}%**（宏观 {rule_pct}% × 地缘 {haircut_pct}%）｜ {'⛔ 强制冻结新开仓' if freeze_new else '✅ 允许按上限开仓'} ｜ {'⚠️ 必须执行存量持仓跳空/对冲体检' if audit_req else '存量常规跟踪'}",
+                f"**🕒 下次巡检：** **{next_sec // 60}** 分钟后自动复核（周末/夜间不降频）",
             ]
             if top_alert:
                 lines.extend(["", f"**📢 核心触发事件：** {top_alert}"])

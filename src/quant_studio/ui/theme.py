@@ -490,13 +490,13 @@ def _render_single_market_matrix(rows: list[dict], heading: str | None = None, p
     # v6.0.0 分表后砍掉冗余 Market 列 + 开启横向滚动与 nowrap，彻底解决公司名逐字换行与徽章截断
     html = (
         '<div class="qs-matrix-wrap" style="overflow-x:auto;">'
-        '<table class="qs-matrix-table" style="min-width:560px;width:100%;">'
+        '<table class="qs-matrix-table" style="width:100%;table-layout:auto;">'
         '<thead><tr>'
-        '<th style="white-space:nowrap;">Ticker · 代码</th>'
-        '<th style="white-space:nowrap;">Company · 公司名称</th>'
-        '<th style="white-space:nowrap;">Target Weight · 有效仓位</th>'
+        '<th style="white-space:nowrap;padding:7px 8px;">代码</th>'
+        '<th style="white-space:nowrap;padding:7px 8px;">公司名称</th>'
+        '<th style="white-space:nowrap;padding:7px 8px;">有效仓位</th>'
         f'{extra_th}'
-        '<th style="white-space:nowrap;">Gate / Tier · 门禁分级</th>'
+        '<th style="white-space:nowrap;padding:7px 8px;">门禁分级</th>'
         '</tr></thead>'
         f'<tbody>{"".join(tr_html)}</tbody>'
         '</table>'

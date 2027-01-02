@@ -780,16 +780,16 @@ def run_long_short_recommendation(
             )
 
             if not passed:
-                if sc["short_score"] >= 50.0:
-                    blocked_shorts.append(
-                        {
-                            "ticker": sym,
-                            "name": name,
-                            "short_score": sc["short_score"],
-                            "gate_status": "NO-TRADE",
-                            "block_reasons": block_reasons,
-                        }
-                    )
+                # v6.0.1 记录全部被 5 条硬门禁拦截的标的（按空头分降序取 Top-N），确保飞书空池与 UI 均能透明展示防逼空拦截 Top-3
+                blocked_shorts.append(
+                    {
+                        "ticker": sym,
+                        "name": name,
+                        "short_score": sc["short_score"],
+                        "gate_status": "NO-TRADE",
+                        "block_reasons": block_reasons,
+                    }
+                )
                 continue
 
             # 门禁通过后，必须满足：独立 4 因子总分 >= 60 且 趋势破位 >= 15
@@ -861,6 +861,7 @@ def run_long_short_recommendation(
 
     long_candidates.sort(key=lambda x: float(x.get("fusion_score") or 0.0), reverse=True)
     short_candidates.sort(key=lambda x: float(x.get("short_score") or 0.0), reverse=True)
+    blocked_shorts.sort(key=lambda x: float(x.get("short_score") or 0.0), reverse=True)
 
     # 3) 分市场 HMM 状态与独立仓位上限（SPY vs HSI 状态背离时两市场上限自动拉开差距）
     spy_hmm_mult, hsi_hmm_mult = 1.0, 1.0
