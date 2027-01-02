@@ -463,22 +463,50 @@ class RealtimeBlackSwanAlertEngine:
                 f"**🛡️ 当前定量风控基线：** {quant_status}",
             ]
 
-            pushed_ok = True
-            resp: Any = {"dry_run": True}
-            if not dry_run:
-                webhook = os.getenv("FEISHU_WEBHOOK_URL", "").strip()
-                secret = os.getenv("FEISHU_WEBHOOK_SECRET", "").strip()
-                if not webhook:
-                    pushed_ok = False
-                    resp = {"error": "FEISHU_WEBHOOK_URL not configured in Render environment"}
-                else:
-                    resp = send_feishu_card(
-                        title=f"📡 [Muse 突发首报] {cat} · {sev}",
-                        markdown_body="\n".join(lines),
-                        template=template,
-                        secret=secret,
-                    )
-                    pushed_ok = bool(resp)
+            if dry_run:
+                # 演练模式：记录去重指纹验证去重逻辑，但不消耗真实 1h/24h 推送令牌、明确返回 pushed=False + DRY_RUN_OK
+                self.state.seen_fingerprints[fp] = ts + self.dedupe_ttl_sec
+                self._write_audit(
+                    {
+                        "ts_utc": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(),
+                        "channel": "muse_first_report",
+                        "dry_run": True,
+                        "fingerprint": fp,
+                        "category": cat,
+                        "severity": sev,
+                        "relation": rel,
+                        "headline": hl,
+                        "source_url": url,
+                        "quant_stress_score": st.stress_score,
+                        "pushed": False,
+                        "reason": "DRY_RUN_OK",
+                    }
+                )
+                return {
+                    "pushed": False,
+                    "dry_run": True,
+                    "reason": "DRY_RUN_OK",
+                    "fingerprint": fp,
+                    "quant_baseline": {
+                        "effective_level": st.effective_level,
+                        "stress_score": st.stress_score,
+                        "freeze_new_entries": st.freeze_new_entries,
+                    },
+                }
+
+            webhook = os.getenv("FEISHU_WEBHOOK_URL", "").strip()
+            secret = os.getenv("FEISHU_WEBHOOK_SECRET", "").strip()
+            if not webhook:
+                pushed_ok = False
+                resp = {"error": "FEISHU_WEBHOOK_URL not configured in Render environment"}
+            else:
+                resp = send_feishu_card(
+                    title=f"📡 [Muse 突发首报] {cat} · {sev}",
+                    markdown_body="\n".join(lines),
+                    template=template,
+                    secret=secret,
+                )
+                pushed_ok = bool(resp)
 
             if pushed_ok:
                 self._record_push(ts, channel="muse_first_report", fingerprint=fp)
@@ -487,6 +515,7 @@ class RealtimeBlackSwanAlertEngine:
                 {
                     "ts_utc": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(),
                     "channel": "muse_first_report",
+                    "dry_run": False,
                     "fingerprint": fp,
                     "category": cat,
                     "severity": sev,
@@ -499,6 +528,7 @@ class RealtimeBlackSwanAlertEngine:
             )
             return {
                 "pushed": pushed_ok,
+                "dry_run": False,
                 "reason": "SENT" if pushed_ok else str(resp),
                 "fingerprint": fp,
                 "quant_baseline": {
@@ -532,7 +562,8 @@ class RealtimeBlackSwanAlertEngine:
             }
 
     def run_once(self) -> dict[str, Any]:
-        rep = fetch_geopolitical_report(force_refresh=True, include_fred=False)
+        # 与全站工具共享同一份含 FRED EPU 的单一事实源快照（强制刷新后同步更新全局快照）
+        rep = fetch_geopolitical_report(force_refresh=True, include_fred=True)
         return self.evaluate_snapshot(rep, dry_run=False)
 
     def start_background_patrol(self) -> None:

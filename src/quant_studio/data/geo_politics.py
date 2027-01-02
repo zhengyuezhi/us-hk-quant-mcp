@@ -410,26 +410,29 @@ def _compute_institutional_stress(
     return score, risk_level, haircut, summary, freeze_new_entries, existing_audit_req, unpriced_events_count
 
 
+_GEO_SNAPSHOT_LOCK_TS: float = 0.0
+_GEO_SNAPSHOT_CACHE: GeoPoliticalReport | None = None
+_GEO_SNAPSHOT_TTL_SEC = 120.0
+_FRED_EPU_DAY_CACHE: dict[str, tuple[float | None, float | None, float | None]] = {}
+
+
 def fetch_geopolitical_report(*, force_refresh: bool = False, include_fred: bool = True) -> GeoPoliticalReport:
     """
-    v5.5.0 统一单一数据路径（MCP、飞书告警、Streamlit UI 共用同一份全量输入）：
-    1) 金十快讯 + 新浪 7×24 快讯
-    2) Google News 5 条英文专线（含专门的中东/伊朗/战争/霍尔木兹海峡/能源冲击专线）
-    3) 跨资产波动率标准化 Z-Score 共振（黄金/布伦特原油/纳指/恒指/离岸人民币/DXY）+ VIX 新鲜度检验 + BTC 24/7 周末代理 + HYG/LQD 信用利差 + 10Y 美债
-    4) FRED EPU 政策不确定性（include_fred=True 时补充）
+    v5.7.1 进程内单一事实源快照（TTL 120 秒）：
+    - run_macro_hmm_regime、recommend_long_short、FusionSignalEngine、常驻巡检线程与飞书首报
+      共用同一份带时间戳的 GeoPoliticalReport，彻底消灭 62 vs 63 vs 73 三口径分叉；
+    - FRED EPU 按交易日缓存（绝不阻塞实时巡检），无论 include_fred True/False 基准分完全一致。
     """
-    if not include_fred:
-        return _build_geopolitical_report(include_fred=False, force_refresh=force_refresh)
-    now_bucket = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d-%H")
+    global _GEO_SNAPSHOT_LOCK_TS, _GEO_SNAPSHOT_CACHE
+    now = time.time()
+    if (not force_refresh) and _GEO_SNAPSHOT_CACHE is not None and (now - _GEO_SNAPSHOT_LOCK_TS) < _GEO_SNAPSHOT_TTL_SEC:
+        return _GEO_SNAPSHOT_CACHE
     if force_refresh:
-        _fetch_geo_cached.cache_clear()
         _RSS_CACHE.clear()
-    return _fetch_geo_cached(now_bucket)
-
-
-@lru_cache(maxsize=8)
-def _fetch_geo_cached(hour_key: str) -> GeoPoliticalReport:
-    return _build_geopolitical_report(include_fred=True, force_refresh=False)
+    rep = _build_geopolitical_report(include_fred=True, force_refresh=force_refresh)
+    _GEO_SNAPSHOT_CACHE = rep
+    _GEO_SNAPSHOT_LOCK_TS = now
+    return rep
 
 
 def _build_geopolitical_report(*, include_fred: bool = True, force_refresh: bool = False) -> GeoPoliticalReport:
@@ -443,20 +446,26 @@ def _build_geopolitical_report(*, include_fred: bool = True, force_refresh: bool
     raw_news: list[dict[str, str]] = []
 
     if include_fred:
-        try:
-            s_us = _fetch_fred_series("USEPUINDXD")
-            if not s_us.empty:
-                us_epu = round(float(s_us.iloc[-1]), 1)
-                us_avg30 = round(float(s_us.tail(30).mean()), 1)
+        if day_key in _FRED_EPU_DAY_CACHE:
+            us_epu, us_avg30, cn_epu = _FRED_EPU_DAY_CACHE[day_key]
+            if us_epu is not None:
                 sources.append("FRED_EPU")
-        except Exception as exc:
-            logger.debug("FRED USEPUINDXD unavailable: %s", exc)
-        try:
-            s_cn = _fetch_fred_series("CHNMAINLANDEPU")
-            if not s_cn.empty:
-                cn_epu = round(float(s_cn.iloc[-1]), 1)
-        except Exception as exc:
-            logger.debug("FRED CHNMAINLANDEPU unavailable: %s", exc)
+        else:
+            try:
+                s_us = _fetch_fred_series("USEPUINDXD")
+                if not s_us.empty:
+                    us_epu = round(float(s_us.iloc[-1]), 1)
+                    us_avg30 = round(float(s_us.tail(30).mean()), 1)
+                    sources.append("FRED_EPU")
+            except Exception as exc:
+                logger.debug("FRED USEPUINDXD unavailable: %s", exc)
+            try:
+                s_cn = _fetch_fred_series("CHNMAINLANDEPU")
+                if not s_cn.empty:
+                    cn_epu = round(float(s_cn.iloc[-1]), 1)
+            except Exception as exc:
+                logger.debug("FRED CHNMAINLANDEPU unavailable: %s", exc)
+            _FRED_EPU_DAY_CACHE[day_key] = (us_epu, us_avg30, cn_epu)
 
     # 1. 中文双活实时快讯（金十 + 新浪 7×24）
     try:

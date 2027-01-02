@@ -328,7 +328,7 @@ def test_realtime_black_swan_alert_state_machine_and_4_locks(tmp_path):
         source_url="https://www.reuters.com/world/middle-east/hormuz-test",
         event_cluster_id="hormuz_escort_01", now=t0 + 310, dry_run=True,
     )
-    assert ok_muse["pushed"] is True
+    assert ok_muse["pushed"] is False and ok_muse["dry_run"] is True and ok_muse["reason"] == "DRY_RUN_OK"
     dup_muse = eng.push_muse_first_report(
         event_category="ENERGY_STRAIT_SHOCK", severity="CRITICAL", relation="NEW_EVENT",
         headline="Official confirmation: Hormuz commercial vessel escort suspended",

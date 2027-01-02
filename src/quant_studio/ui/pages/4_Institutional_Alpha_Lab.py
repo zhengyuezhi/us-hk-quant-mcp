@@ -790,8 +790,8 @@ with tab_ls:
             etf_rec = hp.get("recommended_inverse_etf") or {}
             hk3.metric(
                 f"推荐反向 ETF ({etf_rec.get('ticker', '')})",
-                f"${etf_rec.get('suggested_cash_usd', 0):,.2f}",
-                f"杠杆 {etf_rec.get('leverage')}x · 压净Beta→{hp['target_net_beta']}",
+                f"半额 ${etf_rec.get('half_hedge_cash_usd', 0):,.2f} / 全额 ${etf_rec.get('full_hedge_cash_usd', etf_rec.get('suggested_cash_usd', 0)):,.2f}",
+                f"杠杆 {etf_rec.get('leverage')}x · 占持仓 {etf_rec.get('half_hedge_pct_of_holdings', 0)}% / {etf_rec.get('full_hedge_pct_of_holdings', 0)}%",
             )
             put_rec = hp.get("recommended_put_option") or {}
             hk4.metric(

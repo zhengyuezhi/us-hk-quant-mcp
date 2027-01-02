@@ -427,6 +427,10 @@ def compute_portfolio_hedge_plan(
             "name": etf["name"],
             "leverage": etf["leverage"],
             "suggested_cash_usd": etf_cash_usd,
+            "full_hedge_cash_usd": etf_cash_usd,
+            "half_hedge_cash_usd": round(etf_cash_usd * 0.5, 2),
+            "full_hedge_pct_of_holdings": round((etf_cash_usd / max(total_mv_usd, 1e-6)) * 100.0, 1),
+            "half_hedge_pct_of_holdings": round((etf_cash_usd * 0.5 / max(total_mv_usd, 1e-6)) * 100.0, 1),
             "decay_warning": etf["decay_warning"],
         },
         "recommended_put_option": {
