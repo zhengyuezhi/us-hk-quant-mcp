@@ -272,7 +272,9 @@ class FusionSignalEngine:
             if not fc_enabled:
                 raw_weights["5日概率漂移"] = 0.0
             elif rel_w > 0.05 and brier_val < brier_cutoff:
-                raw_weights["5日概率漂移"] = w_fc_base * rel_w
+                # P1: 平滑 Brier 衰减（0.20 以下满权，0.20~0.25 线性衰减至 0，消除 0.25 悬崖开关抖动）
+                brier_smooth = max(0.0, min(1.0, (brier_cutoff - brier_val) / 0.05))
+                raw_weights["5日概率漂移"] = w_fc_base * rel_w * brier_smooth
             else:
                 raw_weights["5日概率漂移"] = 0.0
                 flags.append(f"5日模型样本外校准偏弱 (Brier={brier_val:.3f} ≥ {brier_cutoff:.3f})，已自动降权至 0")

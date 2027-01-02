@@ -77,6 +77,14 @@ class MarketRegimeAnalyzer:
 
         macro = fetch_fred_macro()
 
+        # P1: VIX 22~28 区间线性平滑插值（1.0 -> 0.5），消除单点阈值跳变
+        vix_mult = 1.0
+        if vix_val is not None:
+            if vix_val >= 28.0:
+                vix_mult = 0.5
+            elif vix_val > 22.0:
+                vix_mult = round(1.0 - 0.5 * ((vix_val - 22.0) / 6.0), 2)
+
         if (vix_val is not None and vix_val >= 28) or macro.stress_level == "HIGH":
             regime, regime_cn, mult = "RISK_OFF", "高波动/流动性防御模式", 0.5
             summary = f"VIX={vix_val}，宏观流动性承压（{macro.summary}），建议将单票与总仓位折半。"
@@ -91,8 +99,9 @@ class MarketRegimeAnalyzer:
                 regime, regime_cn, mult = "RISK_ON", "多头进攻模式", 1.0
                 summary = f"核心宽基指数站稳年线且 VIX/利率处于安全区，可按正常风控预算执行趋势策略。"
         else:
-            regime, regime_cn, mult = "NEUTRAL", "分化震荡模式", 0.7
-            summary = f"市场结构分化或波动率抬升（{macro.summary}），建议单票仓位上限打 7 折。"
+            mult = round(min(0.85, max(0.5, min(0.75, vix_mult) if vix_val is not None and vix_val > 22.0 else 0.7)), 2)
+            regime, regime_cn = "NEUTRAL", "分化震荡模式"
+            summary = f"市场结构分化或波动率抬升（VIX={vix_val}，{macro.summary}），建议单票仓位上限折算至 {int(mult * 100)}%。"
 
         return MarketRegimeReport(
             regime=regime,
