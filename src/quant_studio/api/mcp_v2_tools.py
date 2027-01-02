@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import math
@@ -5,6 +6,8 @@ import time
 
 _FUSION_CACHE: dict[tuple[str, str, float, str], tuple[float, dict]] = {}
 _FUSION_CACHE_TTL_SEC = 900.0  # 15 分钟确定性缓存（按 UTC 日期+收盘时段分桶，收盘后自动失效防旧缓存当实时）
+_MACRO_REGIME_CACHE: tuple[float, str] | None = None
+_MACRO_REGIME_CACHE_TTL_SEC = 180.0  # 3 分钟进程级宏观/HMM 缓存，避免 Render 单核反复重算 3y 扩展窗口 HMM 导致 100s 超时
 
 from quant_studio import MODEL_VERSION
 from quant_studio.analytics.fusion_engine import FusionSignalEngine
@@ -87,23 +90,37 @@ def run_fusion_diagnose(ticker: str, intraday_interval: str = "1h", base_cap_pct
 
 def run_macro_hmm_regime() -> str:
     """融合规则温度计、无前视扩展窗口 HMM (SPY/HSI)、FRED 美债利率与 EPU 政治面。"""
+    global _MACRO_REGIME_CACHE
+    now_mono = time.monotonic()
+    if _MACRO_REGIME_CACHE is not None and (now_mono - _MACRO_REGIME_CACHE[0]) <= _MACRO_REGIME_CACHE_TTL_SEC:
+        return _MACRO_REGIME_CACHE[1]
+
     try:
-        regime = MarketRegimeAnalyzer().evaluate()
-        geo = fetch_geopolitical_report()
-        hmm_info = {}
-        hmm_mults = []
-        engine = GaussianHMMRegime()
-        for sym in ("SPY", "^HSI"):
-            try:
-                res = engine.fit_predict(sym, period="3y", causal_mode="expanding")
-                hmm_mults.append(res.position_multiplier)
-                hmm_info[sym] = {
-                    "state": res.current_state,
-                    "probs": res.probs,
-                    "position_multiplier": res.position_multiplier,
-                }
-            except Exception as exc:
-                hmm_info[sym] = {"error": str(exc)}
+        def _fit_hmm(sym: str):
+            res = GaussianHMMRegime().fit_predict(sym, period="3y", causal_mode="expanding")
+            return sym, {
+                "state": res.current_state,
+                "probs": res.probs,
+                "position_multiplier": res.position_multiplier,
+            }, res.position_multiplier
+
+        # 3 路并发：规则温度计 + SPY HMM + HSI HMM，叠加地缘 120s SSoT 快照，显著降低 Render 单核冷调用耗时
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_reg = pool.submit(MarketRegimeAnalyzer().evaluate)
+            f_geo = pool.submit(fetch_geopolitical_report)
+            f_hmm = {sym: pool.submit(_fit_hmm, sym) for sym in ("SPY", "^HSI")}
+
+            regime = f_reg.result()
+            geo = f_geo.result()
+            hmm_info = {}
+            hmm_mults = []
+            for sym, fut in f_hmm.items():
+                try:
+                    _, info, mult = fut.result()
+                    hmm_info[sym] = info
+                    hmm_mults.append(mult)
+                except Exception as exc:
+                    hmm_info[sym] = {"error": str(exc)}
 
         hmm_avg = (sum(hmm_mults) / len(hmm_mults)) if hmm_mults else regime.position_multiplier
         rule_cap = round(max(0.25, min(1.0, regime.position_multiplier * geo.position_haircut)), 2)
@@ -139,7 +156,9 @@ def run_macro_hmm_regime() -> str:
             },
             "summary": regime.summary,
         }
-        return _to_json(out)
+        payload = _to_json(out)
+        _MACRO_REGIME_CACHE = (time.monotonic(), payload)
+        return payload
     except Exception as exc:
         return _to_json({"error": f"宏观与 HMM 评估失败: {exc}"})
 
