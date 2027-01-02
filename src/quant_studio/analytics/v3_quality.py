@@ -142,22 +142,34 @@ def evaluate_data_quality(
     if len(miss) >= 3:
         b_reasons.append(f"存在 {len(miss)} 项非关键字段缺失 ({', '.join(miss[:4])})")
 
-    # 综合定级
-    if c_reasons:
+    # 综合定级（Scheme B+：拆分 DATA_C 数据缺陷 vs SIGNAL_CONFLICT_HIGH 信号方向冲突，不混淆数据管道归因）
+    data_c_reasons = [r for r in c_reasons if ("分歧度" not in r and "方向打架" not in r)]
+    signal_c_reasons = [r for r in c_reasons if ("分歧度" in r or "方向打架" in r)]
+    if data_c_reasons:
         grade = "C"
-        grade_label = "🔴 C 级（只观察 / NO-TRADE）"
+        gate_category = "DATA_C"
+        grade_label = "🔴 数据可信度 C 级（NO-TRADE · 数据/事件红线）"
         mult = 0.0
         executable = False
-        summary_reason = c_reasons[0]
+        summary_reason = data_c_reasons[0]
+    elif signal_c_reasons:
+        grade = "C"
+        gate_category = "SIGNAL_CONFLICT_HIGH"
+        grade_label = "🟠 信号方向分歧拦截（SIGNAL_CONFLICT_HIGH · 数据正常但多空打架）"
+        mult = 0.0
+        executable = False
+        summary_reason = signal_c_reasons[0]
     elif b_reasons:
         grade = "B"
+        gate_category = "B_DISCOUNT"
         grade_label = "🟡 B 级（打折执行 · 仓位减半）"
         mult = 0.5
         executable = True
         summary_reason = b_reasons[0]
     else:
         grade = "A"
-        grade_label = "🟢 A 级（数据完备 · 可正常执行）"
+        gate_category = "OK"
+        grade_label = "🟢 A 级（数据完备 · 方向一致可执行）"
         mult = 1.0
         executable = True
         summary_reason = "价格、模型方向、覆盖率与事件日历校验全部通过"
@@ -178,6 +190,7 @@ def evaluate_data_quality(
         "ticker": sym,
         "name": cn_name,
         "grade": grade,
+        "gate_category": gate_category,
         "grade_label": grade_label,
         "position_multiplier": mult,
         "executable": executable and (direction_override_note is None),

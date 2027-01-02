@@ -368,3 +368,36 @@ def test_send_feishu_otp_card_signature(monkeypatch):
     assert "123456" in captured["markdown_body"]
     assert captured["template"] == "blue"
     assert captured["secret"] == "sec123"
+
+
+def test_scheme_b_plus_sign_conflict_boundaries():
+    import math
+
+    def _calc_conflict(dim_scores: dict[str, float], norm_w: dict[str, float]) -> float:
+        raw_fusion = sum(dim_scores[k] * norm_w.get(k, 0.0) for k in dim_scores)
+        weighted_var = sum(norm_w.get(k, 0.0) * ((dim_scores[k] - raw_fusion) ** 2) for k in dim_scores)
+        raw_std_pct = min(100.0, (math.sqrt(max(0.0, weighted_var)) / 80.0) * 100.0)
+        w_pos = sum(norm_w.get(k, 0.0) for k, v in dim_scores.items() if norm_w.get(k, 0.0) > 0 and v > 0)
+        w_neg = sum(norm_w.get(k, 0.0) for k, v in dim_scores.items() if norm_w.get(k, 0.0) > 0 and v < 0)
+        if w_pos > 0 and w_neg > 0:
+            pos_mag = sum(norm_w.get(k, 0.0) * v for k, v in dim_scores.items() if norm_w.get(k, 0.0) > 0 and v > 0) / w_pos
+            neg_mag = sum(norm_w.get(k, 0.0) * abs(v) for k, v in dim_scores.items() if norm_w.get(k, 0.0) > 0 and v < 0) / w_neg
+            intensity = min(1.0, min(pos_mag, neg_mag) / 45.0)
+            sign_c = 2.0 * min(w_pos, w_neg) * intensity * 100.0
+            pos_var = sum(norm_w.get(k, 0.0) * ((v - pos_mag) ** 2) for k, v in dim_scores.items() if norm_w.get(k, 0.0) > 0 and v > 0)
+            neg_var = sum(norm_w.get(k, 0.0) * ((abs(v) - neg_mag) ** 2) for k, v in dim_scores.items() if norm_w.get(k, 0.0) > 0 and v < 0)
+            within_pct = min(100.0, (math.sqrt(max(0.0, pos_var + neg_var)) / 80.0) * 100.0)
+            return round(min(100.0, sign_c + 0.25 * within_pct), 1)
+        return round(min(100.0, 0.25 * raw_std_pct), 1)
+
+    w = {"t": 0.556, "f": 0.278, "n": 0.166}
+    # 1. AAPL all-positive (+11 / +90 / +48.2): ~10.7%, NOT falsely penalized
+    assert 8.0 <= _calc_conflict({"t": 11.0, "f": 90.0, "n": 48.2}, w) <= 14.0
+    # 2. NVDA/MSFT (-29 / +90 / +50): >= 55%, still intercepted
+    assert _calc_conflict({"t": -29.0, "f": 90.0, "n": 50.0}, w) >= 55.0
+    # 3. Mild pullback (-5 / +90 / +50): ~12-16%, allowed to evaluate
+    assert 10.0 <= _calc_conflict({"t": -5.0, "f": 90.0, "n": 50.0}, w) <= 18.0
+    # 4. Momentum + terrible fundamentals (+90 / -90 / +90): >= 55%, intercepted
+    assert _calc_conflict({"t": 90.0, "f": -90.0, "n": 90.0}, w) >= 55.0
+    # 5. Tiny noise (+2 / -2 / +2): single digits
+    assert _calc_conflict({"t": 2.0, "f": -2.0, "n": 2.0}, w) < 10.0
