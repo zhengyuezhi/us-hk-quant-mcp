@@ -1,5 +1,7 @@
 {
-  "sent_ts": 1798843522.326242,
-  "signature": "f133f8ed45527bc4",
-  "stress_score": 70
+  "sent_ts": 1798879229.0428946,
+  "signature": "b789811a9fb2728f",
+  "stress_score": 62,
+  "risk_level": "ELEVATED",
+  "freeze_new_entries": true
 }
