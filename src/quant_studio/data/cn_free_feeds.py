@@ -599,7 +599,7 @@ def fetch_cross_asset_pulse(timeout: int = 4, force_refresh: bool = False) -> di
     if not force_refresh and (now - float(_CROSS_ASSET_CACHE["ts"])) < _SINA_LIVE_TTL_SEC and _CROSS_ASSET_CACHE["data"]:
         return dict(_CROSS_ASSET_CACHE["data"])
 
-    url = "https://hq.sinajs.cn/list=fx_susdcnh,DINIW,hf_NQ,hf_ES,hf_HSI,hf_CHA50CFD,hf_GC,hf_CL"
+    url = "https://hq.sinajs.cn/list=fx_susdcnh,DINIW,hf_NQ,hf_ES,hf_HSI,hf_CHA50CFD,hf_GC,hf_CL,hf_OIL"
     headers = {"Referer": "https://finance.sina.com.cn"}
     items: dict[str, dict[str, Any]] = {}
 
@@ -628,7 +628,8 @@ def fetch_cross_asset_pulse(timeout: int = 4, force_refresh: bool = False) -> di
                         "hf_HSI": "恒指期货",
                         "hf_CHA50CFD": "富时A50期指",
                         "hf_GC": "纽约黄金",
-                        "hf_CL": "纽约原油",
+                        "hf_CL": "WTI原油",
+                        "hf_OIL": "布伦特原油",
                     }
                     items[code] = {"name": name_map.get(code, code), "price": round(px, 2), "chg_pct": chg, "time": parts[6]}
             if items:
@@ -641,38 +642,51 @@ def fetch_cross_asset_pulse(timeout: int = 4, force_refresh: bool = False) -> di
     if not items and _CROSS_ASSET_CACHE["data"]:
         return dict(_CROSS_ASSET_CACHE["data"])
 
-    # 跨资产共振风控判断（用真金白银价格验证新闻真伪）
+    # v5.5.0 波动率标准化跨资产风险厌恶 Z-Score 共振（消除绝对百分比阈值与 NQ 重复计分）
     alerts: list[str] = []
-    risk_boost = 0
     gc_chg = float((items.get("hf_GC") or {}).get("chg_pct", 0.0))
     cl_chg = float((items.get("hf_CL") or {}).get("chg_pct", 0.0))
+    brent_chg = float((items.get("hf_OIL") or {}).get("chg_pct", cl_chg))
+    oil_chg = brent_chg if "hf_OIL" in items else cl_chg
     nq_chg = float((items.get("hf_NQ") or {}).get("chg_pct", 0.0))
     hsi_chg = float((items.get("hf_HSI") or {}).get("chg_pct", 0.0))
     cnh_chg = float((items.get("fx_susdcnh") or {}).get("chg_pct", 0.0))
     dxy_chg = float((items.get("DINIW") or {}).get("chg_pct", 0.0))
 
-    if gc_chg >= 1.5 and nq_chg <= -1.0:
+    # 各资产 60 日基准日波动率参考标尺（风险厌恶方向取正）
+    z_map = {
+        "gold": max(0.0, gc_chg / 1.0),
+        "oil": max(0.0, oil_chg / 2.2),
+        "nq_drop": max(0.0, -nq_chg / 1.3),
+        "fx_tight": max(0.0, max(cnh_chg / 0.35, dxy_chg / 0.45)),
+    }
+    active_risk_off_dims = sum(1 for z in z_map.values() if z >= 1.1)
+    # 方向一致性投影：单资产异动降权，多资产同向风险厌恶共振放大，且每个资产只计分一次
+    raw_z_sum = sum(min(3.5, z) for z in z_map.values() if z >= 0.8)
+    coherence = 1.25 if active_risk_off_dims >= 3 else (1.0 if active_risk_off_dims >= 2 else 0.55)
+    risk_boost = int(round(min(38.0, raw_z_sum * 5.2 * coherence)))
+
+    if z_map["gold"] >= 1.3 and z_map["nq_drop"] >= 0.8:
         alerts.append(f"🚨 避险黑天鹅共振：纽约黄金急涨 {gc_chg:+.2f}% 且纳指期货下挫 {nq_chg:+.2f}%，市场正在真金白银定价风险事件！")
-        risk_boost += 22
-    if cl_chg >= 3.0:
-        alerts.append(f"⚠️ 通胀/地缘能源冲击：纽约原油飙升 {cl_chg:+.2f}%，警惕通胀预期抬头压制美股科技估值。")
-        risk_boost += 10
+    if oil_chg >= 2.8:
+        oil_lbl = "布伦特原油" if "hf_OIL" in items else "纽约原油"
+        alerts.append(f"⚠️ 通胀/地缘能源冲击：{oil_lbl}飙升 {oil_chg:+.2f}%，警惕中东能源供给与通胀预期抬头。")
     if abs(nq_chg) >= 1.2:
         direction = "大幅高开预期" if nq_chg > 0 else "显著低开承压"
         alerts.append(f"美股盘前先导：纳指期货 {nq_chg:+.2f}%（{direction}）。")
-        if nq_chg <= -1.5:
-            risk_boost += 10
     if abs(hsi_chg) >= 1.2:
         direction = "偏强" if hsi_chg > 0 else "偏弱承压"
         alerts.append(f"港股期指先导：恒指期货 {hsi_chg:+.2f}%（次日港股开盘{direction}）。")
-    if cnh_chg >= 0.45 or dxy_chg >= 0.60:
+    if z_map["fx_tight"] >= 1.25:
         alerts.append(f"⚠️ 汇率流动性收紧：离岸人民币 {cnh_chg:+.2f}% / 美元指数 {dxy_chg:+.2f}%，港股与中概外资易承压。")
-        risk_boost += 8
 
     res = {
         "items": items,
         "resonance_alerts": alerts,
         "risk_boost": risk_boost,
+        "z_scores": {k: round(v, 2) for k, v in z_map.items()},
+        "active_risk_off_dims": active_risk_off_dims,
+        "brent_chg_pct": round(oil_chg, 2),
     }
     if items:
         _CROSS_ASSET_CACHE["ts"] = now
@@ -729,6 +743,7 @@ def fetch_live_vix_analysis(force_refresh: bool = False) -> dict[str, Any] | Non
             "zone": zone,
             "level": level,
             "advice": advice,
+            "as_of_ts": float(hist.index[-1].timestamp()) if len(hist) > 0 else now,
         }
         _VIX_CACHE["ts"] = now
         _VIX_CACHE["data"] = res
@@ -736,3 +751,80 @@ def fetch_live_vix_analysis(force_refresh: bool = False) -> dict[str, Any] | Non
     except Exception as exc:
         logger.debug("Live VIX fetch failed: %s", exc)
         return dict(_VIX_CACHE["data"]) if _VIX_CACHE["data"] else None
+
+
+_PROXY_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_PROXY_TTL_SEC = 180.0
+
+
+def fetch_weekend_and_credit_proxies(timeout: int = 4, force_refresh: bool = False) -> dict[str, Any]:
+    """
+    v5.5.0 补齐周末 24/7 风险代理（BTC）与机构领先指标（HYG/LQD 信用利差、10Y 美债收益率日内变化）。
+    """
+    now = time.time()
+    if not force_refresh and (now - float(_PROXY_CACHE["ts"])) < _PROXY_TTL_SEC and _PROXY_CACHE["data"]:
+        return dict(_PROXY_CACHE["data"])
+
+    out: dict[str, Any] = {
+        "btc_24h_chg_pct": None,
+        "btc_price": None,
+        "hyg_lqd_chg_pct": None,
+        "us10y_chg_bps": None,
+        "risk_boost": 0,
+        "alerts": [],
+    }
+
+    # 1. BTC 24/7 风险偏好代理（优先 Binance 公共行情，失败回退 Yahoo BTC-USD）
+    try:
+        raw = _http_get_bytes("https://api.binance.com/api/v3/ticker/24hr?symbol=BTCUSDT", timeout=timeout)
+        d = json.loads(raw.decode("utf-8", errors="ignore"))
+        if d.get("priceChangePercent") is not None:
+            out["btc_24h_chg_pct"] = round(float(d["priceChangePercent"]), 2)
+            out["btc_price"] = round(float(d.get("lastPrice") or 0.0), 1)
+    except Exception:
+        try:
+            import yfinance as yf
+
+            bh = yf.Ticker("BTC-USD").history(period="3d")
+            if bh is not None and len(bh) >= 2:
+                c1, c0 = float(bh["Close"].iloc[-1]), float(bh["Close"].iloc[-2])
+                if c0 > 0:
+                    out["btc_24h_chg_pct"] = round((c1 / c0 - 1.0) * 100.0, 2)
+                    out["btc_price"] = round(c1, 1)
+        except Exception:
+            pass
+
+    # 2. HYG/LQD 信用利差比值 & ^TNX 10Y 美债收益率（bps 变动）
+    try:
+        import yfinance as yf
+
+        hyg = yf.Ticker("HYG").history(period="5d")
+        lqd = yf.Ticker("LQD").history(period="5d")
+        if hyg is not None and lqd is not None and len(hyg) >= 2 and len(lqd) >= 2:
+            r1 = float(hyg["Close"].iloc[-1]) / max(float(lqd["Close"].iloc[-1]), 1e-6)
+            r0 = float(hyg["Close"].iloc[-2]) / max(float(lqd["Close"].iloc[-2]), 1e-6)
+            if r0 > 0:
+                out["hyg_lqd_chg_pct"] = round((r1 / r0 - 1.0) * 100.0, 2)
+        tnx = yf.Ticker("^TNX").history(period="5d")
+        if tnx is not None and len(tnx) >= 2:
+            # ^TNX 报价为百分比（如 4.35），×100 为 bps
+            y1, y0 = float(tnx["Close"].iloc[-1]), float(tnx["Close"].iloc[-2])
+            out["us10y_chg_bps"] = round((y1 - y0) * 100.0, 1)
+    except Exception:
+        pass
+
+    boost = 0
+    if out["btc_24h_chg_pct"] is not None and out["btc_24h_chg_pct"] <= -4.0:
+        boost += 12 if out["btc_24h_chg_pct"] <= -6.0 else 7
+        out["alerts"].append(f"⚠️ 24/7 风险代理异动：BTC 24h 下挫 {out['btc_24h_chg_pct']:+.2f}%（休市期市场风险偏好骤降）")
+    if out["hyg_lqd_chg_pct"] is not None and out["hyg_lqd_chg_pct"] <= -0.60:
+        boost += 8
+        out["alerts"].append(f"⚠️ 信用利差走阔：HYG/LQD 比值单日下行 {out['hyg_lqd_chg_pct']:+.2f}%，高收益债避险承压")
+    if out["us10y_chg_bps"] is not None and abs(out["us10y_chg_bps"]) >= 12.0:
+        boost += 6
+        out["alerts"].append(f"⚠️ 美债 10Y 收益率剧烈波动：{out['us10y_chg_bps']:+.1f} bps")
+    out["risk_boost"] = boost
+
+    _PROXY_CACHE["ts"] = now
+    _PROXY_CACHE["data"] = out
+    return dict(out)

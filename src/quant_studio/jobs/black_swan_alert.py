@@ -13,18 +13,28 @@ from quant_studio.data.geo_politics import fetch_geopolitical_report
 from quant_studio.data.snapshot_loader import load_json_snapshot
 from quant_studio.notify.feishu import send_feishu_card
 
-_TIER0_BREAKING_KW = ("非农", "利率决议", "紧急降息", "熔断", "闪崩", "加征关税", "芯片禁令", "战争", "空袭", "导弹")
+_TIER0_BREAKING_KW = (
+    "非农", "利率决议", "紧急降息", "熔断", "闪崩", "加征关税", "芯片禁令",
+    "战争", "空袭", "导弹", "伊朗", "以色列", "霍尔木兹", "报复", "油价暴涨",
+)
 _STATE_PATH = Path("data/last_alert_state.json")
-_COOLDOWN_SEC = 3600.0  # 同类事件 60 分钟冷却去重，防止每 5 分钟刷屏
+_COOLDOWN_SEC = 3600.0  # 同类事件 60 分钟冷却去重（若状态升级/冻结状态翻红则立刻穿透推送）
+_RISK_RANK = {"NORMAL": 0, "ELEVATED": 1, "HIGH_ALERT": 2}
 
 
-def _should_suppress_duplicate(sig: str, score: int) -> bool:
+def _should_suppress_duplicate(sig: str, score: int, risk_level: str, freeze_new: bool) -> bool:
     prev = load_json_snapshot("last_alert_state.json", local_path=_STATE_PATH, ttl_sec=30) or {}
     last_ts = float(prev.get("sent_ts", 0.0) or 0.0)
     last_sig = str(prev.get("signature", ""))
     last_score = int(prev.get("stress_score", 0) or 0)
+    last_risk = str(prev.get("risk_level", "NORMAL"))
+    last_freeze = bool(prev.get("freeze_new_entries", False))
     elapsed = time.time() - last_ts
-    # 60 分钟内若触发指纹相同且风险分未再暴涨 >= 10 分，则静默跳过防刷屏
+    # 状态升级（如 ELEVATED -> HIGH_ALERT）或新触发冻结开仓时，绝不吞掉告警！
+    if _RISK_RANK.get(risk_level, 0) > _RISK_RANK.get(last_risk, 0):
+        return False
+    if freeze_new and not last_freeze:
+        return False
     if elapsed < _COOLDOWN_SEC and last_sig == sig and (score - last_score) < 10:
         return True
     return False
@@ -33,6 +43,7 @@ def _should_suppress_duplicate(sig: str, score: int) -> bool:
 def main() -> None:
     force = "--force" in sys.argv
     webhook = os.getenv("FEISHU_WEBHOOK_URL", "").strip()
+    secret = os.getenv("FEISHU_WEBHOOK_SECRET", "").strip()
 
     rep = fetch_geopolitical_report(force_refresh=True, include_fred=False)
     ca = fetch_cross_asset_pulse(timeout=4, force_refresh=True)
@@ -40,7 +51,11 @@ def main() -> None:
 
     triggers: list[str] = []
     if rep.risk_level == "HIGH_ALERT":
-        triggers.append(f"综合政治/黑天鹅风险飙升至 {rep.stress_score}/100 (HIGH_ALERT)")
+        triggers.append(f"综合地缘/黑天鹅风险飙升至 {rep.stress_score}/100 (HIGH_ALERT)")
+    elif rep.freeze_new_entries:
+        triggers.append(f"触发新开仓冻结红线（压力 {rep.stress_score}/100 · {rep.session_state} · 未定价事件 {rep.unpriced_events_count} 类）")
+    elif rep.session_state == "WEEKEND_CLOSED" and rep.unpriced_events_count > 0:
+        triggers.append(f"周末休市期间监测到 {rep.unpriced_events_count} 类未定价突发黑天鹅事件（谨防周一跳空！）")
     if int(ca.get("risk_boost") or 0) >= 10:
         triggers.extend(ca.get("resonance_alerts") or [])
     if sb and abs(float(sb.get("total_net_buy_yi", 0.0))) >= 100.0:
@@ -96,12 +111,19 @@ def main() -> None:
 
     sig_raw = "|".join(sorted(triggers[:5]) + [str(it.get("title", ""))[:40] for it in tier0_news[:3]])
     sig = hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:16]
-    if not force and _should_suppress_duplicate(sig, rep.stress_score):
+    if not force and _should_suppress_duplicate(sig, rep.stress_score, rep.risk_level, rep.freeze_new_entries):
         print(f"Suppressed duplicate alert within 60m cooldown (sig={sig}, score={rep.stress_score}).")
         return
 
+    dfresh = rep.data_freshness or {}
+    btc_str = f"{dfresh['btc_24h_chg_pct']:+.2f}%" if dfresh.get("btc_24h_chg_pct") is not None else "N/A"
+    brent_str = f"{dfresh['brent_chg_pct']:+.2f}%" if dfresh.get("brent_chg_pct") is not None else "N/A"
+    vix_tag = f"{dfresh.get('vix_val')} ({'休市过期' if dfresh.get('vix_stale') else '实时'})" if dfresh.get("vix_val") is not None else "N/A"
+
     lines = [
-        f"**🚨 风险级别：`{rep.risk_level}` ｜ 综合压力：`{rep.stress_score}/100` ｜ 建议仓位折算：`{int(rep.position_haircut * 100)}%`**",
+        f"**🚨 风险级别：`{rep.risk_level}` ｜ 综合压力：`{rep.stress_score}/100` ｜ 建议仓位上限折算：`{int(round(rep.position_haircut * 100))}%`**",
+        f"**🛡️ 动作指令：{'⛔ 冻结新开仓' if rep.freeze_new_entries else '允许按上限轻仓'} ｜ {'⚠️ 必须执行存量持仓跳空/对冲体检' if rep.existing_position_audit_required else '存量常规跟踪'} ｜ 时段：`{rep.session_state}`**",
+        f"**📡 领先代理新鲜度：BTC 24h `{btc_str}` ｜ 布伦特原油 `{brent_str}` ｜ VIX `{vix_tag}` ｜ 未定价休市事件：`{rep.unpriced_events_count}` 类**",
         "",
         "**⚡ 触发核心警报原因：**",
     ]
@@ -121,14 +143,24 @@ def main() -> None:
             lines.append(f"- `{it.get('time', '')}` [{it.get('source', '')}] {it.get('title', '')}")
 
     resp = send_feishu_card(
-        title=f"🚨 Quant Studio 重大行情异动预警（压力 {rep.stress_score}/100）",
+        title=f"🚨 Quant Studio 黑天鹅与跨资产预警（压力 {rep.stress_score}/100 · {rep.risk_level}）",
         markdown_body="\n".join(lines),
-        template="red" if rep.risk_level == "HIGH_ALERT" else "orange",
+        template="red" if (rep.risk_level == "HIGH_ALERT" or rep.freeze_new_entries) else "orange",
+        secret=secret,
     )
     print("Feishu Tier-0 alert response:", resp)
     _STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     _STATE_PATH.write_text(
-        json.dumps({"sent_ts": time.time(), "signature": sig, "stress_score": rep.stress_score}, indent=2),
+        json.dumps(
+            {
+                "sent_ts": time.time(),
+                "signature": sig,
+                "stress_score": rep.stress_score,
+                "risk_level": rep.risk_level,
+                "freeze_new_entries": rep.freeze_new_entries,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
 

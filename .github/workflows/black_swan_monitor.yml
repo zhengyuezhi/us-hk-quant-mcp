@@ -2,8 +2,13 @@ name: Black Swan & Macro Event Alert Monitor (Feishu Trigger-Only)
 
 on:
   schedule:
-    # 适配私有仓库免费 2000 分钟/月额度：交易时段每 15 分钟静默巡检一次（月耗 ~650 分钟，留足 50%+ 余量），同类警报 60 分钟去重防刷屏
+    # 适配私有仓库免费 2000 分钟/月额度：
+    # 1) 工作日交易时段每 15 分钟静默巡检
     - cron: "*/15 1-9,13-21 * * 1-5"
+    # 2) v5.5.0 周末 7x24 盲区消除：周六/周日每 2 小时巡检 Tier-0 地缘突发与 BTC 24/7 代理
+    - cron: "0 */2 * * 6,0"
+    # 3) 周一港股开盘前（08:00 BJT = 00:00 UTC）与美股盘前（21:00 BJT = 13:00 UTC）固定跳空风险检查点
+    - cron: "0 0,13 * * 1"
   workflow_dispatch:
 
 permissions:

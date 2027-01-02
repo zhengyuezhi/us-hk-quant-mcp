@@ -137,3 +137,78 @@ def test_pretrade_risk_correlation_alert_and_stress_tests() -> None:
     )
     assert len(stresses) == 4
     assert all(s.estimated_pnl_usd < 0 for s in stresses)
+
+
+def test_black_swan_weekend_session_and_clustering_invariants():
+    from datetime import datetime, timezone
+    from quant_studio.data.geo_politics import (
+        _cluster_event_intensity,
+        _compute_institutional_stress,
+        _continuous_position_haircut,
+        detect_market_session,
+    )
+
+    sat_utc = datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)
+    assert detect_market_session(sat_utc) == "WEEKEND_CLOSED"
+
+    # 3 家媒体转载同一伊朗袭击事件：聚类为 1 类事件，不应虚增 3 倍烈度
+    iran_3 = [
+        {"title": "Iran launches missile strike near Strait of Hormuz", "source": "Reuters", "_age_h": "30"},
+        {"title": "伊朗向霍尔木兹海峡周边发动导弹袭击", "source": "金十数据", "_age_h": "30"},
+        {"title": "中东局势升级：伊朗导弹打击引发油价担忧", "source": "新浪财经", "_age_h": "30"},
+    ]
+    intensity, n_clusters = _cluster_event_intensity(iran_3, 1.15, session_state="WEEKEND_CLOSED")
+    assert n_clusters == 1
+    assert 1.15 <= intensity <= 1.60  # 周末冻结衰减 + 多源确认上限 +30%，绝非 3.45
+
+    # 周末休市出现未定价地缘突发：绝不可锁死 NORMAL，必须至少 ELEVATED 且标注未定价事件
+    score, level, haircut, summary, freeze_new, audit_req, unpriced = _compute_institutional_stress(
+        trump_alerts=[],
+        macro_alerts=[],
+        swan_alerts=iran_3,
+        cross_boost=0,
+        vix_val=17.5,
+        vix_chg_pct=0.0,
+        session_state="WEEKEND_CLOSED",
+        btc_24h_chg_pct=-1.0,
+        vix_stale=True,
+    )
+    assert level in ("ELEVATED", "HIGH_ALERT")
+    assert unpriced == 1
+    assert "未定价" in summary
+    assert haircut <= 0.85
+
+    # 周末多事件 + BTC 24h 暴跌 -5.5%：升级 HIGH_ALERT + 冻结新开仓 + 存量体检
+    swan_2 = iran_3 + [{"title": "Major US regional bank failure triggers liquidity crisis", "source": "Bloomberg", "_age_h": "6"}]
+    s2, l2, h2, _, f2, a2, u2 = _compute_institutional_stress(
+        trump_alerts=[],
+        macro_alerts=[],
+        swan_alerts=swan_2,
+        cross_boost=25,
+        vix_val=17.5,
+        session_state="WEEKEND_CLOSED",
+        btc_24h_chg_pct=-5.5,
+        vix_stale=True,
+    )
+    assert l2 == "HIGH_ALERT"
+    assert f2 is True and a2 is True and u2 == 2 and h2 <= 0.55
+
+    # 连续仓位折算单调平滑
+    assert _continuous_position_haircut(30) == 1.0
+    assert 0.50 < _continuous_position_haircut(60) < 0.90
+    assert _continuous_position_haircut(80) == 0.50
+    assert _continuous_position_haircut(100) == 0.35
+
+
+def test_hk_fundamental_quality_continuous_without_cliff():
+    from unittest.mock import patch
+    from quant_studio.analytics.fundamental_quality import evaluate_fundamental_quality
+    from quant_studio.data.fundamentals import FundamentalProfile
+
+    p_lo = FundamentalProfile(ticker="0700.HK", pe_ttm=17.9, pb=2.2, roe_pct=15.0, dividend_yield_pct=3.95)
+    p_hi = FundamentalProfile(ticker="0700.HK", pe_ttm=18.1, pb=2.2, roe_pct=15.0, dividend_yield_pct=4.05)
+    with patch("quant_studio.analytics.fundamental_quality.fetch_fundamental_profile", side_effect=[p_lo, p_hi]):
+        r_lo = evaluate_fundamental_quality("0700.HK")
+        r_hi = evaluate_fundamental_quality("0700.HK")
+    # 消除 18 PE 与 4% 股息悬崖：微小变动不会导致 >2 分跳变
+    assert abs(r_lo.quality_score - r_hi.quality_score) < 1.5

@@ -5,7 +5,11 @@ from pydantic import BaseModel
 import yfinance as yf
 
 from quant_studio.config.markets import normalize_ticker
-from quant_studio.data.alt_fundamentals import fetch_nasdaq_earnings_date, fetch_tencent_valuation
+from quant_studio.data.alt_fundamentals import (
+    fetch_eastmoney_hk_fundamentals,
+    fetch_nasdaq_earnings_date,
+    fetch_tencent_valuation,
+)
 from quant_studio.data.yf_guard import safe_yf_info
 
 logger = logging.getLogger(__name__)
@@ -82,13 +86,25 @@ def _fetch_cached(symbol: str, day_key: str) -> FundamentalProfile:
             if 0 <= n_days <= 7:
                 warning = f"临近财报（{next_date_str}，仅剩 {n_days} 天），谨防业绩公布引发大幅跳空"
 
+    em_hk = fetch_eastmoney_hk_fundamentals(symbol) if symbol.endswith(".HK") else {}
+    pe_ttm_val = _clean_num(info.get("trailingPE")) if info.get("trailingPE") else alt_val.get("pe_ttm")
+    pb_val = _clean_num(info.get("priceToBook")) if info.get("priceToBook") else (alt_val.get("pb") or em_hk.get("pb"))
+    roe_val = _clean_num(info.get("returnOnEquity"), scale=100.0) if info else None
+    if roe_val is None:
+        roe_val = em_hk.get("roe_pct")
+    # 会计恒等式兜底：ROE = (E/P) / (B/P) = PB / PE（当 Yahoo 与东财均缺失 ROE 但 PB/PE 有效时）
+    if roe_val is None and pb_val is not None and pe_ttm_val is not None and pb_val > 0 and pe_ttm_val > 0:
+        implied_roe = (pb_val / pe_ttm_val) * 100.0
+        if 0.0 < implied_roe < 150.0:
+            roe_val = round(implied_roe, 2)
+
     return FundamentalProfile(
         ticker=symbol,
         market_cap_b=_clean_num(info.get("marketCap"), scale=1e-9, digits=2) if info.get("marketCap") else alt_val.get("market_cap_b"),
-        pe_ttm=_clean_num(info.get("trailingPE")) if info.get("trailingPE") else alt_val.get("pe_ttm"),
+        pe_ttm=pe_ttm_val,
         forward_pe=_clean_num(info.get("forwardPE")) if info else None,
-        pb=_clean_num(info.get("priceToBook")) if info.get("priceToBook") else alt_val.get("pb"),
-        roe_pct=_clean_num(info.get("returnOnEquity"), scale=100.0) if info else None,
+        pb=pb_val,
+        roe_pct=roe_val,
         dividend_yield_pct=div_pct,
         revenue_growth_pct=_clean_num(info.get("revenueGrowth"), scale=100.0) if info else None,
         next_earnings_date=next_date_str,

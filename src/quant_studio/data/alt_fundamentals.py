@@ -132,6 +132,10 @@ def _tencent_val_cached(sym: str, day_key: str) -> dict[str, float | None]:
             dy = _to_float(parts[47])
             if dy is not None and 0 < dy < 50:
                 div_yield = round(dy, 2)
+            if len(parts) > 58:
+                pb_v = _to_float(parts[58])
+                if pb_v is not None and 0 < pb_v < 100:
+                    pb = round(pb_v, 2)
         else:
             if len(parts) > 51:
                 pb_v = _to_float(parts[51])
@@ -158,3 +162,41 @@ def fetch_tencent_valuation(ticker: str) -> dict[str, float | None]:
     sym = normalize_ticker(ticker)
     day_key = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
     return dict(_tencent_val_cached(sym, day_key))
+
+
+@lru_cache(maxsize=256)
+def _eastmoney_hk_fund_cached(sym: str, day_key: str) -> dict[str, float | None]:
+    """从东方财富免 Key 公开接口补齐港股 ROE (%) 与 PB，解决 Yahoo 401 时港股基本面缺源。"""
+    if not sym.endswith(".HK"):
+        return {}
+    code5 = sym.replace(".HK", "").zfill(5)
+    url = f"https://push2.eastmoney.com/api/qt/stock/get?secid=116.{code5}&fields=f167,f173"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        import json as _json
+
+        raw = urllib.request.urlopen(req, timeout=4).read().decode("utf-8", errors="ignore")
+        data = (_json.loads(raw) or {}).get("data") or {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, float | None] = {}
+        pb_raw = _to_float(str(data.get("f167", "")))
+        if pb_raw is not None and pb_raw > 0:
+            # 东财 f167 放大了 100 倍（例如 226 -> 2.26）
+            pb_val = pb_raw / 100.0 if pb_raw > 30 else pb_raw
+            if 0 < pb_val < 100:
+                out["pb"] = round(pb_val, 2)
+        roe_raw = _to_float(str(data.get("f173", "")))
+        if roe_raw is not None and -150.0 < roe_raw < 200.0 and roe_raw != 0.0:
+            out["roe_pct"] = round(roe_raw, 2)
+        return out
+    except Exception as exc:
+        logger.debug("EastMoney HK fundamentals failed for %s: %s", sym, exc)
+        return {}
+
+
+def fetch_eastmoney_hk_fundamentals(ticker: str) -> dict[str, float | None]:
+    """获取港股 ROE (%) 与 PB 互补字段（按交易日缓存）。"""
+    sym = normalize_ticker(ticker)
+    day_key = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    return dict(_eastmoney_hk_fund_cached(sym, day_key))

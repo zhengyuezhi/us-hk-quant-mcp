@@ -218,6 +218,20 @@ def _analyze_news_cached(symbol: str, company_name: str, day_key: str) -> EventS
     else:
         query = f"{symbol} stock"
         raw_items = _fetch_google_news_rss(query, is_hk=False)
+
+    # v5.5.0 新闻缺失备源填充：当 Google RSS 返回不足 3 条时，回退扫描新浪 7x24 / 金十快讯中与本标的相关的实时快讯
+    if len(raw_items) < 3:
+        try:
+            from quant_studio.data.cn_free_feeds import fetch_jin10_macro_flash, fetch_sina_7x24_flash
+
+            for fl in fetch_sina_7x24_flash(limit=30, timeout=3) or []:
+                if fl.content and _is_relevant_headline(fl.content, symbol, company_name or None):
+                    raw_items.append((fl.content[:140], 0.2))
+            for fl in fetch_jin10_macro_flash(limit=30, only_macro_relevant=False, timeout=3) or []:
+                if fl.content and _is_relevant_headline(fl.content, symbol, company_name or None):
+                    raw_items.append((fl.content[:140], 0.2))
+        except Exception:
+            pass
     # 实体相关性过滤 + 标题去重
     seen: set[str] = set()
     relevant: list[tuple[str, float]] = []

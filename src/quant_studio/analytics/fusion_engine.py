@@ -309,7 +309,8 @@ class FusionSignalEngine:
             veto_reasons = list(getattr(nw_rep, "veto_reasons", []) or [])
             hard_veto = bool(getattr(nw_rep, "hard_veto", False) or veto_reasons)
             matched_cnt = int(getattr(nw_rep, "matched_count", 0) or 0)
-            nw_score = float(np.clip(float(nw_rep.sentiment_score), -100.0, 100.0))
+            # v5.5.0 修正量纲：sentiment_score 为 0~100（50 中性），需中心化映射到 -100~+100；无新闻时自动剔除该维度并扣减覆盖率
+            nw_score = float(np.clip((float(nw_rep.sentiment_score) - 50.0) * 2.0, -100.0, 100.0))
             if matched_cnt > 0 or hard_veto:
                 dim_scores["新闻舆情"] = round(nw_score, 1)
                 raw_weights["新闻舆情"] = w_nw_base
