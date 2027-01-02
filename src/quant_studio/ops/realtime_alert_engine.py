@@ -76,12 +76,12 @@ def apply_hysteresis_level(
 
 
 def next_patrol_interval_sec(effective_level: str) -> int:
-    """分级巡检频率（周末/夜间不降频）：NORMAL 5m / ELEVATED 2m / HIGH_ALERT 1m。"""
+    """v6.2.1 降噪巡检频率：NORMAL 15m / ELEVATED 10m / HIGH_ALERT 5m（兼顾及时性与低噪音）。"""
     if effective_level == "HIGH_ALERT":
-        return 60
+        return 300
     if effective_level == "ELEVATED":
-        return 120
-    return 300
+        return 600
+    return 900
 
 
 @dataclass
@@ -112,15 +112,17 @@ class RealtimeBlackSwanAlertEngine:
     def __init__(
         self,
         *,
-        max_global_per_hour: int = 4,
-        max_global_per_day: int = 12,
-        max_muse_per_hour: int = 3,
-        dedupe_ttl_sec: float = 3600.0,
+        max_global_per_hour: int = 2,
+        max_global_per_day: int = 6,
+        max_muse_per_hour: int = 2,
+        min_push_gap_sec: float = 3600.0,
+        dedupe_ttl_sec: float = 7200.0,
         audit_log_path: Path = _AUDIT_LOG_PATH,
     ):
         self.max_global_per_hour = max_global_per_hour
         self.max_global_per_day = max_global_per_day
         self.max_muse_per_hour = max_muse_per_hour
+        self.min_push_gap_sec = min_push_gap_sec
         self.dedupe_ttl_sec = dedupe_ttl_sec
         self.audit_log_path = audit_log_path
         self.state = AlertEngineState()
@@ -215,15 +217,31 @@ class RealtimeBlackSwanAlertEngine:
             transition_kind = "NONE"
 
             if not st.initialized:
-                # 冷启动首检：仅当已处于 ELEVATED / HIGH_ALERT / 冻结状态时推送首报
-                if eff_lvl in ("ELEVATED", "HIGH_ALERT") or freeze_new:
-                    changes.append(f"黑天鹅实时哨兵上线首报：当前 {eff_lvl}（压力 {score}/100 · {session_state}）")
-                    transition_kind = "INITIAL_ALERT"
+                # v6.2.1 冷启动/发版重启只静默建立基线，不再推送「上线首报」，彻底消灭每次发版刷屏！
+                st.initialized = True
+                st.effective_level = eff_lvl
+                st.stress_score = score
+                st.freeze_new_entries = freeze_new
+                st.unpriced_events_count = unpriced
+                if brent_chg is not None:
+                    st.last_brent_chg = float(brent_chg)
+                if btc_chg is not None:
+                    st.last_btc_chg = float(btc_chg)
+                st.last_check_ts = ts
+                st.score_history.append((ts, score))
+                return {
+                    "pushed": False,
+                    "reason": "BASELINE_INITIALIZED",
+                    "effective_level": eff_lvl,
+                    "stress_score": score,
+                    "next_interval_sec": next_patrol_interval_sec(eff_lvl),
+                }
             else:
                 prev_rank = _RISK_RANK.get(st.effective_level, 0)
                 cur_rank = _RISK_RANK.get(eff_lvl, 0)
+                # 仅重大状态迁移才推送：等级升级/降级解除、冻结状态翻转、单次跳变 >=15 分、或跨资产极端异动
                 if cur_rank > prev_rank:
-                    changes.append(f"风险等级升级：{st.effective_level} → {eff_lvl}（压力 {st.stress_score} → {score}/100）")
+                    changes.append(f"重大风险升级：{st.effective_level} → {eff_lvl}（压力 {st.stress_score} → {score}/100）")
                     transition_kind = "LEVEL_UPGRADE"
                 elif cur_rank < prev_rank:
                     changes.append(f"风险等级降级/警报缓和：{st.effective_level} → {eff_lvl}（压力 {st.stress_score} → {score}/100）")
@@ -237,31 +255,31 @@ class RealtimeBlackSwanAlertEngine:
                         changes.append("新开仓权限翻转：⛔ 冻结 → ✅ 解除冻结，恢复按上限开仓")
                         transition_kind = "FREEZE_OFF"
 
-                if unpriced > st.unpriced_events_count:
-                    changes.append(f"新增休市未定价突发事件聚类：{st.unpriced_events_count} → {unpriced} 类")
-                    if transition_kind == "NONE":
-                        transition_kind = "NEW_EVENT_CLUSTER"
-
                 delta_1 = score - st.stress_score
-                if abs(delta_1) >= 8:
-                    changes.append(f"压力分单次剧烈跳变：{st.stress_score} → {score}（{delta_1:+d} 分）")
+                if abs(delta_1) >= 15:
+                    changes.append(f"压力分剧烈跳变：{st.stress_score} → {score}（{delta_1:+d} 分）")
                     if transition_kind == "NONE":
                         transition_kind = "SCORE_JUMP"
                 elif st.score_history:
                     delta_1h = score - st.score_history[0][1]
-                    if abs(delta_1h) >= 12:
-                        changes.append(f"1 小时累计压力变化显著：{st.score_history[0][1]} → {score}（{delta_1h:+d} 分）")
+                    if abs(delta_1h) >= 18:
+                        changes.append(f"1 小时累计压力剧变：{st.score_history[0][1]} → {score}（{delta_1h:+d} 分）")
                         if transition_kind == "NONE":
                             transition_kind = "SCORE_1H_DRIFT"
 
-                if brent_chg is not None and st.last_brent_chg is not None and abs(float(brent_chg) - st.last_brent_chg) >= 2.0:
-                    changes.append(f"布伦特原油短时急变：{st.last_brent_chg:+.2f}% → {float(brent_chg):+.2f}%")
+                if brent_chg is not None and st.last_brent_chg is not None and abs(float(brent_chg) - st.last_brent_chg) >= 3.5:
+                    changes.append(f"布伦特原油极端急变：{st.last_brent_chg:+.2f}% → {float(brent_chg):+.2f}%")
                     if transition_kind == "NONE":
                         transition_kind = "CROSS_ASSET_SPIKE"
-                if btc_chg is not None and st.last_btc_chg is not None and abs(float(btc_chg) - st.last_btc_chg) >= 3.0:
-                    changes.append(f"BTC 24/7 风险代理急变：{st.last_btc_chg:+.2f}% → {float(btc_chg):+.2f}%")
+                if btc_chg is not None and st.last_btc_chg is not None and abs(float(btc_chg) - st.last_btc_chg) >= 5.0:
+                    changes.append(f"BTC 24/7 风险代理极端急变：{st.last_btc_chg:+.2f}% → {float(btc_chg):+.2f}%")
                     if transition_kind == "NONE":
                         transition_kind = "CROSS_ASSET_SPIKE"
+
+            # 非紧急状态迁移（如纯分数跳变）受 60 分钟最小推送间隔约束，避免连续打扰
+            is_critical_transition = transition_kind in ("LEVEL_UPGRADE", "LEVEL_DEESCALATE", "FREEZE_ON", "FREEZE_OFF")
+            if changes and (not is_critical_transition) and st.last_push_ts > 0 and (ts - st.last_push_ts) < self.min_push_gap_sec:
+                changes.clear()
 
             # 更新基线状态
             st.initialized = True

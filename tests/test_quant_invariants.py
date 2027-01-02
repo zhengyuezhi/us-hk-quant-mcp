@@ -285,9 +285,9 @@ def test_realtime_black_swan_alert_state_machine_and_4_locks(tmp_path):
     # 1. 迟滞带测试：HIGH_ALERT 降至 66 分不降级（防 68~72 抖动），降至 60 分才降回 ELEVATED
     assert apply_hysteresis_level(raw_level="ELEVATED", stress_score=66, prev_level="HIGH_ALERT") == "HIGH_ALERT"
     assert apply_hysteresis_level(raw_level="ELEVATED", stress_score=60, prev_level="HIGH_ALERT") == "ELEVATED"
-    assert next_patrol_interval_sec("HIGH_ALERT") == 60
-    assert next_patrol_interval_sec("ELEVATED") == 120
-    assert next_patrol_interval_sec("NORMAL") == 300
+    assert next_patrol_interval_sec("HIGH_ALERT") == 300
+    assert next_patrol_interval_sec("ELEVATED") == 600
+    assert next_patrol_interval_sec("NORMAL") == 900
 
     eng = RealtimeBlackSwanAlertEngine(
         max_global_per_hour=4,
@@ -303,9 +303,17 @@ def test_realtime_black_swan_alert_state_machine_and_4_locks(tmp_path):
         data_freshness={}, black_swan_alerts=[{"title": "Hormuz escort halted"}],
     )
 
-    # 2. 冷启动 NORMAL 不推送；升级 ELEVATED 立即推；同状态小波动不推；降级解除推送
+    # 2. v6.2.1 降噪校验：即使冷启动就是 HIGH_ALERT（如 Render 发版重启）也不推送；仅重大状态迁移才推
+    eng_cold = RealtimeBlackSwanAlertEngine(audit_log_path=tmp_path / "audit_cold.jsonl")
+    rc0 = eng_cold.evaluate_snapshot(mk(73, "HIGH_ALERT", True, 1), now=t0, dry_run=True)
+    assert rc0["pushed"] is False and rc0["reason"] == "BASELINE_INITIALIZED"
+    # 同等级下小幅跳变 (+10 < 15) 或事件聚类 1->2 抖动不推送
+    rc1 = eng_cold.evaluate_snapshot(mk(83, "HIGH_ALERT", True, 2), now=t0 + 300, dry_run=True)
+    assert rc1["pushed"] is False and rc1["reason"] == "NO_MATERIAL_CHANGE"
+
+    # 3. 冷启动 NORMAL 不推送；升级 ELEVATED 立即推；同状态小波动不推；降级解除推送
     r0 = eng.evaluate_snapshot(mk(30, "NORMAL", False), now=t0, dry_run=True)
-    assert r0["pushed"] is False
+    assert r0["pushed"] is False and r0["reason"] == "BASELINE_INITIALIZED"
     r1 = eng.evaluate_snapshot(mk(58, "ELEVATED", True, 1), now=t0 + 60, dry_run=True)
     assert r1["pushed"] is True
     r2 = eng.evaluate_snapshot(mk(60, "ELEVATED", True, 1), now=t0 + 120, dry_run=True)

@@ -21,7 +21,7 @@ import quant_studio.analytics.fusion_engine as _qs_fusion
 import quant_studio.analytics.rebalance_blotter as _qs_blotter
 
 # v5.5.2 Streamlit Cloud 热重载防陈旧子模块守卫：确保 UI 与 MCP 永远跑在同一份最新引擎代码上
-_EXPECTED_APP_VERSION = "6.2.0"
+_EXPECTED_APP_VERSION = "6.2.1"
 if getattr(_qs_pkg, "APP_VERSION", "") != _EXPECTED_APP_VERSION or getattr(_qs_geo, "_GEO_REV", 0) < 5:
     for _m in (_qs_pkg, _qs_cn, _qs_geo, _qs_altf, _qs_fund, _qs_news, _qs_fq, _qs_fusion, _qs_blotter):
         try:
@@ -41,7 +41,7 @@ from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.news_events import fetch_news_event_report
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 
-_SHARED_CACHE_REV = 16
+_SHARED_CACHE_REV = 17
 
 
 def get_secret(key: str, default: str = "") -> str:

@@ -63,7 +63,8 @@ def main() -> None:
         direction = "巨额净流入" if val > 0 else "巨额净流出"
         triggers.append(f"港股通南向资金今日{direction} {val:+.2f} 亿元（沪 {sb['sh2hk_net_buy_yi']:+.1f}亿 / 深 {sb['sz2hk_net_buy_yi']:+.1f}亿）")
 
-    # 4. 顺手巡检 Render MCP 容器存活、内存 (512MB红线>=80%) 与 CPU 负载告警
+    # v6.2.1 当 Render 常驻哨兵健康在线且已配置飞书 Webhook 时，GitHub Actions 仅负责死人开关（避免双边重复推黑天鹅卡）
+    render_patrol_healthy = False
     render_health_url = os.getenv("RENDER_HEALTH_URL", "https://us-hk-quant-mcp.onrender.com/health").strip()
     if render_health_url:
         try:
@@ -84,6 +85,8 @@ def main() -> None:
                 patrol_hb = hd.get("black_swan_patrol") or {}
                 if patrol_hb.get("patrol_stale") or (patrol_hb and not patrol_hb.get("patrol_alive", True)):
                     triggers.append("⚠️ 死人开关告警：Render 实时黑天鹅巡检线程中断/心跳超时，请立即检查！")
+                elif patrol_hb.get("patrol_alive") and patrol_hb.get("feishu_webhook_configured"):
+                    render_patrol_healthy = True
         except Exception as exc:
             triggers.append(f"🔥 Render MCP 服务无法连接/超时（{str(exc)[:60]}），可能正在重启或异常！")
 
@@ -96,6 +99,10 @@ def main() -> None:
                 tier0_news.append(it)
     if tier0_news:
         triggers.append(f"命中 {len(tier0_news)} 条 Tier-0 重大突发快讯（非农/央行/关税/黑天鹅）")
+
+    if render_patrol_healthy and not force:
+        # Render 实时哨兵健康且已配置飞书 Webhook 时，GitHub Actions 仅作死人开关/健康告警，不再重复推送常规黑天鹅或快讯
+        triggers = [t for t in triggers if ("Render" in t or "死人开关" in t)]
 
     should_alert = force or bool(triggers)
     print(
