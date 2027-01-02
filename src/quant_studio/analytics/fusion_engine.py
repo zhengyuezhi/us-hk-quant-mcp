@@ -63,7 +63,10 @@ def _evaluate_jin10_macro_risk() -> tuple[float, str | None]:
         calm_hits = 0
         sample_hit = ""
         for it in items:
-            txt = f"{it.get('title', '')} {it.get('content', '')}" if isinstance(it, dict) else str(it)
+            if isinstance(it, dict):
+                txt = f"{it.get('title', '')} {it.get('content', '')}"
+            else:
+                txt = str(getattr(it, "content", None) or getattr(it, "title", None) or it)
             if any(k in txt for k in _JIN10_RISK_KEYWORDS):
                 risk_hits += 1
                 if not sample_hit:
@@ -449,14 +452,17 @@ class FusionSignalEngine:
             else:
                 max_pos_pct = 0.0
 
-            # v5.5.0 黑天鹅硬规则同步至融合引擎（MCP + Streamlit UI 全链路生效）：触发冻结时禁止新开仓
-            if getattr(geo, "freeze_new_entries", False) and max_pos_pct > 0:
-                max_pos_pct = 0.0
-                action = "⛔ 黑天鹅冻结新开仓 (FREEZE)"
+            # v5.5.2 黑天鹅硬规则同步至融合引擎（MCP + Streamlit UI 全链路生效）：
+            # 1) 任何单股（含观望票）都在 flags 顶部显式标注冻结状态，杜绝全站扫描误读；
+            # 2) 若原本可买 (max_pos_pct > 0)，强制归零仓位并切换 action 为 FREEZE。
+            if getattr(geo, "freeze_new_entries", False):
                 flags.insert(
                     0,
-                    f"⛔ 黑天鹅/休市未定价风控触发（压力 {getattr(geo, 'stress_score', 60)}/100 · {getattr(geo, 'session_state', '')}）：已强制冻结新开仓",
+                    f"⛔ 黑天鹅/休市未定价风控触发（压力 {getattr(geo, 'stress_score', 60)}/100 · {getattr(geo, 'session_state', '')}）：全市场已冻结新开仓",
                 )
+                if max_pos_pct > 0:
+                    max_pos_pct = 0.0
+                    action = "⛔ 黑天鹅冻结新开仓 (FREEZE)"
 
             summary = (
                 f"融合总分 {fusion_score:+.1f}（置信 {conviction_pct}% / 分歧 {conflict_pct}% / 覆盖 {data_coverage_pct}%），"
