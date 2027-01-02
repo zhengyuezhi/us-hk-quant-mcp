@@ -333,12 +333,27 @@ class RealtimeBlackSwanAlertEngine:
             template = "green" if is_deesc else ("red" if (eff_lvl == "HIGH_ALERT" or freeze_new) else "orange")
             title_prefix = "✅ Quant Studio 风险缓和/解除通知" if is_deesc else "🚨 Quant Studio 黑天鹅实时状态变化预警"
 
+            # v5.8.0 与首页/MCP 统一口径：展示「综合仓位上限 X%（宏观 Y% × 地缘 Z%）」避免误读地缘单腿折算系数
+            rule_mult = 1.0
+            try:
+                from quant_studio.analyzer.regime import MarketRegimeAnalyzer
+
+                reg = MarketRegimeAnalyzer().evaluate()
+                if reg is not None:
+                    rule_mult = float(reg.position_multiplier)
+            except Exception:
+                pass
+            combined_cap_pct = int(round(max(0.25, min(1.0, rule_mult * haircut)) * 100))
+            rule_pct = int(round(rule_mult * 100))
+            haircut_pct = int(round(haircut * 100))
+            as_of_utc = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
             lines = [
                 f"**⚡ 什么变了{merged_note}：** {changes[0]}",
                 *[f"- {c}" for c in changes[1:4]],
                 "",
-                f"**📊 当前状态：** `{eff_lvl}` ｜ 综合压力 **`{score}/100`** ｜ 时段 `{session_state}` ｜ 休市未定价事件 `{unpriced}` 类",
-                f"**🛡️ 动作指令：** 地缘折算上限 `{int(round(haircut * 100))}%` ｜ {'⛔ 强制冻结新开仓' if freeze_new else '✅ 允许按上限开仓'} ｜ {'⚠️ 必须执行存量持仓跳空/对冲体检' if audit_req else '存量常规跟踪'}",
+                f"**📊 当前状态（`{as_of_utc}`）：** `{eff_lvl}` ｜ 综合压力 **`{score}/100`** ｜ 时段 `{session_state}` ｜ 休市未定价事件 `{unpriced}` 类",
+                f"**🛡️ 动作指令：** **综合仓位上限 `{combined_cap_pct}%`**（宏观 `{rule_pct}%` × 地缘 `{haircut_pct}%`）｜ {'⛔ 强制冻结新开仓' if freeze_new else '✅ 允许按上限开仓'} ｜ {'⚠️ 必须执行存量持仓跳空/对冲体检' if audit_req else '存量常规跟踪'}",
                 f"**🕒 下次巡检：** `{next_sec // 60}` 分钟后自动复核（周末/夜间不降频）",
             ]
             if top_alert:

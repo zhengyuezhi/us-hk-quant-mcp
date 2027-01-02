@@ -1,10 +1,16 @@
-name: Premarket Trading Desk Auto Checklist Push
+name: Premarket Long/Short & Post-Close Review Feishu Push
 
 on:
   schedule:
-    - cron: "0 1 * * 1-5"    # UTC 01:00 = 北京时间 09:00（港股盘前自动检查）
-    - cron: "30 12 * * 1-5"  # UTC 12:30 = 北京时间 20:30（美股盘前自动检查）
+    - cron: "30 0 * * 1-5"   # UTC 00:30 = 北京时间 08:30（港股盘前多空推荐 + 对冲卡）
+    - cron: "0 13 * * 1-5"   # UTC 13:00 = 北京时间 21:00（美股盘前多空推荐 + 对冲卡）
+    - cron: "30 21 * * 1-5"  # UTC 21:30 = 北京时间 05:30（美股收盘后复盘 + 台账回填卡）
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Push mode: HK | US | ALL | CLOSE_REVIEW"
+        required: false
+        default: "ALL"
 
 jobs:
   premarket-checklist:
@@ -21,8 +27,19 @@ jobs:
             pip install -r requirements.txt
           fi
           pip install -e .
-      - name: Run pre-market cockpit checklist & push to Feishu
+      - name: Run scheduled Long/Short premarket or post-close review & push to Feishu
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
-        run: python -m quant_studio.jobs.daily_premarket_cockpit
+        run: |
+          MODE="${{ github.event.inputs.mode }}"
+          CRON="${{ github.event.schedule }}"
+          if [ "$MODE" = "CLOSE_REVIEW" ] || [ "$CRON" = "30 21 * * 1-5" ]; then
+            python -m quant_studio.jobs.daily_premarket_cockpit --close-review
+          elif [ "$MODE" = "HK" ] || [ "$CRON" = "30 0 * * 1-5" ]; then
+            python -m quant_studio.jobs.daily_premarket_cockpit --session HK
+          elif [ "$MODE" = "US" ] || [ "$CRON" = "0 13 * * 1-5" ]; then
+            python -m quant_studio.jobs.daily_premarket_cockpit --session US
+          else
+            python -m quant_studio.jobs.daily_premarket_cockpit --session ALL
+          fi

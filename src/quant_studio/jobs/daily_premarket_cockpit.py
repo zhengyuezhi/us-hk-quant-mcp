@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from quant_studio import MODEL_VERSION
 from quant_studio.analytics.v4_chain_graph import compute_chain_lead_lag_signals
 from quant_studio.analytics.v4_lifecycle import get_risk_budget, run_position_lifecycle_report
 from quant_studio.jobs.sync_v4_pit_snapshots import get_pit_store_health_summary
@@ -17,8 +18,12 @@ DESK_STATE_PATH = Path("data/desk_state.json")
 OUTPUT_PATH = Path("data/premarket_cockpit_latest.json")
 
 
-def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[str, Any]:
-    """生成一页盘前交易台检查清单（结构化 JSON + Markdown 摘要）。"""
+def build_premarket_cockpit_brief(
+    state_path: Path = DESK_STATE_PATH,
+    *,
+    market_session: str = "ALL",
+) -> dict[str, Any]:
+    """生成一页盘前交易台检查清单（含 v5.8.0 做多/做空双边推荐 + 存量半额/全额对冲 + 失效条件与止损）。"""
     state: dict[str, Any] = {
         "equity_usd": 2227.0,
         "high_water_mark_usd": 2227.0,
@@ -146,8 +151,78 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
         if not c.get("passed"):
             lines.append(f"  - 🔴 `NO-TRADE` **{c['ticker']}**（融合分 `{c['fusion_score']}` ｜ 置信度 `{c['conviction_pct']}%`）")
 
+    # v5.8.0 接入多空双边推荐 + 存量对冲方案（港股 08:30 / 美股 21:00 主力盘前卡，带失效条件/止损/as_of）
+    ls_res: dict[str, Any] = {}
+    try:
+        from quant_studio.analytics.long_short_engine import run_long_short_recommendation
+
+        ls_res = run_long_short_recommendation(
+            market=market_session,
+            top_n=4,
+            allow_direct_short=False,
+            holdings=state.get("holdings") or [],
+            target_net_beta=0.30,
+        )
+    except Exception:
+        ls_res = {}
+
+    mg = ls_res.get("macro_governance") or {}
+    if mg:
+        lines.append(
+            f"\n**🧭 多空宏观净敞口（`{market_session}` 场 · `{MODEL_VERSION}`）**"
+        )
+        lines.append(
+            f"- 压力 **`{mg.get('geo_stress_score')}/100` (`{mg.get('geo_risk_level')}`)** ｜ "
+            f"**综合仓位上限 `{mg.get('combined_gross_cap_pct')}%`** ｜ 净敞口目标 `{mg.get('target_net_exposure_range')}` ｜ "
+            f"{'⛔ 今日做多冻结' if mg.get('long_frozen') else '✅ 做多放行'}"
+        )
+
+    hp = ls_res.get("portfolio_hedge_plan") or {}
+    if hp.get("has_holdings"):
+        etf_r = hp.get("recommended_inverse_etf") or {}
+        lines.append("\n**🛡️ 存量持仓对冲方案（半额 / 全额双档）**")
+        lines.append(
+            f"- 持仓市值 `${hp['total_mv_usd']:,.2f}` ｜ Beta `{hp['portfolio_beta']}` ｜ "
+            f"-5%/-10% 跳空损 `-${hp['gap_5pct_est_loss_usd']:,.2f} / -${hp['gap_10pct_est_loss_usd']:,.2f}`"
+        )
+        lines.append(
+            f"- 推荐反向 ETF **`{etf_r.get('ticker')}`**（{etf_r.get('leverage')}x）："
+            f"半额 `${etf_r.get('half_hedge_cash_usd', 0):,.2f}`（占持仓 `{etf_r.get('half_hedge_pct_of_holdings', 0)}%`）｜ "
+            f"全额 `${etf_r.get('full_hedge_cash_usd', 0):,.2f}`（占持仓 `{etf_r.get('full_hedge_pct_of_holdings', 0)}%`）"
+        )
+        lines.append(f"- {etf_r.get('decay_warning', '')}")
+
+    l_recs = ls_res.get("long_recommendations") or []
+    lines.append("\n**🟢 今日做多推荐池（含止损/失效条件）**")
+    if mg.get("long_frozen"):
+        lines.append("- ⛔ **今日做多新开仓全面冻结**（黑天鹅/高危防护生效，严禁追高开新多，优先执行存量对冲）。")
+    elif not l_recs:
+        lines.append("- ⚪ 今日无达到融合多头门槛（≥+20 且无避雷）的标的，空仓观望。")
+    else:
+        for x in l_recs[:4]:
+            lines.append(
+                f"- **{x['ticker']} ({x['name']})** 现价 `{x['last_price']}` ｜ 融合 `{x['fusion_score']:+.1f}` ｜ "
+                f"上限 `{x['suggested_max_weight_pct']}%` ｜ 止损/失效 `{x['stop_loss']}` ｜ 目标 `{x['take_profit']}`"
+            )
+
+    s_recs = ls_res.get("short_recommendations") or []
+    blocked_s = ls_res.get("blocked_short_candidates") or []
+    lines.append("\n**🔴 今日做空推荐池（5 门禁 + 独立 4 因子 ≥60）**")
+    if not s_recs:
+        blk_txt = f"（门禁已拦截 {len(blocked_s)} 只超卖/小票/临近财报标的防逼空）" if blocked_s else ""
+        lines.append(f"- ⚪ 今日无同时满足 5 条防逼空硬门禁与 4 因子 ≥60 的方向性做空标的{blk_txt}。")
+    else:
+        for x in s_recs[:4]:
+            inv0 = (x.get("execution_instruments") or [{}])[0]
+            lines.append(
+                f"- **{x['ticker']} ({x['name']})** 空头分 `{x['short_score']}/100` ｜ 上限 `≤{x['suggested_max_weight_pct']}%` ｜ "
+                f"上方止损 `{x['stop_loss_above']}` 或站回 MA20 失效 ｜ 工具 `{inv0.get('ticker', 'Put')}`（10日时间止损）"
+            )
+
     markdown = "\n".join(lines)
     payload = {
+        "model_version": MODEL_VERSION,
+        "market_session": market_session,
         "generated_at_cst": now_cst,
         "risk_budget": rb,
         "lifecycle_summary": lifecycle.get("summary"),
@@ -156,6 +231,12 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
         "watch_trigger_alerts": alert_rows,
         "candidate_gate_audit": candidate_gate_rows,
         "passed_candidates_count": len(passed_cands),
+        "long_short_summary": {
+            "macro_governance": mg,
+            "long_count": len(l_recs),
+            "short_count": len(s_recs),
+            "blocked_short_count": len(blocked_s),
+        },
         "pit_health": pit_h,
         "markdown": markdown,
     }
@@ -164,21 +245,86 @@ def build_premarket_cockpit_brief(state_path: Path = DESK_STATE_PATH) -> dict[st
     return payload
 
 
+def build_post_close_review_brief(state_path: Path = DESK_STATE_PATH) -> dict[str, Any]:
+    """v5.8.0 每日收盘复盘卡：回填 V3 决策台账实盘收益 + 总结持仓表现与明日观察线。"""
+    now_cst = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M 北京时间")
+    backfill_info: dict[str, Any] = {}
+    try:
+        from quant_studio.analytics.v3_decision_ledger import backfill_v3_ledger_outcomes
+
+        backfill_info = backfill_v3_ledger_outcomes() or {}
+    except Exception as exc:
+        backfill_info = {"error": str(exc)}
+
+    brief = build_premarket_cockpit_brief(state_path=state_path, market_session="ALL")
+    rb = brief.get("risk_budget") or {}
+    ls_sum = brief.get("long_short_summary") or {}
+    mg = ls_sum.get("macro_governance") or {}
+
+    lines = [
+        f"### 📒 每日收盘复盘与明日观察卡（{now_cst} · `{MODEL_VERSION}`）",
+        f"- **决策台账实盘回填**：更新 `{backfill_info.get('updated_rows', 0)}` 条 ｜ 累计成熟样本 `{backfill_info.get('matured_20d_samples', 0)}` 条",
+        f"- **账户回撤状态**：`{rb.get('tier', 'NORMAL')}`（回撤 `{rb.get('drawdown_pct', 0.0):+.2f}%`）",
+        f"- **收盘宏观风控**：压力 `{mg.get('geo_stress_score', 'N/A')}/100` (`{mg.get('geo_risk_level', 'N/A')}`) ｜ 综合上限 `{mg.get('combined_gross_cap_pct', 'N/A')}%` ｜ {'⛔ 冻结新开仓' if mg.get('long_frozen') else '✅ 正常'}",
+        f"- **明日多空初筛**：多头候选 `{ls_sum.get('long_count', 0)}` 只 ｜ 空头候选 `{ls_sum.get('short_count', 0)}` 只 ｜ 防逼空拦截 `{ls_sum.get('blocked_short_count', 0)}` 只",
+    ]
+    watch_rows = brief.get("watch_trigger_alerts") or []
+    if watch_rows:
+        lines.append("\n**👀 明日重点观察位**")
+        for ar in watch_rows[:5]:
+            flag = "🚨 已触及" if ar.get("breached") else "👀 跟踪"
+            lines.append(f"- {flag} **{ar['ticker']} ({ar['label']})**：收盘 `{ar['last_price']}` vs 触发位 `{ar['trigger_price']}`（`{ar['dist_pct']:+.2f}%`）")
+
+    return {
+        "model_version": MODEL_VERSION,
+        "generated_at_cst": now_cst,
+        "backfill": backfill_info,
+        "markdown": "\n".join(lines),
+    }
+
+
 def main() -> None:
     import sys
 
     alerts_only = "--alerts-only" in sys.argv
-    payload = build_premarket_cockpit_brief()
+    close_review = "--close-review" in sys.argv
+    session = "ALL"
+    if "--session" in sys.argv:
+        idx = sys.argv.index("--session")
+        if idx + 1 < len(sys.argv):
+            session = sys.argv[idx + 1].strip().upper() or "ALL"
+
     webhook = os.environ.get("FEISHU_WEBHOOK_URL", "").strip()
+    secret = os.environ.get("FEISHU_WEBHOOK_SECRET", "").strip() or None
+
+    if close_review:
+        rev = build_post_close_review_brief()
+        delivered = False
+        if webhook:
+            delivered = bool(
+                send_feishu_card(
+                    title=f"📒 Quant Studio 每日收盘复盘与明日观察（{MODEL_VERSION}）",
+                    markdown_body=rev["markdown"],
+                    template="blue",
+                    webhook_url=webhook,
+                    secret=secret,
+                )
+            )
+        print(json.dumps({"mode": "close_review", "delivered": delivered}, ensure_ascii=False))
+        print(rev["markdown"])
+        return
+
+    payload = build_premarket_cockpit_brief(market_session=session)
     breached = [a for a in (payload.get("watch_trigger_alerts") or []) if a.get("breached")]
 
     delivered = False
     should_send = bool(webhook) and ((not alerts_only) or bool(breached))
     if should_send:
+        sess_cn = {"HK": "港股 08:30 盘前", "US": "美股 21:00 盘前", "ALL": "美港股盘前"}.get(session, session)
         title = (
-            f"🚨 Quant Studio v4.8 盘中破位/触发告警（{len(breached)} 条触发）"
+            f"🚨 Quant Studio 盘中破位/触发告警（{len(breached)} 条 · {MODEL_VERSION}）"
             if alerts_only
-            else "🎛️ Quant Studio v4.8 盘前交易台自动检查清单"
+            else f"🎛️ Quant Studio {sess_cn}多空推荐与对冲清单（{MODEL_VERSION}）"
         )
         delivered = bool(
             send_feishu_card(
@@ -186,13 +332,12 @@ def main() -> None:
                 markdown_body=payload["markdown"],
                 template="red" if (breached or payload["risk_budget"]["tier"] == "LOCKDOWN") else ("orange" if payload["risk_budget"]["tier"] == "CAUTION" else "blue"),
                 webhook_url=webhook,
-                secret=os.environ.get("FEISHU_WEBHOOK_SECRET", "").strip() or None,
+                secret=secret,
             )
         )
 
-    # 记录明确的飞书送达回执，便于 QA 与审计核查
     payload["feishu_receipt"] = {
-        "mode": "alerts_only" if alerts_only else "full_premarket_brief",
+        "mode": "alerts_only" if alerts_only else f"premarket_{session.lower()}",
         "webhook_configured": bool(webhook),
         "breached_alerts_count": len(breached),
         "delivered": delivered,
