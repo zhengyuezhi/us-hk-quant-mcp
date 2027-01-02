@@ -730,10 +730,10 @@ def run_long_short_recommendation(
             chain_id, chain_lbl = classify_theme_chain(sym)
             name = get_ticker_name(sym)
 
-            # 1) 做多评估（复用单一 FusionSignalEngine）
+            # 1) 做多评估（复用单一 FusionSignalEngine，严格与 MCP diagnose_stock / Alpha Terminal 同口径 intraday_interval="1h"）
             f_rep = fusion_engine.evaluate(
                 sym,
-                intraday_interval="1d",
+                intraday_interval="1h",
                 base_single_cap_pct=max(1.0, float(alloc["base_single_long_cap_pct"] or 10.0)),
                 regime_report=regime,
                 geo_report=geo,
