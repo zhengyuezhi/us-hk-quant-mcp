@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2027-01-01 21:48 UTC",
+  "generated_at_utc": "2027-01-02 01:58 UTC",
   "market": "BOTH (60% US / 40% HK)",
   "combined_metrics": {
     "total_return_pct": 67.16,
@@ -137,7 +137,7 @@
         "sample_dates": 673,
         "rank_ic_mean": 0.0698,
         "rank_ic_std": 0.3239,
-        "icir": 0.215,
+        "icir": 0.216,
         "top_minus_bottom_ann_pct": 51.4,
         "is_monotonic": true,
         "passed_gate": true
@@ -207,7 +207,7 @@
         "factor_name": "mom_60_skip5",
         "forward_days": 20,
         "sample_dates": 654,
-        "rank_ic_mean": 0.024,
+        "rank_ic_mean": 0.0241,
         "rank_ic_std": 0.285,
         "icir": 0.084,
         "top_minus_bottom_ann_pct": -3.43,
@@ -229,7 +229,7 @@
         "factor_name": "trend_smooth_60",
         "forward_days": 20,
         "sample_dates": 659,
-        "rank_ic_mean": 0.0331,
+        "rank_ic_mean": 0.0332,
         "rank_ic_std": 0.2724,
         "icir": 0.122,
         "top_minus_bottom_ann_pct": 1.0,
