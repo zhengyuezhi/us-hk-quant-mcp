@@ -1,5 +1,5 @@
 """US & HK Quantitative Engineering Studio."""
 
-APP_VERSION = "6.2.4"
+APP_VERSION = "6.2.5"
 MODEL_VERSION = f"quant-studio-v{APP_VERSION}"
 __version__ = APP_VERSION

@@ -20,11 +20,12 @@ import quant_studio.analytics.fundamental_quality as _qs_fq
 import quant_studio.analytics.fusion_engine as _qs_fusion
 import quant_studio.analytics.long_short_engine as _qs_ls
 import quant_studio.analytics.rebalance_blotter as _qs_blotter
+import quant_studio.notify.feishu as _qs_feishu
 
-# v6.2.2 Streamlit Cloud 热重载防陈旧子模块守卫：确保 UI 与 MCP 永远跑在同一份最新引擎代码上
-_EXPECTED_APP_VERSION = "6.2.4"
+# v6.2.5 Streamlit Cloud 热重载防陈旧子模块守卫：确保 UI 与 MCP 永远跑在同一份最新引擎代码上
+_EXPECTED_APP_VERSION = "6.2.5"
 if getattr(_qs_pkg, "APP_VERSION", "") != _EXPECTED_APP_VERSION or getattr(_qs_geo, "_GEO_REV", 0) < 5:
-    for _m in (_qs_pkg, _qs_cn, _qs_geo, _qs_altf, _qs_fund, _qs_news, _qs_fq, _qs_fusion, _qs_ls, _qs_blotter):
+    for _m in (_qs_pkg, _qs_cn, _qs_geo, _qs_altf, _qs_fund, _qs_news, _qs_fq, _qs_fusion, _qs_ls, _qs_blotter, _qs_feishu):
         try:
             importlib.reload(_m)
         except Exception:
@@ -42,7 +43,7 @@ from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.news_events import fetch_news_event_report
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 
-_SHARED_CACHE_REV = 20
+_SHARED_CACHE_REV = 21
 
 
 def get_secret(key: str, default: str = "") -> str:
@@ -117,19 +118,31 @@ def _send_feishu_otp_card(code: str) -> tuple[bool, str]:
     if not webhook:
         return False, "未配置 FEISHU_WEBHOOK_URL"
     try:
-        from quant_studio.notify.feishu import send_feishu_structured_card
+        import quant_studio.notify.feishu as _feishu_mod
+
+        if not hasattr(_feishu_mod, "send_feishu_structured_card"):
+            _feishu_mod = importlib.reload(_feishu_mod)
 
         now_cst = datetime.now(tz=timezone(timedelta(hours=8))).strftime("%H:%M:%S BJT")
         secret = get_secret("FEISHU_WEBHOOK_SECRET") or None
         # v6.2.0 验证码极简安全卡片：靛蓝工具色，大字 6 位码，无按钮/无KPI/无标签（防误点与防泄露系统信息）
-        resp = send_feishu_structured_card(
-            title="🔐 登录一次性授权码",
-            template="indigo",
-            headline=f"本次登录验证码：**{code}**\n\n有效期 **5 分钟**（生成于 {now_cst}，最多尝试 3 次）",
-            minimal_mode=True,
-            webhook_url=webhook,
-            secret=secret,
-        )
+        if hasattr(_feishu_mod, "send_feishu_structured_card"):
+            resp = _feishu_mod.send_feishu_structured_card(
+                title="🔐 登录一次性授权码",
+                template="indigo",
+                headline=f"本次登录验证码：**{code}**\n\n有效期 **5 分钟**（生成于 {now_cst}，最多尝试 3 次）",
+                minimal_mode=True,
+                webhook_url=webhook,
+                secret=secret,
+            )
+        else:
+            resp = _feishu_mod.send_feishu_card(
+                title="🔐 登录一次性授权码",
+                markdown_body=f"本次登录验证码：**{code}**\n\n有效期 **5 分钟**（生成于 {now_cst}，最多尝试 3 次）",
+                template="indigo",
+                webhook_url=webhook,
+                secret=secret,
+            )
         ok = isinstance(resp, dict) and (resp.get("code", 0) == 0 and resp.get("StatusCode", 0) == 0)
         return (True, "ok") if ok else (False, f"飞书返回异常：{resp}")
     except Exception as exc:
