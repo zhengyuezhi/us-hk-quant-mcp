@@ -21,7 +21,7 @@ from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.news_events import fetch_news_event_report
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 
-_SHARED_CACHE_REV = 2
+_SHARED_CACHE_REV = 3
 
 
 def get_secret(key: str, default: str = "") -> str:
@@ -133,9 +133,9 @@ def render_admin_gate(
         return True
 
     _raw_2fa = get_secret("ENABLE_FEISHU_2FA", "true").lower()
-    feishu_2fa_enabled = (_raw_2fa not in {"0", "false", "no", "off"}) and bool(
-        get_secret("FEISHU_WEBHOOK_URL")
-    )
+    _want_2fa = _raw_2fa not in {"0", "false", "no", "off"}
+    _has_webhook = bool(get_secret("FEISHU_WEBHOOK_URL"))
+    feishu_2fa_enabled = _want_2fa and _has_webhook
 
     auth_key = "_admin_authenticated"
     pwd_ok_key = "_admin_pwd_passed"
@@ -149,7 +149,13 @@ def render_admin_gate(
     with st.sidebar:
         ok = bool(st.session_state[auth_key])
         if ok:
-            st.caption("🔓 管理员已认证" + (" (飞书 2FA)" if feishu_2fa_enabled else ""))
+            if feishu_2fa_enabled:
+                st.caption("🔓 管理员已认证 (飞书 2FA 已生效)")
+            elif _want_2fa and not _has_webhook:
+                st.caption("🔓 管理员已认证")
+                st.warning("⚠️ 飞书 2FA 未激活：Streamlit Cloud Secrets 中未检测到 `FEISHU_WEBHOOK_URL`，请在右下角 Manage app → Settings → Secrets 中添加后即可生效。")
+            else:
+                st.caption("🔓 管理员已认证")
             if st.button("退出登录", key=f"{sidebar_key}_logout", width="stretch"):
                 st.session_state[auth_key] = False
                 st.session_state[pwd_ok_key] = False
@@ -173,7 +179,12 @@ def render_admin_gate(
                 else:
                     st.error("❌ 密码错误")
             else:
-                st.caption("🔒 请输入管理员口令解锁" + ("（通过后自动发送飞书 6 位授权码）" if feishu_2fa_enabled else ""))
+                if feishu_2fa_enabled:
+                    st.caption("🔒 请输入管理员口令解锁（通过后自动发送飞书 6 位授权码）")
+                elif _want_2fa and not _has_webhook:
+                    st.caption("🔒 请输入管理员口令解锁（⚠️ 尚未在 Streamlit Secrets 配置 FEISHU_WEBHOOK_URL，暂为单层口令）")
+                else:
+                    st.caption("🔒 请输入管理员口令解锁")
         else:
             # 第二层：飞书 6 位一次性授权码
             if st.session_state.get(otp_err_key):

@@ -14,7 +14,7 @@ import quant_studio.screener.universe as _universe_mod
 import quant_studio.ui.theme as _theme_mod
 import quant_studio.ui.shared_cache as _sc_mod
 
-if getattr(_sc_mod, "_SHARED_CACHE_REV", 0) < 2:
+if getattr(_sc_mod, "_SHARED_CACHE_REV", 0) < 3:
     _sc_mod = importlib.reload(_sc_mod)
 cached_geo_report = _sc_mod.cached_geo_report
 cached_hmm_regime = _sc_mod.cached_hmm_regime
