@@ -31,13 +31,18 @@ from quant_studio.screener.universe import get_ticker_name
 logger = logging.getLogger(__name__)
 _LONG_SHORT_REV = 1
 
+# v6.0.0 扩充高流动性机构扫描池：美股 30 只（科技/半导体/金融/能源/医疗/消费龙头）+ 港股 25 只（互联网/金融/能源/电信/半导体/消费龙头）
 DEFAULT_LS_UNIVERSE_US = [
-    "NVDA", "AAPL", "MSFT", "META", "AMZN", "GOOGL", "TSLA", "AMD",
-    "PLTR", "CRM", "AVGO", "NFLX", "INTC", "SMCI", "DELL", "SNOW",
+    "NVDA", "AAPL", "MSFT", "META", "AMZN", "GOOGL", "TSLA", "AMD", "AVGO", "NFLX",
+    "PLTR", "CRM", "ORCL", "INTC", "SMCI", "DELL", "MU", "QCOM", "ASML", "TSM",
+    "JPM", "GS", "BAC", "XOM", "CVX", "LLY", "UNH", "WMT", "COST", "UBER",
 ]
 DEFAULT_LS_UNIVERSE_HK = [
     "0700.HK", "9988.HK", "1810.HK", "3690.HK", "0941.HK",
     "1211.HK", "0981.HK", "9618.HK", "9888.HK", "2015.HK",
+    "9999.HK", "1024.HK", "0005.HK", "0939.HK", "1398.HK",
+    "3988.HK", "0883.HK", "0857.HK", "1088.HK", "0002.HK",
+    "1299.HK", "0388.HK", "2318.HK", "0175.HK", "9868.HK",
 ]
 
 INVERSE_ETF_MAP: dict[str, dict[str, Any]] = {
@@ -680,7 +685,7 @@ def run_long_short_recommendation(
     elif mkt == "HK":
         universe = list(DEFAULT_LS_UNIVERSE_HK)
     else:
-        universe = list(DEFAULT_LS_UNIVERSE_US[:10]) + list(DEFAULT_LS_UNIVERSE_HK[:8])
+        universe = list(DEFAULT_LS_UNIVERSE_US) + list(DEFAULT_LS_UNIVERSE_HK)
 
     regime = MarketRegimeAnalyzer().evaluate()
     geo = fetch_geopolitical_report()
@@ -905,6 +910,10 @@ def run_long_short_recommendation(
         mk_u = [s for s in universe if (s.endswith(".HK") if mk == "HK" else (not s.endswith(".HK")))]
         mk_long = [x for x in long_candidates if x.get("market") == mk]
         mk_short = [x for x in short_candidates if x.get("market") == mk]
+        for idx_l, item_l in enumerate(mk_long, start=1):
+            item_l["pool_rank"] = f"第 {idx_l}/{max(len(mk_u), 1)}"
+        for idx_s, item_s in enumerate(mk_short, start=1):
+            item_s["pool_rank"] = f"第 {idx_s}/{max(len(mk_u), 1)}"
         mk_blocked = [x for x in blocked_shorts if (normalize_ticker(x["ticker"]).endswith(".HK") if mk == "HK" else (not normalize_ticker(x["ticker"]).endswith(".HK")))]
         mk_pairs = build_same_chain_pairs(mk_long[:8], mk_short[:8], ohlcv_map)
         markets_out[mk] = {
@@ -916,7 +925,7 @@ def run_long_short_recommendation(
             "universe_scanned": len(mk_u),
             "long_top_n": mk_long[:n_lim],
             "short_top_n": mk_short[:n_lim],
-            "blocked_short_candidates": mk_blocked[:8],
+            "blocked_short_candidates": mk_blocked[:10],
             "same_chain_pairs": mk_pairs,
             "hedge_plan": hedge_by_market[mk],
         }

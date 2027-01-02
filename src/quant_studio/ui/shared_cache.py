@@ -21,7 +21,7 @@ import quant_studio.analytics.fusion_engine as _qs_fusion
 import quant_studio.analytics.rebalance_blotter as _qs_blotter
 
 # v5.5.2 Streamlit Cloud 热重载防陈旧子模块守卫：确保 UI 与 MCP 永远跑在同一份最新引擎代码上
-_EXPECTED_APP_VERSION = "5.9.2"
+_EXPECTED_APP_VERSION = "6.0.0"
 if getattr(_qs_pkg, "APP_VERSION", "") != _EXPECTED_APP_VERSION or getattr(_qs_geo, "_GEO_REV", 0) < 5:
     for _m in (_qs_pkg, _qs_cn, _qs_geo, _qs_altf, _qs_fund, _qs_news, _qs_fq, _qs_fusion, _qs_blotter):
         try:
@@ -41,7 +41,7 @@ from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.news_events import fetch_news_event_report
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 
-_SHARED_CACHE_REV = 12
+_SHARED_CACHE_REV = 13
 
 
 def get_secret(key: str, default: str = "") -> str:
@@ -390,6 +390,14 @@ def _cached_fail_closed_watchlist_impl(items_tuple: tuple[tuple[str, float], ...
     from concurrent.futures import ThreadPoolExecutor
     from quant_studio.screener.universe import get_ticker_name
 
+    # v6.0.0 精选池强制联动黑天鹅冻结闸门（彻底消灭 Home 10% CORE vs Alpha Terminal 0% FREEZE 口径矛盾）
+    _geo_freeze = False
+    try:
+        _geo_now = fetch_geopolitical_report()
+        _geo_freeze = bool(getattr(_geo_now, "freeze_new_entries", False))
+    except Exception:
+        _geo_freeze = False
+
     def _eval_one(pair: tuple[str, float]) -> dict:
         tk, raw_w = pair
         row = {
@@ -407,23 +415,23 @@ def _cached_fail_closed_watchlist_impl(items_tuple: tuple[tuple[str, float], ...
             f_score = float(getattr(f_rep, "fusion_score", 0.0))
             conv = float(getattr(f_rep, "conviction_pct", 0.0))
             veto = bool(getattr(f_rep, "hard_veto", False))
+            is_frozen = _geo_freeze or ("冻结" in str(getattr(f_rep, "action", "")))
             p_win = getattr(f_rep, "prob_up_5d_pct", None)
             if p_win is None:
-                # 尝试从 5 日概率锥补充真实样本外胜率（无真实数据则保持 None -> 显示「数据不足」）
                 try:
                     fc5 = cached_five_day_forecast(tk)
                     if fc5 is not None and getattr(fc5, "prob_up_5d_pct", None) is not None:
                         p_win = float(fc5.prob_up_5d_pct)
                 except Exception:
                     p_win = None
-            passed = (f_score >= 20.0) and (conv >= 55.0) and (not veto)
+            passed = (f_score >= 20.0) and (conv >= 55.0) and (not veto) and (not is_frozen)
             row["fusion_score"] = round(f_score, 1)
             row["conviction_pct"] = round(conv, 1)
             row["p_win_pct"] = round(float(p_win), 1) if isinstance(p_win, (int, float)) else None
-            row["gate_status"] = "PASS" if passed else "NO-TRADE"
+            row["gate_status"] = "FREEZE" if is_frozen else ("PASS" if passed else "NO-TRADE")
             row["weight"] = float(raw_w) if passed else 0.0
         except Exception:
-            row["gate_status"] = "NO-TRADE"
+            row["gate_status"] = "FREEZE" if _geo_freeze else "NO-TRADE"
             row["weight"] = 0.0
         return row
 

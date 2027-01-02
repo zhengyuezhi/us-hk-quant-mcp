@@ -61,7 +61,7 @@ render_admin_gate(sidebar_key="inst_alpha_pwd", require_login=True)
 render_page_header(
     title="Institutional Alpha & Forecast Desk · 机构级预测与风控实验室",
     subtitle="三重障碍策略预测 × 证据归因瀑布图 × 正交因子 ICIR 门禁 × 树状 HERC × 实盘滑点对账",
-    badge_text=f"INSTITUTIONAL DESK v{__import__('quant_studio').APP_VERSION} · LIVE",
+    badge_text=f"INSTITUTIONAL DESK · {__import__('quant_studio').MODEL_VERSION}",
     badge_level="green",
     data_source="Tencent/Yahoo · Fail-Closed Fusion + Institutional Snapshot",
 )
@@ -745,7 +745,7 @@ with tab_ls:
     )
     lc1, lc2, lc3, lc4 = st.columns([1.1, 0.9, 1.0, 1.2])
     ls_mkt = lc1.selectbox("扫描市场", ["ALL", "US", "HK"], index=0, key="ls_mkt")
-    ls_topn = lc2.number_input("多空各展示 Top N", min_value=2, max_value=10, value=5, step=1, key="ls_topn")
+    ls_topn = lc2.number_input("每市场多空各展示 Top N", min_value=2, max_value=10, value=10, step=1, key="ls_topn")
     ls_target_beta = lc3.slider("存量对冲目标净 Beta", min_value=0.0, max_value=0.60, value=0.30, step=0.05, key="ls_beta")
     ls_allow_direct = lc4.checkbox("显示直接融券做空（需融券权限）", value=False, key="ls_direct")
     ls_custom = st.text_input("自定义扫描池（可选，逗号分隔，如 NVDA,AMD,INTC,0700.HK,9988.HK；留空用默认高流动性池）", value="", key="ls_custom")
@@ -779,28 +779,29 @@ with tab_ls:
         us_cap_ui = (mkt_caps_ui.get("US") or {}).get("cap_pct", mg.get("combined_gross_cap_pct", 0))
         hk_cap_ui = (mkt_caps_ui.get("HK") or {}).get("cap_pct", mg.get("combined_gross_cap_pct", 0))
         m1.metric("目标净敞口 (Net Exposure)", str(mg.get("target_net_exposure_range", "N/A")))
-        m2.metric("🇺🇸 美股 / 🇭🇰 港股上限", f"US {us_cap_ui}% / HK {hk_cap_ui}%", "做多已冻结" if mg.get("long_frozen") else "按各自 HMM 分市场计算")
+        m2.metric("US / HK 分市场上限", f"US {us_cap_ui}% / HK {hk_cap_ui}%", "做多已冻结" if mg.get("long_frozen") else "按各自 HMM 分市场计算")
         m3.metric("单票方向性空头上限", f"≤ {mg.get('base_single_directional_short_cap_pct')}%", "HIGH_ALERT 已砍半" if mg.get("long_frozen") else "常规上限")
         m4.metric("组合空头总上限", f"≤ {mg.get('max_portfolio_short_pct')}% NAV", f"扫描 {ls_res.get('universe_scanned', 0)} 只")
 
-        # v5.9.0 彻底分市场渲染（🇺🇸 美股独立区 · USD vs 🇭🇰 港股独立区 · HKD，绝不混排）
+        # v6.0.0 彻底分市场渲染（专业 US / HK 标题，替换国旗 emoji，明确金额单位 USD/HKD，空池默认展开被拦名单）
         markets_map = ls_res.get("markets") or {}
-        for mk_key, mk_title in [("US", "🇺🇸 美股多空与对冲区（US Equities · USD · 支持碎股）"), ("HK", "🇭🇰 港股多空与对冲区（HK Equities · HKD · 整手交易）")]:
+        for mk_key, mk_title in [("US", "[US] 美股多空与对冲区（USD · 支持碎股）"), ("HK", "[HK] 港股多空与对冲区（HKD · 整手交易）")]:
             mk_data = markets_map.get(mk_key)
             if not mk_data:
                 continue
             ccy_sym = "HK$" if mk_key == "HK" else "$"
+            ccy_code = "HKD" if mk_key == "HK" else "USD"
             st.markdown("---")
-            st.subheader(f"{mk_title} ｜ 市场上限 `{mk_data.get('market_cap_pct')}%`（HMM `{mk_data.get('hmm_multiplier')}` · 扫描 `{mk_data.get('universe_scanned')}` 只）")
+            st.subheader(f"{mk_title} ｜ 市场上限 {mk_data.get('market_cap_pct')}%（HMM {mk_data.get('hmm_multiplier')} · 扫描 {mk_data.get('universe_scanned')} 只）")
 
             hp_m = mk_data.get("hedge_plan") or {}
             if hp_m.get("has_holdings"):
                 hk1, hk2, hk3, hk4 = st.columns(4)
-                hk1.metric(f"{mk_key} 持仓市值 ({hp_m.get('currency')})", f"{ccy_sym}{hp_m.get('total_mv_local', 0):,.2f}", f"Beta({hp_m.get('benchmark')}) {hp_m.get('portfolio_beta')}")
+                hk1.metric(f"{mk_key} 持仓市值 ({ccy_code})", f"{ccy_sym}{hp_m.get('total_mv_local', 0):,.2f}", f"Beta({hp_m.get('benchmark')}) {hp_m.get('portfolio_beta')}")
                 hk2.metric("大盘跳空 -5% 预计损失", f"-{ccy_sym}{hp_m.get('gap_5pct_est_loss_local', 0):,.2f}", f"-10% 约 -{ccy_sym}{hp_m.get('gap_10pct_est_loss_local', 0):,.2f}", delta_color="inverse")
                 etf_rec = hp_m.get("recommended_inverse_etf") or {}
                 hk3.metric(
-                    f"推荐反向 ETF ({etf_rec.get('ticker', '')})",
+                    f"推荐反向 ETF ({etf_rec.get('ticker', '')}) 投入金额({ccy_code})",
                     f"半额 {ccy_sym}{etf_rec.get('half_hedge_cash_local', 0):,.2f} / 全额 {ccy_sym}{etf_rec.get('full_hedge_cash_local', 0):,.2f}",
                     f"杠杆 {etf_rec.get('leverage')}x · 占持仓 {etf_rec.get('half_hedge_pct_of_holdings', 0)}% / {etf_rec.get('full_hedge_pct_of_holdings', 0)}%",
                 )
@@ -820,7 +821,9 @@ with tab_ls:
                 st.markdown(f"#### 🟢 {mk_key} 做多推荐池（独立 Top-N）")
                 l_recs = mk_data.get("long_top_n") or []
                 if not l_recs:
-                    st.caption(f"当前 {mk_key} 扫描池内暂无达到融合多头门槛（≥ +20）的标的。")
+                    st.info(
+                        f"⛔ 当前 {mk_key} 做多池为空：{'黑天鹅风控已冻结新开仓' if mg.get('long_frozen') else '扫描池内暂无达到融合多头门槛（≥ +20）的标的'}，宁缺毋滥不硬凑。"
+                    )
                 else:
                     st.dataframe(
                         pd.DataFrame(
@@ -846,7 +849,9 @@ with tab_ls:
                 st.markdown(f"#### 🔴 {mk_key} 做空独立推荐池（5 门禁 + 4 因子）")
                 s_recs = mk_data.get("short_top_n") or []
                 if not s_recs:
-                    st.caption(f"当前 {mk_key} 扫描池内暂无同时通过 5 条硬门禁且满足「空头 4 因子 ≥60 & 趋势破位 ≥15」的做空标的。")
+                    st.info(
+                        f"⚪ 当前 {mk_key} 做空池为空（0/{mk_data.get('universe_scanned')} 只）：无同时通过 5 条防逼空硬门禁与独立 4 因子 ≥60 的标的，详见下方已拦截明细。"
+                    )
                 else:
                     st.dataframe(
                         pd.DataFrame(
@@ -900,6 +905,6 @@ with tab_ls:
 
             blocked = mk_data.get("blocked_short_candidates") or []
             if blocked:
-                with st.expander(f"🛡️ {mk_key} Fail-Closed 门禁已拦截 {len(blocked)} 只高危做空候选", expanded=False):
+                with st.expander(f"🛡️ {mk_key} Fail-Closed 门禁已拦截 {len(blocked)} 只高危做空候选（防逼空/低流动性/临近财报）", expanded=(len(s_recs) == 0)):
                     for b in blocked:
                         st.markdown(f"- **`{b['ticker']}` ({b['name']})** 空头分 {b['short_score']} → `NO-TRADE`：{'；'.join(b['block_reasons'])}")

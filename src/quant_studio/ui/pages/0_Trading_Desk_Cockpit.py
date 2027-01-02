@@ -418,7 +418,7 @@ with tab_desk:
                 ]
                 from quant_studio.ui.theme import render_split_market_dataframe
 
-                render_split_market_dataframe(pd.DataFrame(rows), ticker_col="代码")
+                render_split_market_dataframe(pd.DataFrame(rows), ticker_col="代码", show_empty_markets=True)
 
             rs_audit = rep.get("same_chain_rs_audit") or []
             if rs_audit:

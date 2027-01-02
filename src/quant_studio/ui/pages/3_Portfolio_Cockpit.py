@@ -587,7 +587,7 @@ else:
         ]
         from quant_studio.ui.theme import render_split_market_dataframe
 
-        render_split_market_dataframe(port_df[show_cols], ticker_col="代码")
+        render_split_market_dataframe(port_df[show_cols], ticker_col="代码", show_empty_markets=True)
 
         c_left, c_right = st.columns(2)
         with c_left:

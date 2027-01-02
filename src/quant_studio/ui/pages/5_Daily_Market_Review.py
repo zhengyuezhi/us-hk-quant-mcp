@@ -264,7 +264,7 @@ with c_up:
     st.markdown('<div class="rv-card-title" style="color:#34D399;">🟢 强势领涨 TOP 5</div>', unsafe_allow_html=True)
     up_df = pd.DataFrame(
         [
-            {"代码": r["ticker"], "名称": get_ticker_name(r["ticker"]), "现价": r["last_price"], "当日(%)": r["chg_1d_pct"]}
+            {"代码": r["ticker"], "名称": get_ticker_name(r["ticker"]), "当日(%)": f"{float(r['chg_1d_pct']):+.2f}%", "现价": r["last_price"]}
             for r in review.get("top_gainers", [])
         ]
     )
@@ -276,7 +276,7 @@ with c_dn:
     st.markdown('<div class="rv-card-title" style="color:#FB7185;">🔴 弱势领跌 TOP 5</div>', unsafe_allow_html=True)
     dn_df = pd.DataFrame(
         [
-            {"代码": r["ticker"], "名称": get_ticker_name(r["ticker"]), "现价": r["last_price"], "当日(%)": r["chg_1d_pct"]}
+            {"代码": r["ticker"], "名称": get_ticker_name(r["ticker"]), "当日(%)": f"{float(r['chg_1d_pct']):+.2f}%", "现价": r["last_price"]}
             for r in review.get("top_losers", [])
         ]
     )

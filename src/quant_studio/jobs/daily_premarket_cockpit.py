@@ -151,14 +151,14 @@ def build_premarket_cockpit_brief(
         if not c.get("passed"):
             lines.append(f"  - 🔴 `NO-TRADE` **{c['ticker']}**（融合分 `{c['fusion_score']}` ｜ 置信度 `{c['conviction_pct']}%`）")
 
-    # v5.8.0 接入多空双边推荐 + 存量对冲方案（港股 08:30 / 美股 21:00 主力盘前卡，带失效条件/止损/as_of）
+    # v6.0.0 接入美股 30 / 港股 25 扩池 Top-10 做多/做空拆双卡推送（宁缺毋滥 Fail-Closed + 池内排名分位）
     ls_res: dict[str, Any] = {}
     try:
         from quant_studio.analytics.long_short_engine import run_long_short_recommendation
 
         ls_res = run_long_short_recommendation(
             market=market_session,
-            top_n=4,
+            top_n=10,
             allow_direct_short=False,
             holdings=state.get("holdings") or [],
             target_net_beta=0.30,
@@ -235,6 +235,82 @@ def build_premarket_cockpit_brief(
     s_recs = ls_res.get("short_recommendations") or []
     blocked_s = ls_res.get("blocked_short_candidates") or []
 
+    # v6.0.0 生成每个市场独立的「做多 Top-10 卡」与「做空 Top-10 & 对冲卡」（每只 1 行紧凑格式，避免单卡塞 20 只变小字墙）
+    dual_cards: list[dict[str, str]] = []
+    for mk_key, mk_cn in [("US", "美股 US"), ("HK", "港股 HK")]:
+        mk_d = markets_map.get(mk_key)
+        if not mk_d:
+            continue
+        ccy_s = "HK$" if mk_key == "HK" else "$"
+        cap_m = mk_d.get("market_cap_pct")
+        scanned_m = mk_d.get("universe_scanned", 0)
+        l_list = mk_d.get("long_top_n") or []
+        s_list = mk_d.get("short_top_n") or []
+        blk_list = mk_d.get("blocked_short_candidates") or []
+        hp_m = mk_d.get("hedge_plan") or {}
+
+        # 卡 1：做多 Top-10
+        l_lines = [
+            f"**📊 宏观口径（`{now_cst}` · `{MODEL_VERSION}`）**：压力 `{mg.get('geo_stress_score')}/100` (`{mg.get('geo_risk_level')}`) ｜ **{mk_cn} 仓位上限 `{cap_m}%`**（扫描 `{scanned_m}` 只）",
+            "",
+        ]
+        if mg.get("long_frozen"):
+            l_lines.append("⛔ **今日做多新开仓全面冻结**（黑天鹅/高危防护生效，0 只可买，严禁追高，请先看做空/对冲卡保护存量）。")
+        elif not l_list:
+            l_lines.append(f"⚪ 今日 {mk_cn} 池（{scanned_m} 只）无达到融合多头硬门槛（≥+20 且无避雷）的标的，宁缺毋滥空仓观望。")
+        else:
+            l_lines.append(f"**🟢 {mk_cn} 做多 Top-{len(l_list)}（最多 10 只 · 含排名/止损/失效条件）**")
+            for x in l_list[:10]:
+                rk = x.get("pool_rank", "")
+                l_lines.append(
+                    f"- **{x['ticker']} {x['name']}**（{rk}）｜ 融合 `{x['fusion_score']:+.1f}` ｜ 上限 `{x['suggested_max_weight_pct']}%` ｜ 止损 `{ccy_s}{x['stop_loss']}` ｜ 目标 `{ccy_s}{x['take_profit']}`"
+                )
+        dual_cards.append({
+            "market": mk_key,
+            "side": "LONG",
+            "title": f"🟢 [{mk_cn}] 盘前做多 Top-10 推荐卡（上限 {cap_m}% · {MODEL_VERSION}）",
+            "template": "red" if mg.get("long_frozen") else "green",
+            "markdown": "\n".join(l_lines),
+        })
+
+        # 卡 2：做空 Top-10 + 存量对冲
+        s_lines = [
+            f"**📊 宏观口径（`{now_cst}` · `{MODEL_VERSION}`）**：压力 `{mg.get('geo_stress_score')}/100` (`{mg.get('geo_risk_level')}`) ｜ 单票方向性空头上限 `≤{mg.get('base_single_directional_short_cap_pct')}%` ｜ 组合总空头 `≤{mg.get('max_portfolio_short_pct')}%`",
+            "",
+        ]
+        if not s_list:
+            s_lines.append(f"⚪ 今日 {mk_cn} 池（{scanned_m} 只）**0 只**同时通过 5 条防逼空硬门禁与独立 4 因子 ≥60，宁缺毋滥不凑数。")
+            if blk_list:
+                s_lines.append("\n**🛡️ 防逼空门禁拦截 Top-3（严禁追空）：**")
+                for b in blk_list[:3]:
+                    s_lines.append(f"- `{b['ticker']}` {b['name']}（空头分 `{b['short_score']}`）：{b['block_reasons'][0]}")
+        else:
+            s_lines.append(f"**🔴 {mk_cn} 做空 Top-{len(s_list)}（最多 10 只 · 5 门禁 + 4 因子 ≥60）**")
+            for x in s_list[:10]:
+                inv0 = (x.get("execution_instruments") or [{}])[0]
+                rk = x.get("pool_rank", "")
+                s_lines.append(
+                    f"- **{x['ticker']} {x['name']}**（{rk}）｜ 空头分 `{x['short_score']}` ｜ 上限 `≤{x['suggested_max_weight_pct']}%` ｜ 上方止损 `{ccy_s}{x['stop_loss_above']}`/MA20失效 ｜ 工具 `{inv0.get('ticker', 'Put')}`"
+                )
+        if hp_m.get("has_holdings"):
+            etf_r = hp_m.get("recommended_inverse_etf") or {}
+            s_lines.extend([
+                "",
+                f"**🛡️ {mk_cn} 存量对冲方案（市值 `{ccy_s}{hp_m.get('total_mv_local', 0):,.2f}` · Beta `{hp_m.get('portfolio_beta')}`）：**",
+                f"- 反向 ETF **`{etf_r.get('ticker')}`（{etf_r.get('leverage')}x）**：半额 `{ccy_s}{etf_r.get('half_hedge_cash_local', 0):,.2f}`（`{etf_r.get('half_hedge_pct_of_holdings', 0)}%`）｜ 全额 `{ccy_s}{etf_r.get('full_hedge_cash_local', 0):,.2f}`（`{etf_r.get('full_hedge_pct_of_holdings', 0)}%`）",
+                f"- {etf_r.get('decay_warning', '')}",
+            ])
+        else:
+            s_lines.extend(["", f"**🛡️ 存量对冲**：{hp_m.get('message', '当前无该市场存量持仓。')}"])
+
+        dual_cards.append({
+            "market": mk_key,
+            "side": "SHORT_HEDGE",
+            "title": f"🔴 [{mk_cn}] 盘前做空 Top-10 与存量对冲卡（{MODEL_VERSION}）",
+            "template": "red" if mg.get("long_frozen") else "orange",
+            "markdown": "\n".join(s_lines),
+        })
+
     markdown = "\n".join(lines)
     payload = {
         "model_version": MODEL_VERSION,
@@ -253,6 +329,7 @@ def build_premarket_cockpit_brief(
             "short_count": len(s_recs),
             "blocked_short_count": len(blocked_s),
         },
+        "dual_cards": dual_cards,
         "pit_health": pit_h,
         "markdown": markdown,
     }
@@ -336,21 +413,30 @@ def main() -> None:
     delivered = False
     should_send = bool(webhook) and ((not alerts_only) or bool(breached))
     if should_send:
-        sess_cn = {"HK": "港股 08:30 盘前", "US": "美股 21:00 盘前", "ALL": "美港股盘前"}.get(session, session)
-        title = (
-            f"🚨 Quant Studio 盘中破位/触发告警（{len(breached)} 条 · {MODEL_VERSION}）"
-            if alerts_only
-            else f"🎛️ Quant Studio {sess_cn}多空推荐与对冲清单（{MODEL_VERSION}）"
-        )
-        delivered = bool(
-            send_feishu_card(
-                title=title,
-                markdown_body=payload["markdown"],
-                template="red" if (breached or payload["risk_budget"]["tier"] == "LOCKDOWN") else ("orange" if payload["risk_budget"]["tier"] == "CAUTION" else "blue"),
-                webhook_url=webhook,
-                secret=secret,
+        if alerts_only:
+            delivered = bool(
+                send_feishu_card(
+                    title=f"🚨 Quant Studio 盘中破位/触发告警（{len(breached)} 条 · {MODEL_VERSION}）",
+                    markdown_body=payload["markdown"],
+                    template="red",
+                    webhook_url=webhook,
+                    secret=secret,
+                )
             )
-        )
+        else:
+            # v6.0.0 每个市场拆发两张紧凑 Top-10 卡片（做多卡 + 做空/对冲卡），彻底杜绝 20 只挤成小字墙
+            cards = payload.get("dual_cards") or []
+            ok_cnt = 0
+            for c in cards:
+                if send_feishu_card(
+                    title=c["title"],
+                    markdown_body=c["markdown"],
+                    template=c["template"],
+                    webhook_url=webhook,
+                    secret=secret,
+                ):
+                    ok_cnt += 1
+            delivered = ok_cnt > 0
 
     payload["feishu_receipt"] = {
         "mode": "alerts_only" if alerts_only else f"premarket_{session.lower()}",

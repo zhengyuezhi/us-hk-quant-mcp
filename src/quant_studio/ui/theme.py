@@ -425,11 +425,17 @@ def render_section_title(icon: str, title: str, tag: str = "") -> None:
     )
 
 
-def _render_single_market_matrix(rows: list[dict], heading: str | None = None) -> None:
+def _render_single_market_matrix(rows: list[dict], heading: str | None = None, pill_cls: str = "qs-pill-us", pill_txt: str = "US") -> None:
     if not rows:
         return
     if heading:
-        st.markdown(f"**{heading}**")
+        st.markdown(
+            f'<div style="display:flex;align-items:center;gap:8px;margin:8px 0 6px 0;">'
+            f'<span class="{pill_cls}" style="font-size:0.72rem;font-weight:700;">{pill_txt}</span>'
+            f'<span style="font-weight:700;color:#F8FAFC;font-size:0.95rem;">{heading}</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
     max_w = max((float(r.get("weight", 0.0)) for r in rows), default=15.0)
     max_w = max(max_w, 15.0)
     has_gate = any("gate_status" in r or "p_win_pct" in r for r in rows)
@@ -437,22 +443,27 @@ def _render_single_market_matrix(rows: list[dict], heading: str | None = None) -
     for r in rows:
         tk = str(r.get("ticker", ""))
         name = str(r.get("name", tk))
-        is_hk = tk.endswith(".HK")
-        mkt_pill = '<span class="qs-pill-hk">HK · 港股</span>' if is_hk else '<span class="qs-pill-us">US · 美股</span>'
         raw_w = float(r.get("raw_weight", r.get("weight", 0.0)))
         gate = str(r.get("gate_status", "PASS" if not has_gate else "NO-TRADE")).upper()
-        is_blocked = gate in ("NO-TRADE", "NO_TRADE", "BLOCKED", "FAIL")
+        is_frozen = gate == "FREEZE"
+        is_blocked = is_frozen or gate in ("NO-TRADE", "NO_TRADE", "BLOCKED", "FAIL")
         eff_w = 0.0 if is_blocked else float(r.get("weight", raw_w))
         bar_pct = 0.0 if eff_w <= 0 else min(100.0, max(4.0, (eff_w / max_w) * 100.0))
 
-        if is_blocked:
-            tier = '<span class="qs-badge qs-badge-red" style="padding:2px 8px;font-size:0.70rem;">NO-TRADE · 门禁拦截</span>'
+        if is_frozen:
+            tier = '<span style="display:inline-block;padding:3px 9px;border-radius:999px;background:#B91C1C;color:#FFFFFF;font-size:0.72rem;font-weight:700;white-space:nowrap;">⛔ FREEZE · 黑天鹅冻结</span>'
+            w_cell = (
+                f'<span class="qs-mono" style="font-weight:700;color:#FCA5A5;">0.00%</span> '
+                f'<span class="qs-mono" style="font-size:0.72rem;color:#64748B;text-decoration:line-through;">({raw_w:.1f}%)</span>'
+            )
+        elif is_blocked:
+            tier = '<span style="display:inline-block;padding:3px 9px;border-radius:999px;background:rgba(244,63,94,0.22);color:#FFE4E6;border:1px solid rgba(251,113,133,0.45);font-size:0.72rem;font-weight:600;white-space:nowrap;">NO-TRADE · 门禁拦截</span>'
             w_cell = (
                 f'<span class="qs-mono" style="font-weight:700;color:#FB7185;">0.00%</span> '
                 f'<span class="qs-mono" style="font-size:0.72rem;color:#64748B;text-decoration:line-through;">({raw_w:.1f}%)</span>'
             )
         else:
-            tier = '<span class="qs-tier-core">CORE · 核心重仓</span>' if eff_w >= 10.0 else '<span class="qs-tier-sat">SATELLITE · 卫星配置</span>'
+            tier = '<span class="qs-tier-core" style="white-space:nowrap;">CORE · 核心重仓</span>' if eff_w >= 10.0 else '<span class="qs-tier-sat" style="white-space:nowrap;">SATELLITE · 卫星配置</span>'
             w_cell = (
                 f'<span class="qs-bar-track"><span class="qs-bar-fill" style="width:{bar_pct:.1f}%;"></span></span>'
                 f'<span class="qs-mono" style="font-weight:700;color:#F8FAFC;">{eff_w:.2f}%</span>'
@@ -464,29 +475,28 @@ def _render_single_market_matrix(rows: list[dict], heading: str | None = None) -
             f_score = r.get("fusion_score")
             p_txt = f"{float(p_win):.1f}%" if isinstance(p_win, (int, float)) else "数据不足"
             f_txt = f"{float(f_score):+.1f}" if isinstance(f_score, (int, float)) else "N/A"
-            extra_td = f'<td class="qs-mono" style="color:#CBD5E1;">{p_txt} / {f_txt}</td>'
+            extra_td = f'<td class="qs-mono" style="color:#CBD5E1;white-space:nowrap;">{p_txt} / {f_txt}</td>'
 
         tr_html.append(
             f'<tr>'
-            f'<td class="qs-mono" style="font-weight:700;color:#F8FAFC;">{tk}</td>'
-            f'<td style="color:#CBD5E1;font-weight:500;">{name}</td>'
-            f'<td>{mkt_pill}</td>'
-            f'<td>{w_cell}</td>'
+            f'<td class="qs-mono" style="font-weight:700;color:#F8FAFC;white-space:nowrap;">{tk}</td>'
+            f'<td style="color:#E2E8F0;font-weight:500;white-space:nowrap;min-width:90px;">{name}</td>'
+            f'<td style="white-space:nowrap;">{w_cell}</td>'
             f'{extra_td}'
-            f'<td>{tier}</td>'
+            f'<td style="white-space:nowrap;">{tier}</td>'
             f'</tr>'
         )
-    extra_th = "<th>P_win / Fusion</th>" if has_gate else ""
+    extra_th = '<th style="white-space:nowrap;">P_win / Fusion</th>' if has_gate else ""
+    # v6.0.0 分表后砍掉冗余 Market 列 + 开启横向滚动与 nowrap，彻底解决公司名逐字换行与徽章截断
     html = (
-        '<div class="qs-matrix-wrap">'
-        '<table class="qs-matrix-table">'
+        '<div class="qs-matrix-wrap" style="overflow-x:auto;">'
+        '<table class="qs-matrix-table" style="min-width:560px;width:100%;">'
         '<thead><tr>'
-        '<th>Ticker · 代码</th>'
-        '<th>Company · 公司名称</th>'
-        '<th>Market · 市场</th>'
-        '<th>Target Weight · 有效仓位</th>'
+        '<th style="white-space:nowrap;">Ticker · 代码</th>'
+        '<th style="white-space:nowrap;">Company · 公司名称</th>'
+        '<th style="white-space:nowrap;">Target Weight · 有效仓位</th>'
         f'{extra_th}'
-        '<th>Gate / Tier · 门禁分级</th>'
+        '<th style="white-space:nowrap;">Gate / Tier · 门禁分级</th>'
         '</tr></thead>'
         f'<tbody>{"".join(tr_html)}</tbody>'
         '</table>'
@@ -499,11 +509,14 @@ def render_split_market_dataframe(
     df: Any,
     *,
     ticker_col: str = "代码",
-    us_label: str = "🇺🇸 美股（US · USD）",
-    hk_label: str = "🇭🇰 港股（HK · HKD · 整手）",
+    us_label: str = "美股（US · USD）",
+    hk_label: str = "港股（HK · HKD · 整手）",
+    show_empty_markets: bool = False,
 ) -> None:
-    """v5.9.1 全站通用分市场表格渲染：自动将任意含美港股的 DataFrame 拆为美股表与港股表两张独立展示。"""
+    """v6.0.0 全站通用分市场表格渲染：采用专业 US/HK 胶囊徽章（替换国旗 emoji）并支持空仓侧显式空状态卡片。"""
     if df is None or getattr(df, "empty", True):
+        if show_empty_markets:
+            st.caption("当前美股与港股均无记录。")
         return
     if ticker_col not in df.columns:
         st.dataframe(df, width="stretch", hide_index=True)
@@ -511,33 +524,45 @@ def render_split_market_dataframe(
     is_hk_mask = df[ticker_col].astype(str).str.upper().str.endswith(".HK")
     us_df = df[~is_hk_mask]
     hk_df = df[is_hk_mask]
-    if (not us_df.empty) and (not hk_df.empty):
-        st.markdown(f"**{us_label}**（{len(us_df)} 只）")
-        st.dataframe(us_df, width="stretch", hide_index=True)
-        st.markdown(f"**{hk_label}**（{len(hk_df)} 只）")
-        st.dataframe(hk_df, width="stretch", hide_index=True)
-    elif not us_df.empty:
-        st.markdown(f"**{us_label}**（{len(us_df)} 只）")
-        st.dataframe(us_df, width="stretch", hide_index=True)
-    else:
-        st.markdown(f"**{hk_label}**（{len(hk_df)} 只）")
-        st.dataframe(hk_df, width="stretch", hide_index=True)
+
+    def _hdr(pill_cls: str, pill_txt: str, label: str, cnt: int) -> None:
+        st.markdown(
+            f'<div style="display:flex;align-items:center;gap:8px;margin:8px 0 4px 0;">'
+            f'<span class="{pill_cls}" style="font-size:0.72rem;font-weight:700;">{pill_txt}</span>'
+            f'<span style="font-weight:700;color:#F8FAFC;font-size:0.92rem;">{label}（{cnt} 只）</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+    if (not us_df.empty) or show_empty_markets:
+        _hdr("qs-pill-us", "US", us_label, len(us_df))
+        if not us_df.empty:
+            st.dataframe(us_df, width="stretch", hide_index=True)
+        else:
+            st.caption("当前无美股记录。")
+
+    if (not hk_df.empty) or show_empty_markets:
+        _hdr("qs-pill-hk", "HK", hk_label, len(hk_df))
+        if not hk_df.empty:
+            st.dataframe(hk_df, width="stretch", hide_index=True)
+        else:
+            st.caption("当前无港股记录。")
 
 
 def render_buy_list_matrix(rows: list[dict]) -> None:
-    """v5.9.0 美港股彻底分表渲染：严格拆分「🇺🇸 美股精选配置池（USD）」与「🇭🇰 港股精选配置池（HKD · 整手）」，绝不跨市场混排。"""
+    """v6.0.0 美港股彻底分表渲染：专业 US/HK 徽章 + 砍掉冗余市场列 + 冻结状态联动。"""
     if not rows:
         return
     us_rows = [r for r in rows if not str(r.get("ticker", "")).upper().endswith(".HK")]
     hk_rows = [r for r in rows if str(r.get("ticker", "")).upper().endswith(".HK")]
     if us_rows and hk_rows:
-        _render_single_market_matrix(us_rows, heading="🇺🇸 美股精选配置池（US Equities · USD · 60% 资产配额）")
+        _render_single_market_matrix(us_rows, heading="美股精选配置池（USD · 60% 资产配额）", pill_cls="qs-pill-us", pill_txt="US")
         st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
-        _render_single_market_matrix(hk_rows, heading="🇭🇰 港股精选配置池（HK Equities · HKD · 40% 资产配额 · 整手交易）")
+        _render_single_market_matrix(hk_rows, heading="港股精选配置池（HKD · 40% 资产配额 · 整手）", pill_cls="qs-pill-hk", pill_txt="HK")
     elif us_rows:
-        _render_single_market_matrix(us_rows, heading="🇺🇸 美股精选配置池（US Equities · USD）")
+        _render_single_market_matrix(us_rows, heading="美股精选配置池（USD）", pill_cls="qs-pill-us", pill_txt="US")
     else:
-        _render_single_market_matrix(hk_rows, heading="🇭🇰 港股精选配置池（HK Equities · HKD · 整手交易）")
+        _render_single_market_matrix(hk_rows, heading="港股精选配置池（HKD · 整手）", pill_cls="qs-pill-hk", pill_txt="HK")
 
 
 def render_quant_ticket_card(
