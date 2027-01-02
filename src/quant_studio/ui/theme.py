@@ -402,14 +402,17 @@ def render_page_header(
     st.markdown(
         f"""
         <div class="qs-header-bar">
-            <div>
+            <div style="flex:1 1 520px;min-width:0;">
                 <div class="qs-title">{title}</div>
                 <div class="qs-subtitle">{subtitle}</div>
-                <div style="font-size:0.74rem;color:#94A3B8;margin-top:6px;font-family:'JetBrains Mono',monospace;">
-                    🕒 as_of: {as_of_str} ｜ 来源: {data_source} ｜ {cal_tag} ｜ 🏷️ {MODEL_VERSION}
+                <div style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;font-size:0.74rem;color:#94A3B8;margin-top:6px;font-family:'JetBrains Mono',monospace;">
+                    <span>🕒 as_of: {as_of_str}</span>
+                    <span>｜ 来源: {data_source}</span>
+                    <span>｜ {cal_tag}</span>
+                    <span style="white-space:nowrap;color:#E2E8F0;font-weight:600;">｜ 🏷️ {MODEL_VERSION}</span>
                 </div>
             </div>
-            <div>{badge_html}</div>
+            <div style="flex:0 0 auto;">{badge_html}</div>
         </div>
         """,
         unsafe_allow_html=True,

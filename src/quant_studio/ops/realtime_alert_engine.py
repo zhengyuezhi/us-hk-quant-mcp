@@ -271,8 +271,9 @@ class RealtimeBlackSwanAlertEngine:
                     changes.append(f"布伦特原油极端急变：{st.last_brent_chg:+.2f}% → {float(brent_chg):+.2f}%")
                     if transition_kind == "NONE":
                         transition_kind = "CROSS_ASSET_SPIKE"
-                if btc_chg is not None and st.last_btc_chg is not None and abs(float(btc_chg) - st.last_btc_chg) >= 5.0:
-                    changes.append(f"BTC 24/7 风险代理极端急变：{st.last_btc_chg:+.2f}% → {float(btc_chg):+.2f}%")
+                btc_thresh = 3.0 if session_state in ("WEEKEND_CLOSED", "OVERNIGHT_CLOSED") else 5.0
+                if btc_chg is not None and st.last_btc_chg is not None and abs(float(btc_chg) - st.last_btc_chg) >= btc_thresh:
+                    changes.append(f"BTC 24/7 风险代理极端急变（阈值 {btc_thresh:.0f}%）：{st.last_btc_chg:+.2f}% → {float(btc_chg):+.2f}%")
                     if transition_kind == "NONE":
                         transition_kind = "CROSS_ASSET_SPIKE"
 

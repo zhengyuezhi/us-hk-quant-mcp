@@ -755,7 +755,11 @@ with tab_ls:
 
     if st.session_state.get("_ls_run_requested", False):
         with st.spinner("正在执行宏观净敞口判定、多头融合评估、独立 4 因子空头门禁扫描与存量 Beta 对冲测算..."):
-            from quant_studio.analytics.long_short_engine import run_long_short_recommendation
+            import quant_studio.analytics.long_short_engine as _ls_mod
+
+            if not hasattr(_ls_mod, "DEFAULT_US_LS_UNIVERSE") or len(getattr(_ls_mod, "DEFAULT_US_LS_UNIVERSE", ())) < 25:
+                _ls_mod = importlib.reload(_ls_mod)
+            run_long_short_recommendation = _ls_mod.run_long_short_recommendation
 
             custom_list = [x.strip() for x in ls_custom.split(",") if x.strip()] or None
             ls_res = run_long_short_recommendation(

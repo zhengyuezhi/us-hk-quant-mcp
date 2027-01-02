@@ -310,6 +310,19 @@ def test_realtime_black_swan_alert_state_machine_and_4_locks(tmp_path):
     # 同等级下小幅跳变 (+10 < 15) 或事件聚类 1->2 抖动不推送
     rc1 = eng_cold.evaluate_snapshot(mk(83, "HIGH_ALERT", True, 2), now=t0 + 300, dry_run=True)
     assert rc1["pushed"] is False and rc1["reason"] == "NO_MATERIAL_CHANGE"
+    # 休市时段 BTC 3.2% 异动触发推送（开市时段需 >=5%）
+    mk_btc = lambda bchg, sess: SimpleNamespace(
+        stress_score=73, risk_level="HIGH_ALERT", freeze_new_entries=True,
+        existing_position_audit_required=True, unpriced_events_count=1,
+        position_haircut=0.55, session_state=sess,
+        data_freshness={"btc_24h_chg_pct": bchg}, black_swan_alerts=[{"title": "BTC shock"}],
+    )
+    eng_btc = RealtimeBlackSwanAlertEngine(audit_log_path=tmp_path / "audit_btc.jsonl")
+    eng_btc.evaluate_snapshot(mk_btc(0.0, "WEEKEND_CLOSED"), now=t0, dry_run=True)
+    assert eng_btc.evaluate_snapshot(mk_btc(-3.2, "WEEKEND_CLOSED"), now=t0 + 300, dry_run=True)["pushed"] is True
+    eng_btc_open = RealtimeBlackSwanAlertEngine(audit_log_path=tmp_path / "audit_btc_open.jsonl")
+    eng_btc_open.evaluate_snapshot(mk_btc(0.0, "US_OPEN"), now=t0, dry_run=True)
+    assert eng_btc_open.evaluate_snapshot(mk_btc(-3.2, "US_OPEN"), now=t0 + 300, dry_run=True)["pushed"] is False
 
     # 3. 冷启动 NORMAL 不推送；升级 ELEVATED 立即推；同状态小波动不推；降级解除推送
     r0 = eng.evaluate_snapshot(mk(30, "NORMAL", False), now=t0, dry_run=True)

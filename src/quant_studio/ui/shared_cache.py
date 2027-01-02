@@ -18,12 +18,13 @@ import quant_studio.data.fundamentals as _qs_fund
 import quant_studio.data.news_events as _qs_news
 import quant_studio.analytics.fundamental_quality as _qs_fq
 import quant_studio.analytics.fusion_engine as _qs_fusion
+import quant_studio.analytics.long_short_engine as _qs_ls
 import quant_studio.analytics.rebalance_blotter as _qs_blotter
 
-# v5.5.2 Streamlit Cloud 热重载防陈旧子模块守卫：确保 UI 与 MCP 永远跑在同一份最新引擎代码上
-_EXPECTED_APP_VERSION = "6.2.1"
+# v6.2.2 Streamlit Cloud 热重载防陈旧子模块守卫：确保 UI 与 MCP 永远跑在同一份最新引擎代码上
+_EXPECTED_APP_VERSION = "6.2.2"
 if getattr(_qs_pkg, "APP_VERSION", "") != _EXPECTED_APP_VERSION or getattr(_qs_geo, "_GEO_REV", 0) < 5:
-    for _m in (_qs_pkg, _qs_cn, _qs_geo, _qs_altf, _qs_fund, _qs_news, _qs_fq, _qs_fusion, _qs_blotter):
+    for _m in (_qs_pkg, _qs_cn, _qs_geo, _qs_altf, _qs_fund, _qs_news, _qs_fq, _qs_fusion, _qs_ls, _qs_blotter):
         try:
             importlib.reload(_m)
         except Exception:
@@ -41,7 +42,7 @@ from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.news_events import fetch_news_event_report
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 
-_SHARED_CACHE_REV = 17
+_SHARED_CACHE_REV = 18
 
 
 def get_secret(key: str, default: str = "") -> str:
