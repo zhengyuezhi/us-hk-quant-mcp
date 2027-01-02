@@ -491,6 +491,35 @@ def _render_single_market_matrix(rows: list[dict], heading: str | None = None) -
     st.markdown(html, unsafe_allow_html=True)
 
 
+def render_split_market_dataframe(
+    df: Any,
+    *,
+    ticker_col: str = "代码",
+    us_label: str = "🇺🇸 美股（US · USD）",
+    hk_label: str = "🇭🇰 港股（HK · HKD · 整手）",
+) -> None:
+    """v5.9.1 全站通用分市场表格渲染：自动将任意含美港股的 DataFrame 拆为美股表与港股表两张独立展示。"""
+    if df is None or getattr(df, "empty", True):
+        return
+    if ticker_col not in df.columns:
+        st.dataframe(df, width="stretch", hide_index=True)
+        return
+    is_hk_mask = df[ticker_col].astype(str).str.upper().str.endswith(".HK")
+    us_df = df[~is_hk_mask]
+    hk_df = df[is_hk_mask]
+    if (not us_df.empty) and (not hk_df.empty):
+        st.markdown(f"**{us_label}**（{len(us_df)} 只）")
+        st.dataframe(us_df, width="stretch", hide_index=True)
+        st.markdown(f"**{hk_label}**（{len(hk_df)} 只）")
+        st.dataframe(hk_df, width="stretch", hide_index=True)
+    elif not us_df.empty:
+        st.markdown(f"**{us_label}**（{len(us_df)} 只）")
+        st.dataframe(us_df, width="stretch", hide_index=True)
+    else:
+        st.markdown(f"**{hk_label}**（{len(hk_df)} 只）")
+        st.dataframe(hk_df, width="stretch", hide_index=True)
+
+
 def render_buy_list_matrix(rows: list[dict]) -> None:
     """v5.9.0 美港股彻底分表渲染：严格拆分「🇺🇸 美股精选配置池（USD）」与「🇭🇰 港股精选配置池（HKD · 整手）」，绝不跨市场混排。"""
     if not rows:

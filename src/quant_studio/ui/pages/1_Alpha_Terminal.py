@@ -17,7 +17,7 @@ import quant_studio.data.sec_edgar as _sec_mod
 import quant_studio.ui.shared_cache as _sc_mod
 import quant_studio.ui.theme as _th_mod
 
-if getattr(_qs_root, "APP_VERSION", "") != "5.9.0" or getattr(_sc_mod, "_SHARED_CACHE_REV", 0) < 10:
+if getattr(_qs_root, "APP_VERSION", "") != "5.9.1" or getattr(_sc_mod, "_SHARED_CACHE_REV", 0) < 11:
     for _m in (
         _qs_root, _cn_mod, _geo_mod, _altf_mod, _fund_mod, _fq_mod,
         _nw_ev_mod, _hk_sent_mod, _sec_mod, _at_mod, _fe_mod, _th_mod, _sc_mod,
@@ -349,7 +349,10 @@ if auto_refresh_sec > 0 and scan_targets and not empty_cloud_hk_pool:
         if confirmed_alerts:
             st.error(f"🚨 **收盘确认换挡信号**：{'、'.join(confirmed_alerts)}")
         if live_rows:
-            st.dataframe(pd.DataFrame(live_rows).sort_values("融合总分", ascending=False), width="stretch", hide_index=True)
+            _th_mod.render_split_market_dataframe(
+                pd.DataFrame(live_rows).sort_values("融合总分", ascending=False),
+                ticker_col="代码",
+            )
         else:
             st.info("当前局部轮询筛选条件下暂无匹配标的。")
         if live_errors:
@@ -455,7 +458,7 @@ if scan_map:
         )
     if rows:
         rank_df = pd.DataFrame(rows).sort_values("融合总分", ascending=False)
-        st.dataframe(rank_df, width="stretch", hide_index=True)
+        _th_mod.render_split_market_dataframe(rank_df, ticker_col="代码")
     else:
         st.info("当前筛选条件下没有匹配的标的（可取消「仅看多转空/空转多」或「隐藏避雷熔断」）。")
 

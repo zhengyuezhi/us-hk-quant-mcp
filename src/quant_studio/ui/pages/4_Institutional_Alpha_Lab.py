@@ -495,7 +495,7 @@ with tab_fc:
                 except Exception:
                     continue
         if patrol_rows:
-            st.dataframe(pd.DataFrame(patrol_rows), width="stretch", hide_index=True)
+            _theme_mod.render_split_market_dataframe(pd.DataFrame(patrol_rows), ticker_col="股票代码")
         else:
             st.warning("请至少填写 1 行有效的股票代码与持仓成本价。")
 
@@ -731,7 +731,7 @@ with tab_oms:
                     row = dict(o.__dict__)
                     row["公司名称"] = get_ticker_name(o.ticker)
                     order_rows.append(row)
-                st.dataframe(pd.DataFrame(order_rows), width="stretch", hide_index=True)
+                _theme_mod.render_split_market_dataframe(pd.DataFrame(order_rows), ticker_col="ticker")
             else:
                 st.caption("当前持仓已接近目标权重，无需调仓。")
             if fills:

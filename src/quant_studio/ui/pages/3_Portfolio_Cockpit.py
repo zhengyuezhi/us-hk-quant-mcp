@@ -585,7 +585,9 @@ else:
             "代码", "币种", "股数", "均价", "现价", "浮盈%", "仓位占比%",
             f"市值({display_ccy})", f"盈亏({display_ccy})", "2×ATR追踪止损", "距止损%", "风控状态",
         ]
-        st.dataframe(port_df[show_cols], width="stretch", hide_index=True)
+        from quant_studio.ui.theme import render_split_market_dataframe
+
+        render_split_market_dataframe(port_df[show_cols], ticker_col="代码")
 
         c_left, c_right = st.columns(2)
         with c_left:

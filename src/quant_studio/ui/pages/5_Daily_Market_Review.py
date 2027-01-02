@@ -268,7 +268,9 @@ with c_up:
             for r in review.get("top_gainers", [])
         ]
     )
-    st.dataframe(up_df, width="stretch", hide_index=True)
+    from quant_studio.ui.theme import render_split_market_dataframe
+
+    render_split_market_dataframe(up_df, ticker_col="代码")
 
 with c_dn:
     st.markdown('<div class="rv-card-title" style="color:#FB7185;">🔴 弱势领跌 TOP 5</div>', unsafe_allow_html=True)
@@ -278,7 +280,9 @@ with c_dn:
             for r in review.get("top_losers", [])
         ]
     )
-    st.dataframe(dn_df, width="stretch", hide_index=True)
+    from quant_studio.ui.theme import render_split_market_dataframe
+
+    render_split_market_dataframe(dn_df, ticker_col="代码")
 
 # ==================== ROW 3: 4. 主线 / 次主线 / 观察 / 风险方向 4 宫格 ====================
 st.markdown('<div class="rv-card-title" style="margin-top:8px;">4. 主线 / 次主线 / 观察 / 风险方向轮动裁定</div>', unsafe_allow_html=True)

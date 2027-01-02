@@ -416,7 +416,9 @@ with tab_desk:
                     }
                     for p in positions
                 ]
-                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                from quant_studio.ui.theme import render_split_market_dataframe
+
+                render_split_market_dataframe(pd.DataFrame(rows), ticker_col="代码")
 
             rs_audit = rep.get("same_chain_rs_audit") or []
             if rs_audit:
