@@ -1,5 +1,5 @@
 {
-  "cached_at_utc": "2027-01-01T08:10:57Z",
+  "cached_at_utc": "2027-01-02T02:53:25Z",
   "lookback_days": 5,
   "impulse_z_threshold": 1.5,
   "gap_formula_note": "propagation_gap_pct = expected_follower_ret_pct - follower_ret_pct（需结合 gap_semantics 解读：龙头大涨时正值为补涨缺口，龙头大跌时正值为下游已超跌）",
