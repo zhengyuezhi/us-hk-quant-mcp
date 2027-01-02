@@ -350,11 +350,12 @@ def test_send_feishu_otp_card_signature(monkeypatch):
 
     captured = {}
 
-    def _fake_send(*, title, markdown_body, template="blue", webhook_url=None, secret=None):
+    def _fake_send(*, title, template="blue", headline="", minimal_mode=False, webhook_url=None, secret=None, **_kwargs):
         captured.update(
             title=title,
-            markdown_body=markdown_body,
+            markdown_body=headline,
             template=template,
+            minimal_mode=minimal_mode,
             webhook_url=webhook_url,
             secret=secret,
         )
@@ -362,12 +363,12 @@ def test_send_feishu_otp_card_signature(monkeypatch):
 
     monkeypatch.setenv("FEISHU_WEBHOOK_URL", "https://open.feishu.cn/open-apis/bot/v2/hook/test")
     monkeypatch.setenv("FEISHU_WEBHOOK_SECRET", "sec123")
-    monkeypatch.setattr("quant_studio.notify.feishu.send_feishu_card", _fake_send)
+    monkeypatch.setattr("quant_studio.notify.feishu.send_feishu_structured_card", _fake_send)
 
     ok, msg = shared_cache._send_feishu_otp_card("123456")
     assert ok is True and msg == "ok"
+    assert captured["template"] == "indigo" and captured["minimal_mode"] is True
     assert "123456" in captured["markdown_body"]
-    assert captured["template"] == "blue"
     assert captured["secret"] == "sec123"
 
 

@@ -394,3 +394,39 @@ def test_ui_modules_import_and_compile_smoke():
     for pf in page_files:
         src = pf.read_text(encoding="utf-8")
         compile(src, str(pf), "exec")
+
+
+def test_feishu_structured_card_design_system():
+    from quant_studio.notify.feishu import build_feishu_structured_card_payload
+
+    # 1. 行情卡：最多 3 标签 + 3 列 KPI column_set + 灰字观察区 + 深链按钮 + note 页脚
+    mkt = build_feishu_structured_card_payload(
+        title="⛔ [港股 HK] 盘前做多 Top-10（已冻结）",
+        template="red",
+        tags=[("HK", "blue"), ("FREEZE", "red"), ("ELEVATED", "orange"), ("EXTRA", "neutral")],
+        headline="**⛔ 今日冻结新开仓**",
+        kpis=[("63/100", "压力"), ("34%", "上限"), ("⛔ 冻结", "新开仓")],
+        sections=[{"title": "👀 观察梯队 · 0%", "body": "- 0941.HK 中国移动", "muted": True}],
+        buttons=[("打开多空实验室", "https://example.com/lab", "primary")],
+    )
+    hdr = mkt["card"]["header"]
+    assert hdr["template"] == "red"
+    assert len(hdr["text_tag_list"]) == 3
+    el_tags = [e["tag"] for e in mkt["card"]["elements"]]
+    assert "column_set" in el_tags and "action" in el_tags and "note" in el_tags
+    assert any("<font color='grey'>" in str(e.get("content", "")) for e in mkt["card"]["elements"] if e["tag"] == "markdown")
+
+    # 2. 2FA 验证码极简卡：indigo + 无标签 + 无 KPI + 无按钮
+    otp = build_feishu_structured_card_payload(
+        title="🔐 登录一次性授权码",
+        template="indigo",
+        tags=[("SHOULD_NOT_APPEAR", "red")],
+        headline="本次登录验证码：**123456**",
+        kpis=[("5m", "有效")],
+        buttons=[("禁止按钮", "https://example.com", "primary")],
+        minimal_mode=True,
+    )
+    assert otp["card"]["header"]["template"] == "indigo"
+    assert "text_tag_list" not in otp["card"]["header"]
+    otp_tags = [e["tag"] for e in otp["card"]["elements"]]
+    assert "column_set" not in otp_tags and "action" not in otp_tags

@@ -24,7 +24,10 @@ import time
 from typing import Any
 
 from quant_studio.data.geo_politics import fetch_geopolitical_report
-from quant_studio.notify.feishu import send_feishu_card
+from quant_studio.notify.feishu import (
+    DEFAULT_APP_BASE_URL,
+    send_feishu_structured_card,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -368,10 +371,28 @@ class RealtimeBlackSwanAlertEngine:
                     pushed_ok = False
                     resp = {"error": "FEISHU_WEBHOOK_URL not configured"}
                 else:
-                    resp = send_feishu_card(
-                        title=f"{title_prefix}（{score}/100 · {eff_lvl}）",
-                        markdown_body="\n".join(lines),
+                    tags = [(eff_lvl, "red" if eff_lvl == "HIGH_ALERT" else ("orange" if eff_lvl == "ELEVATED" else "green"))]
+                    if freeze_new:
+                        tags.append(("FREEZE", "red"))
+                    tags.append((session_state.replace("_CLOSED", ""), "neutral"))
+                    detail_lines = [f"- {c}" for c in changes[1:4]]
+                    if top_alert:
+                        detail_lines.append(f"- 核心触发：{top_alert}")
+                    detail_lines.append(f"- 口径分解：宏观 {rule_pct}% × 地缘 {haircut_pct}% ＝ 综合上限 {combined_cap_pct}%（未定价事件 {unpriced} 类，{next_sec // 60} 分钟后复核）")
+                    if audit_req:
+                        detail_lines.append("- ⚠️ **存量指令**：立即执行存量持仓跳空/对冲体检")
+                    resp = send_feishu_structured_card(
+                        title=f"{title_prefix}",
                         template=template,
+                        tags=tags,
+                        headline=f"**⚡ {changes[0]}{merged_note}**",
+                        kpis=[
+                            (f"{score}/100", "压力指数"),
+                            (f"{combined_cap_pct}%", "综合上限"),
+                            ("⛔ 冻结" if freeze_new else "✅ 放行", "新开仓"),
+                        ],
+                        sections=[{"title": "变化明细与动作指令", "body": "\n".join(detail_lines)}],
+                        buttons=[("打开网页端雷达", DEFAULT_APP_BASE_URL, "primary")],
                         secret=secret,
                     )
                     pushed_ok = bool(resp)
@@ -515,10 +536,23 @@ class RealtimeBlackSwanAlertEngine:
                 pushed_ok = False
                 resp = {"error": "FEISHU_WEBHOOK_URL not configured in Render environment"}
             else:
-                resp = send_feishu_card(
-                    title=f"📡 [Muse 突发首报] {cat} · {sev}",
-                    markdown_body="\n".join(lines),
+                resp = send_feishu_structured_card(
+                    title=f"📡 Muse 突发首报 · {sev}",
                     template=template,
+                    tags=[("MUSE首报", "orange"), (rel, "red" if sev in ("CRITICAL", "HIGH") else "neutral")],
+                    headline=f"**⚡ {hl}**",
+                    kpis=[
+                        (f"{st.stress_score}/100", "定量基线"),
+                        (st.effective_level, "当前等级"),
+                        ("⛔ 冻结" if st.freeze_new_entries else "✅ 放行", "新开仓"),
+                    ],
+                    sections=[
+                        {"title": "权威声明（事实与指令分离）", "body": f"类别：{cat} ｜ 本条为 **Muse 突发首报（待系统定量确认）**，仓位与冻结指令仍由定量引擎裁决。"},
+                    ],
+                    buttons=[
+                        ("查看一手来源", url, "default"),
+                        ("打开网页端终端", DEFAULT_APP_BASE_URL, "primary"),
+                    ],
                     secret=secret,
                 )
                 pushed_ok = bool(resp)

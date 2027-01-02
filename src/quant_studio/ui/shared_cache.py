@@ -21,7 +21,7 @@ import quant_studio.analytics.fusion_engine as _qs_fusion
 import quant_studio.analytics.rebalance_blotter as _qs_blotter
 
 # v5.5.2 Streamlit Cloud 热重载防陈旧子模块守卫：确保 UI 与 MCP 永远跑在同一份最新引擎代码上
-_EXPECTED_APP_VERSION = "6.1.0"
+_EXPECTED_APP_VERSION = "6.2.0"
 if getattr(_qs_pkg, "APP_VERSION", "") != _EXPECTED_APP_VERSION or getattr(_qs_geo, "_GEO_REV", 0) < 5:
     for _m in (_qs_pkg, _qs_cn, _qs_geo, _qs_altf, _qs_fund, _qs_news, _qs_fq, _qs_fusion, _qs_blotter):
         try:
@@ -41,7 +41,7 @@ from quant_studio.data.hk_sentiment import load_hk_sentiment
 from quant_studio.data.news_events import fetch_news_event_report
 from quant_studio.data.sec_edgar import fetch_sec_edgar_profile
 
-_SHARED_CACHE_REV = 15
+_SHARED_CACHE_REV = 16
 
 
 def get_secret(key: str, default: str = "") -> str:
@@ -116,21 +116,16 @@ def _send_feishu_otp_card(code: str) -> tuple[bool, str]:
     if not webhook:
         return False, "未配置 FEISHU_WEBHOOK_URL"
     try:
-        from quant_studio.notify.feishu import send_feishu_card
+        from quant_studio.notify.feishu import send_feishu_structured_card
 
-        now_cst = datetime.now(tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S 北京时间")
-        md = (
-            f"检测到 **Quant Studio Pro** 管理员登录请求：\n\n"
-            f"- **一次性授权码**：`{code}`\n"
-            f"- **请求时间**：{now_cst}\n"
-            f"- **有效期**：5 分钟（最多尝试 3 次）\n\n"
-            f"如非本人操作，请立即忽略并修改管理员口令。"
-        )
+        now_cst = datetime.now(tz=timezone(timedelta(hours=8))).strftime("%H:%M:%S BJT")
         secret = get_secret("FEISHU_WEBHOOK_SECRET") or None
-        resp = send_feishu_card(
-            title="🔐 Quant Studio 登录二次授权码",
-            markdown_body=md,
-            template="blue",
+        # v6.2.0 验证码极简安全卡片：靛蓝工具色，大字 6 位码，无按钮/无KPI/无标签（防误点与防泄露系统信息）
+        resp = send_feishu_structured_card(
+            title="🔐 登录一次性授权码",
+            template="indigo",
+            headline=f"本次登录验证码：**{code}**\n\n有效期 **5 分钟**（生成于 {now_cst}，最多尝试 3 次）",
+            minimal_mode=True,
             webhook_url=webhook,
             secret=secret,
         )

@@ -11,7 +11,11 @@ from quant_studio import MODEL_VERSION
 from quant_studio.analytics.v4_chain_graph import compute_chain_lead_lag_signals
 from quant_studio.analytics.v4_lifecycle import get_risk_budget, run_position_lifecycle_report
 from quant_studio.jobs.sync_v4_pit_snapshots import get_pit_store_health_summary
-from quant_studio.notify.feishu import send_feishu_card
+from quant_studio.notify.feishu import (
+    DEFAULT_APP_BASE_URL,
+    send_feishu_card,
+    send_feishu_structured_card,
+)
 
 CST = timezone(timedelta(hours=8))
 DESK_STATE_PATH = Path("data/desk_state.json")
@@ -235,9 +239,10 @@ def build_premarket_cockpit_brief(
     s_recs = ls_res.get("short_recommendations") or []
     blocked_s = ls_res.get("blocked_short_candidates") or []
 
-    # v6.0.1 生成每个市场独立的「做多 Top-10 卡」与「做空 Top-10 & 对冲卡」（无反引号、短标题不换行、冻结用 ⛔、空池必带被拦 Top-3）
-    dual_cards: list[dict[str, str]] = []
-    short_ts = datetime.now(tz=CST).strftime("%H:%M BJT")
+    # v6.2.0 统一飞书 Design System：每市场拆发两张 5 层结构化卡片（Header+标签 -> 一句话结论 -> 3列KPI -> hr分段含灰字观察梯队 -> 深链按钮）
+    dual_cards: list[dict[str, Any]] = []
+    short_ts = datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M BJT")
+    lab_url = f"{DEFAULT_APP_BASE_URL}/Institutional_Alpha_Lab"
     for mk_key, mk_cn in [("US", "美股 US"), ("HK", "港股 HK")]:
         mk_d = markets_map.get(mk_key)
         if not mk_d:
@@ -246,95 +251,109 @@ def build_premarket_cockpit_brief(
         cap_m = mk_d.get("market_cap_pct")
         scanned_m = mk_d.get("universe_scanned", 0)
         l_list = mk_d.get("long_top_n") or []
+        l_watch = mk_d.get("long_watchlist_top5") or []
         s_list = mk_d.get("short_top_n") or []
+        s_watch = mk_d.get("short_watchlist_top3") or []
         blk_list = mk_d.get("blocked_short_candidates") or []
         hp_m = mk_d.get("hedge_plan") or {}
         is_frz = bool(mg.get("long_frozen"))
-        hdr_line = (
-            f"**{short_ts}** · 压力 **{mg.get('geo_stress_score')}/100 {mg.get('geo_risk_level')}** · "
-            f"{'⛔ 冻结新多' if is_frz else '✅ 做多放行'} · 上限 **{cap_m}%**（扫描 {scanned_m} 只）"
-        )
+        geo_sc = mg.get("geo_stress_score", 25)
+        geo_lv = str(mg.get("geo_risk_level", "NORMAL"))
 
-        # 卡 1：做多 Top-10（冻结/空池时附「👀 观察梯队 · 仅观察 · 仓位 0%」，严禁给入场/止损/股数）
-        l_watch = mk_d.get("long_watchlist_top5") or []
-        l_lines = [hdr_line, ""]
+        # 卡 1：做多 Top-10 结构化卡片
+        l_tags = [(mk_key, "blue"), ("FREEZE", "red") if is_frz else ("LONG", "green")]
+        if geo_lv in ("ELEVATED", "HIGH_ALERT"):
+            l_tags.append((geo_lv, "red" if geo_lv == "HIGH_ALERT" else "orange"))
+        l_sections: list[dict[str, Any]] = []
         if is_frz:
-            l_lines.append("⛔ **今日做多新开仓全面冻结**（黑天鹅/高危防护生效，可执行仓位 **0%**，严禁追高）。")
+            l_headline = f"**⛔ 今日 {mk_cn} 做多新开仓全面冻结（仓位 0%），请先查看做空/对冲卡保护存量。**"
             if l_watch:
-                l_lines.append("\n**👀 观察梯队 · 仅观察 · 仓位 0%（不构成买入指令，解冻后优先跟踪）：**")
-                for w in l_watch[:5]:
-                    l_lines.append(
-                        f"- {w['ticker']} {w['name']} ｜ 融合 {w['fusion_score']:+.1f}（主驱动：{w.get('primary_driver', '趋势')}）｜ 现价 {ccy_s}{w['last_price']} ｜ {w['qualification_gap']} · **0%**"
-                    )
+                w_lines = [
+                    f"- {w['ticker']} {w['name']} ｜ 融合 {w['fusion_score']:+.1f}（{w.get('primary_driver', '趋势')}）｜ 现价 {ccy_s}{w['last_price']} ｜ {w['qualification_gap']} · 0%"
+                    for w in l_watch[:5]
+                ]
+                l_sections.append({"title": "👀 观察梯队 · 仅观察 · 仓位 0%（不构成买入指令）", "body": "\n".join(w_lines), "muted": True})
         elif not l_list:
-            l_lines.append(f"⚪ 今日 {mk_cn} 池（{scanned_m} 只）无达到融合多头硬门槛（≥+20 且无避雷）的标的，宁缺毋滥空仓观望。")
+            l_headline = f"**⚪ 今日 {mk_cn} 池（{scanned_m} 只）无达到融合多头门槛（≥+20）的标的，空仓观望。**"
             if l_watch:
-                l_lines.append("\n**👀 观察梯队 · 仅观察 · 仓位 0%（距达标最近 Top-5）：**")
-                for w in l_watch[:5]:
-                    l_lines.append(
-                        f"- {w['ticker']} {w['name']} ｜ 融合 {w['fusion_score']:+.1f}（主驱动：{w.get('primary_driver', '趋势')}）｜ 现价 {ccy_s}{w['last_price']} ｜ {w['qualification_gap']} · **0%**"
-                    )
+                w_lines = [
+                    f"- {w['ticker']} {w['name']} ｜ 融合 {w['fusion_score']:+.1f}（{w.get('primary_driver', '趋势')}）｜ 现价 {ccy_s}{w['last_price']} ｜ {w['qualification_gap']} · 0%"
+                    for w in l_watch[:5]
+                ]
+                l_sections.append({"title": "👀 观察梯队 · 仅观察 · 仓位 0%（距达标最近 Top-5）", "body": "\n".join(w_lines), "muted": True})
         else:
-            l_lines.append(f"**{mk_cn} 做多 Top-{len(l_list)}（最多 10 只 · 含排名/止损/失效条件）**")
-            for x in l_list[:10]:
-                rk = x.get("pool_rank", "")
-                l_lines.append(
-                    f"- **{x['ticker']} {x['name']}**（{rk}）｜ 融合 **{x['fusion_score']:+.1f}** ｜ 上限 **{x['suggested_max_weight_pct']}%** ｜ 止损 **{ccy_s}{x['stop_loss']}** ｜ 目标 **{ccy_s}{x['take_profit']}**"
-                )
-        l_lines.append(f"\n*{MODEL_VERSION}*")
+            l_headline = f"**🟢 今日 {mk_cn} 池共 {len(l_list)}/{scanned_m} 只通过多头硬门槛，严守单票上限与止损。**"
+            rec_lines = [
+                f"- **{x['ticker']} {x['name']}**（{x.get('pool_rank', '')}）｜ 融合 **{x['fusion_score']:+.1f}** ｜ 上限 **{x['suggested_max_weight_pct']}%** ｜ 止损 **{ccy_s}{x['stop_loss']}** ｜ 目标 **{ccy_s}{x['take_profit']}**"
+                for x in l_list[:10]
+            ]
+            l_sections.append({"title": f"{mk_cn} 做多 Top-{len(l_list)}", "body": "\n".join(rec_lines), "muted": False})
+
         dual_cards.append({
             "market": mk_key,
             "side": "LONG",
             "title": f"{'⛔' if is_frz else '🟢'} [{mk_cn}] 盘前做多 Top-10{'（已冻结）' if is_frz else ''}",
             "template": "red" if is_frz else "green",
-            "markdown": "\n".join(l_lines),
+            "tags": l_tags,
+            "headline": l_headline,
+            "kpis": [
+                (f"{geo_sc}/100", "黑天鹅压力"),
+                (f"{cap_m}%", f"{mk_key}上限"),
+                ("⛔ 冻结" if is_frz else f"{len(l_list)} 只", "可执行多"),
+            ],
+            "sections": l_sections,
+            "buttons": [("打开多空实验室", lab_url, "primary")],
+            "as_of_bjt": short_ts,
         })
 
-        # 卡 2：做空 Top-10 + 存量对冲（空池时附防逼空被拦 Top-3 + 接近门槛观察 Top-3）
-        s_watch = mk_d.get("short_watchlist_top3") or []
-        s_lines = [
-            f"**{short_ts}** · 压力 **{mg.get('geo_stress_score')}/100 {mg.get('geo_risk_level')}** · "
-            f"单票空头 **≤{mg.get('base_single_directional_short_cap_pct')}%** · 总空头 **≤{mg.get('max_portfolio_short_pct')}%**",
-            "",
-        ]
+        # 卡 2：做空 Top-10 + 存量对冲结构化卡片
+        s_tags = [(mk_key, "blue"), ("SHORT", "orange"), ("HEDGE", "red" if is_frz else "neutral")]
+        s_sections: list[dict[str, Any]] = []
         if not s_list:
-            s_lines.append(f"⚪ 今日 {mk_cn} 池（{scanned_m} 只）**0 只**同时通过 5 条防逼空硬门禁与独立 4 因子 ≥60，宁缺毋滥不凑数。")
+            s_headline = f"**⚪ 今日 {mk_cn} 池（{scanned_m} 只）0 只通过 5 条防逼空门禁与 4 因子 ≥60，宁缺毋滥不凑数。**"
             if blk_list:
-                s_lines.append("\n**🛡️ 防逼空门禁拦截 Top-3（严禁追空）：**")
-                for b in blk_list[:3]:
-                    s_lines.append(f"- **{b['ticker']} {b['name']}**（空头分 **{b['short_score']}**）：{b['block_reasons'][0]}")
+                b_lines = [f"- **{b['ticker']} {b['name']}**（空头分 **{b['short_score']}**）：{b['block_reasons'][0]}" for b in blk_list[:3]]
+                s_sections.append({"title": "🛡️ 防逼空门禁拦截 Top-3（严禁追空）", "body": "\n".join(b_lines), "muted": False})
             if s_watch:
-                s_lines.append("\n**👀 接近做空门槛观察梯队 · 仅观察 · 仓位 0%：**")
-                for w in s_watch[:3]:
-                    s_lines.append(
-                        f"- {w['ticker']} {w['name']} ｜ 空头分 {w['short_score']}（趋势 {w['trend_score']}/25）｜ 现价 {ccy_s}{w['last_price']} ｜ {w['qualification_gap']} · **0%**"
-                    )
+                sw_lines = [
+                    f"- {w['ticker']} {w['name']} ｜ 空头分 {w['short_score']}（趋势 {w['trend_score']}/25）｜ 现价 {ccy_s}{w['last_price']} ｜ {w['qualification_gap']} · 0%"
+                    for w in s_watch[:3]
+                ]
+                s_sections.append({"title": "👀 接近做空门槛观察梯队 · 仅观察 · 仓位 0%", "body": "\n".join(sw_lines), "muted": True})
         else:
-            s_lines.append(f"**{mk_cn} 做空 Top-{len(s_list)}（最多 10 只 · 5 门禁 + 4 因子 ≥60）**")
-            for x in s_list[:10]:
-                inv0 = (x.get("execution_instruments") or [{}])[0]
-                rk = x.get("pool_rank", "")
-                s_lines.append(
-                    f"- **{x['ticker']} {x['name']}**（{rk}）｜ 空头分 **{x['short_score']}** ｜ 上限 **≤{x['suggested_max_weight_pct']}%** ｜ 上方止损 **{ccy_s}{x['stop_loss_above']}**/MA20失效 ｜ 工具 **{inv0.get('ticker', 'Put')}**"
-                )
+            s_headline = f"**🔴 今日 {mk_cn} 池共 {len(s_list)}/{scanned_m} 只通过独立做空硬门槛，严守上方止损与 10 日时间止损。**"
+            sr_lines = [
+                f"- **{x['ticker']} {x['name']}**（{x.get('pool_rank', '')}）｜ 空头分 **{x['short_score']}** ｜ 上限 **≤{x['suggested_max_weight_pct']}%** ｜ 止损 **{ccy_s}{x['stop_loss_above']}**/MA20 ｜ 工具 **{(x.get('execution_instruments') or [{}])[0].get('ticker', 'Put')}**"
+                for x in s_list[:10]
+            ]
+            s_sections.append({"title": f"{mk_cn} 做空 Top-{len(s_list)}", "body": "\n".join(sr_lines), "muted": False})
+
         if hp_m.get("has_holdings"):
             etf_r = hp_m.get("recommended_inverse_etf") or {}
-            s_lines.extend([
-                "",
-                f"**🛡️ {mk_cn} 存量对冲方案（市值 {ccy_s}{hp_m.get('total_mv_local', 0):,.2f} · Beta {hp_m.get('portfolio_beta')}）：**",
+            h_body = "\n".join([
+                f"- 持仓市值 **{ccy_s}{hp_m.get('total_mv_local', 0):,.2f}** ｜ Beta **{hp_m.get('portfolio_beta')}** ｜ -5%/-10% 跳空损 **-{ccy_s}{hp_m.get('gap_5pct_est_loss_local', 0):,.2f} / -{ccy_s}{hp_m.get('gap_10pct_est_loss_local', 0):,.2f}**",
                 f"- 反向 ETF **{etf_r.get('ticker')}（{etf_r.get('leverage')}x）**：半额 **{ccy_s}{etf_r.get('half_hedge_cash_local', 0):,.2f}**（{etf_r.get('half_hedge_pct_of_holdings', 0)}%）｜ 全额 **{ccy_s}{etf_r.get('full_hedge_cash_local', 0):,.2f}**（{etf_r.get('full_hedge_pct_of_holdings', 0)}%）",
                 f"- {etf_r.get('decay_warning', '')}",
             ])
+            s_sections.append({"title": f"🛡️ {mk_cn} 存量对冲方案（半额 / 全额）", "body": h_body, "muted": False})
         else:
-            s_lines.extend(["", f"**🛡️ 存量对冲**：{hp_m.get('message', '当前无该市场存量持仓。')}"])
-        s_lines.append(f"\n*{MODEL_VERSION}*")
+            s_sections.append({"title": f"🛡️ {mk_cn} 存量对冲", "body": hp_m.get("message", "当前无该市场存量持仓。"), "muted": True})
 
         dual_cards.append({
             "market": mk_key,
             "side": "SHORT_HEDGE",
             "title": f"🔴 [{mk_cn}] 盘前做空与存量对冲",
             "template": "red" if is_frz else "orange",
-            "markdown": "\n".join(s_lines),
+            "tags": s_tags,
+            "headline": s_headline,
+            "kpis": [
+                (f"≤{mg.get('base_single_directional_short_cap_pct')}%", "单票空头"),
+                (f"≤{mg.get('max_portfolio_short_pct')}%", "总空头"),
+                (f"{len(s_list)} 只", "合格空头"),
+            ],
+            "sections": s_sections,
+            "buttons": [("打开多空实验室", lab_url, "primary")],
+            "as_of_bjt": short_ts,
         })
 
     markdown = "\n".join(lines)
@@ -445,10 +464,13 @@ def main() -> None:
         delivered = False
         if webhook:
             delivered = bool(
-                send_feishu_card(
-                    title=f"📒 Quant Studio 每日收盘复盘与明日观察（{MODEL_VERSION}）",
-                    markdown_body=rev["markdown"],
+                send_feishu_structured_card(
+                    title="📒 每日收盘复盘与明日观察",
                     template="blue",
+                    tags=[("收盘复盘", "blue"), ("台账回填", "neutral")],
+                    headline=f"**收盘风控与台账同步已完成，明日观察位已刷新。**",
+                    sections=[{"body": rev["markdown"]}],
+                    buttons=[("打开每日复盘页", f"{DEFAULT_APP_BASE_URL}/Daily_Market_Review", "primary")],
                     webhook_url=webhook,
                     secret=secret,
                 )
@@ -474,14 +496,19 @@ def main() -> None:
                 )
             )
         else:
-            # v6.0.0 每个市场拆发两张紧凑 Top-10 卡片（做多卡 + 做空/对冲卡），彻底杜绝 20 只挤成小字墙
+            # v6.2.0 每个市场拆发两张统一结构化 Top-10 卡片（Header+标签 -> 一句话结论 -> 3列KPI -> hr分段 -> 深链按钮）
             cards = payload.get("dual_cards") or []
             ok_cnt = 0
             for c in cards:
-                if send_feishu_card(
+                if send_feishu_structured_card(
                     title=c["title"],
-                    markdown_body=c["markdown"],
                     template=c["template"],
+                    tags=c.get("tags"),
+                    headline=c.get("headline", ""),
+                    kpis=c.get("kpis"),
+                    sections=c.get("sections"),
+                    buttons=c.get("buttons"),
+                    as_of_bjt=c.get("as_of_bjt"),
                     webhook_url=webhook,
                     secret=secret,
                 ):
