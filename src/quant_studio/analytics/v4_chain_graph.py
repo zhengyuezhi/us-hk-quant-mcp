@@ -84,15 +84,22 @@ CHAIN_GRAPH: dict[str, dict[str, Any]] = {
 
 
 def _calc_return_and_zscore(close_series: np.ndarray, lookback_days: int = 5) -> tuple[float | None, float | None]:
+    """P1 F: 事前 60 日日收益（不含当前 lookback 异动窗口）估计均值与日波动，算真正去均值标准化 Z-score。"""
     if close_series is None or len(close_series) < lookback_days + 22:
         return None, None
     c = np.asarray(close_series, dtype=float)
     ret_n = ((c[-1] / c[-(lookback_days + 1)]) - 1.0) * 100.0
-    # 过去 60 日滚动 N 日收益率标准差用于计算 z-score
-    window = c[-min(len(c), 65 + lookback_days) :]
-    rolling_rets = ((window[lookback_days:] / window[:-lookback_days]) - 1.0) * 100.0
-    std = float(np.std(rolling_rets)) if len(rolling_rets) >= 10 else 0.0
-    z = (ret_n / std) if std > 1e-6 else 0.0
+    # 严格事前窗口（不含最近 lookback_days，避免自归一化与重叠窗口压低标准差）
+    hist_end = len(c) - lookback_days
+    hist_start = max(0, hist_end - 61)
+    hist_c = c[hist_start:hist_end]
+    if len(hist_c) < 15:
+        return round(float(ret_n), 2), 0.0
+    daily_rets = ((hist_c[1:] / hist_c[:-1]) - 1.0) * 100.0
+    mu_d = float(np.mean(daily_rets))
+    sigma_d = float(np.std(daily_rets, ddof=1))
+    denom = sigma_d * float(np.sqrt(max(lookback_days, 1)))
+    z = ((ret_n - lookback_days * mu_d) / denom) if denom > 1e-6 else 0.0
     return round(float(ret_n), 2), round(float(z), 2)
 
 

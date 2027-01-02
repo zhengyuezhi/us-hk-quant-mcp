@@ -46,7 +46,11 @@ def _portfolio_stats(
         return 0.0, 0.0, 0.0, 0.0
 
     weights = np.array([notionals_usd[t] / total_nav for t in cols], dtype=float)
-    port_ret = returns_df[cols].fillna(0.0).values @ weights
+    # P0 B1: 仅使用共同交易日（dropna），禁止美港休市日 fillna(0.0) 人为压低波动率/VaR/CVaR/Beta
+    common_df = returns_df[cols].dropna(how="any")
+    if len(common_df) < 20:
+        common_df = returns_df[cols].dropna(how="all").fillna(0.0)
+    port_ret = common_df.values @ weights
     ann_vol = float(np.std(port_ret, ddof=1) * np.sqrt(252) * 100.0) if len(port_ret) > 2 else 0.0
 
     q5 = float(np.percentile(port_ret, 5))
@@ -54,8 +58,8 @@ def _portfolio_stats(
     tail = port_ret[port_ret <= q5]
     cvar95_usd = max(-float(np.mean(tail)) * total_nav, 0.0) if len(tail) > 0 else var95_usd
 
-    aligned = pd.DataFrame({"p": port_ret, "b": bench_ret.reindex(returns_df.index).fillna(0.0).values})
-    b_var = float(np.var(aligned["b"], ddof=1))
+    aligned = pd.DataFrame({"p": port_ret, "b": bench_ret.reindex(common_df.index)}, index=common_df.index).dropna()
+    b_var = float(np.var(aligned["b"], ddof=1)) if len(aligned) > 2 else 0.0
     beta = float(np.cov(aligned["p"], aligned["b"], ddof=1)[0, 1] / b_var) if b_var > 1e-12 else 0.0
     return ann_vol, var95_usd, cvar95_usd, beta
 
@@ -80,7 +84,8 @@ def simulate_pretrade_impact(
         for tk, val in existing_notionals_usd.items():
             if val <= 0 or tk == candidate_ticker or tk not in returns_df.columns:
                 continue
-            c = float(returns_df[candidate_ticker].corr(returns_df[tk]))
+            pair_df = returns_df[[candidate_ticker, tk]].dropna()
+            c = float(pair_df[candidate_ticker].corr(pair_df[tk])) if len(pair_df) >= 15 else float("nan")
             if pd.notna(c) and abs(c) > abs(max_corr):
                 max_corr = c
                 peer = tk

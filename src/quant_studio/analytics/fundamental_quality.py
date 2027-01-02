@@ -23,51 +23,52 @@ def evaluate_fundamental_quality(ticker: str) -> FundamentalQualityReport:
     fund = fetch_fundamental_profile(sym)
 
     if sec:
+        # P1 A: 连续平滑质量打分（消除 14.9% vs 15.1% 悬崖与超大盘全贴顶 95 分饱和），且质量与估值解耦
         if sec.revenue_yoy_pct is not None:
-            if sec.revenue_yoy_pct >= 15:
-                score += 15
-                highlights.append(f"营收高增长 (+{sec.revenue_yoy_pct}%)")
-            elif sec.revenue_yoy_pct < 0:
-                score -= 15
-                red_flags.append(f"营收同比萎缩 ({sec.revenue_yoy_pct}%)")
+            rev = float(sec.revenue_yoy_pct)
+            score += max(-15.0, min(15.0, (rev - 5.0) * 0.6))
+            if rev >= 15:
+                highlights.append(f"营收高增长 (+{rev:.1f}%)")
+            elif rev < 0:
+                red_flags.append(f"营收同比萎缩 ({rev:.1f}%)")
 
         if sec.net_income_b is not None:
             if sec.net_income_b > 0:
-                score += 10
+                score += 6.0
             else:
-                score -= 15
+                score -= 14.0
                 red_flags.append(f"年度净利润亏损 ({sec.net_income_b}B)")
 
         if sec.roe_pct is not None:
-            if sec.roe_pct >= 15:
-                score += 15
-                highlights.append(f"高 ROE 盈利能力 ({sec.roe_pct}%)")
-            elif sec.roe_pct < 5:
-                score -= 10
-                red_flags.append(f"ROE 偏低 ({sec.roe_pct}%)")
+            roe = float(sec.roe_pct)
+            score += max(-12.0, min(14.0, (roe - 10.0) * 0.45))
+            if roe >= 15:
+                highlights.append(f"高 ROE 盈利能力 ({roe:.1f}%)")
+            elif roe < 5:
+                red_flags.append(f"ROE 偏低 ({roe:.1f}%)")
 
         if sec.cash_b is not None and sec.cash_b >= 2.0:
-            score += 5
+            score += 3.0
             highlights.append(f"现金储备充裕 ({sec.cash_b}B)")
     else:
         if fund.roe_pct is not None:
-            if fund.roe_pct >= 12:
-                score += 15
-                highlights.append(f"ROE 稳健 ({fund.roe_pct}%)")
-            elif fund.roe_pct < 0:
-                score -= 15
-                red_flags.append(f"ROE 为负 ({fund.roe_pct}%)")
+            roe = float(fund.roe_pct)
+            score += max(-14.0, min(15.0, (roe - 8.0) * 0.5))
+            if roe >= 12:
+                highlights.append(f"ROE 稳健 ({roe:.1f}%)")
+            elif roe < 0:
+                red_flags.append(f"ROE 为负 ({roe:.1f}%)")
 
         if fund.pe_ttm is not None:
             if 0 < fund.pe_ttm <= 18:
-                score += 10
+                score += 8.0
                 highlights.append(f"估值具备安全边际 (PE={fund.pe_ttm})")
             elif fund.pe_ttm > 60:
-                score -= 10
+                score -= 8.0
                 red_flags.append(f"估值偏高 (PE={fund.pe_ttm})")
 
         if fund.dividend_yield_pct is not None and fund.dividend_yield_pct >= 4.0:
-            score += 10
+            score += min(10.0, 4.0 + (float(fund.dividend_yield_pct) - 4.0) * 1.2)
             highlights.append(f"高股息保护 ({fund.dividend_yield_pct}%)")
 
     if fund.earnings_warning:

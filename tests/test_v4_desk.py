@@ -196,7 +196,7 @@ def test_pit_snapshot_append_only_and_derived_signals(tmp_path: Path):
 def test_v4_mcp_tool_wrappers():
     rb = json.loads(mcp_get_risk_budget(9300, 10000))
     assert rb["error_code"] is None
-    assert rb["model_version"] == "quant-studio-v5.2.0"
+    assert rb["model_version"] == "quant-studio-v5.3.0"
     assert rb["data"]["tier"] == "CAUTION"
 
     holdings_json = json.dumps([
@@ -429,3 +429,29 @@ def test_v52_reconciliation_vwap_and_notional_weighted_slippage():
     rep_nw = reconcile_executions(exp2, act2)
     assert rep_nw.matched_count == 2
     assert 5.5 <= rep_nw.avg_implementation_shortfall_bps <= 6.5
+
+
+def test_v53_tracker_multicurrency_fx_fail_closed(tmp_path: Path):
+    import pytest
+    import pandas as pd
+    from quant_studio.portfolio.tracker import HoldingItem, PaperPortfolioLedger
+
+    class _MockMDS:
+        def get_ohlcv(self, sym, period="3mo"):
+            px = 100.0 if sym == "NVDA" else 77.8
+            dates = pd.bdate_range("2026-10-01", periods=30)
+            return pd.DataFrame({"Open": px, "High": px * 1.01, "Low": px * 0.99, "Close": px, "Volume": 1e6}, index=dates)
+
+    ledger = PaperPortfolioLedger(storage_path=str(tmp_path / "pp.json"), data_service=_MockMDS())
+    ledger.cash = 1000.0
+    ledger.holdings = [
+        HoldingItem(ticker="NVDA", shares=10, avg_cost=100.0),      # $1,000 USD
+        HoldingItem(ticker="0700.HK", shares=100, avg_cost=77.8),   # HK$7,780 = $1,000 USD @ 7.78
+    ]
+    snap = ledger.evaluate(base_currency="USD", hkd_per_usd=7.78)
+    assert abs(snap.total_market_value - 2000.0) < 1e-3
+    assert abs(snap.total_equity - 3000.0) < 1e-3
+
+    # Fail-closed when FX missing/invalid
+    with pytest.raises(ValueError, match="Fail-Closed"):
+        ledger.evaluate(base_currency="USD", hkd_per_usd=0.0)

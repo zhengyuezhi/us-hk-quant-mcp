@@ -107,14 +107,38 @@ class PaperPortfolioLedger:
         atr = tr.rolling(14).mean().iloc[-1]
         return float(atr) if pd.notna(atr) else float(close.iloc[-1] * 0.03)
 
-    def evaluate(self, max_single_weight_pct: float = 35.0) -> PortfolioSnapshot:
+    def evaluate(
+        self,
+        max_single_weight_pct: float = 35.0,
+        *,
+        base_currency: str = "USD",
+        hkd_per_usd: float | None = 7.78,
+    ) -> PortfolioSnapshot:
+        """
+        多币种统一基准货币估值（Fail-Closed）：
+        - 美股(USD)与港股(HKD)按 hkd_per_usd 折算为基准货币(默认 USD)后再汇总总市值、总成本与权重，
+          杜绝 USD+HKD 直接相加导致的 7.8× 错算；
+        - 含港股但汇率缺失/非法时直接抛出 ValueError（Fail-Closed，绝不默认 1.0 蒙混）。
+        """
         raw_rows = []
-        total_mv = 0.0
-        total_cost = 0.0
+        total_mv_base = 0.0
+        total_cost_base = 0.0
+        base_ccy = (base_currency or "USD").upper()
 
         for h in self.holdings:
             sym = normalize_ticker(h.ticker)
             rule = get_market_rule(sym)
+            if rule.currency == "HKD" and base_ccy == "USD":
+                if hkd_per_usd is None or float(hkd_per_usd) <= 0:
+                    raise ValueError(f"Fail-Closed: 组合含港股 {sym} 但缺少有效港币汇率 hkd_per_usd，拒绝汇总。")
+                fx_to_base = 1.0 / float(hkd_per_usd)
+            elif rule.currency == "USD" and base_ccy == "HKD":
+                if hkd_per_usd is None or float(hkd_per_usd) <= 0:
+                    raise ValueError(f"Fail-Closed: 组合含美股 {sym} 但缺少有效汇率 hkd_per_usd，拒绝汇总。")
+                fx_to_base = float(hkd_per_usd)
+            else:
+                fx_to_base = 1.0
+
             df = self.data_service.get_ohlcv(sym, period="3mo")
             if df is None or df.empty:
                 last_px = h.avg_cost
@@ -123,23 +147,25 @@ class PaperPortfolioLedger:
                 last_px = round(float(df["Close"].iloc[-1]), 3)
                 atr14 = round(self._calc_atr14(df), 3)
 
-            mv = last_px * h.shares
-            cost = h.avg_cost * h.shares
-            pnl = mv - cost
-            pnl_pct = (pnl / cost * 100.0) if cost > 0 else 0.0
+            mv_local = last_px * h.shares
+            cost_local = h.avg_cost * h.shares
+            pnl_local = mv_local - cost_local
+            mv_base = mv_local * fx_to_base
+            cost_base = cost_local * fx_to_base
+            pnl_pct = (pnl_local / cost_local * 100.0) if cost_local > 0 else 0.0
             stop_px = round(max(0.0, last_px - 2.0 * atr14), 3)
             dist_stop = round((last_px - stop_px) / last_px * 100.0, 2) if last_px > 0 else 0.0
 
-            total_mv += mv
-            total_cost += cost
-            raw_rows.append((h, sym, rule.currency, last_px, mv, cost, pnl, pnl_pct, atr14, stop_px, dist_stop))
+            total_mv_base += mv_base
+            total_cost_base += cost_base
+            raw_rows.append((h, sym, rule.currency, last_px, mv_local, cost_local, pnl_local, mv_base, pnl_pct, atr14, stop_px, dist_stop))
 
-        total_equity = total_mv + self.cash
+        total_equity = total_mv_base + self.cash
         valuations: list[HoldingValuation] = []
         alerts: list[str] = []
 
-        for h, sym, ccy, last_px, mv, cost, pnl, pnl_pct, atr14, stop_px, dist_stop in raw_rows:
-            weight = round((mv / total_equity * 100.0), 1) if total_equity > 0 else 0.0
+        for h, sym, ccy, last_px, mv_local, cost_local, pnl_local, mv_base, pnl_pct, atr14, stop_px, dist_stop in raw_rows:
+            weight = round((mv_base / total_equity * 100.0), 1) if total_equity > 0 else 0.0
             item_alerts = []
             if pnl_pct <= -10.0:
                 item_alerts.append("浮亏超10%")
@@ -157,9 +183,9 @@ class PaperPortfolioLedger:
                     shares=h.shares,
                     avg_cost=h.avg_cost,
                     last_price=last_px,
-                    market_value=round(mv, 2),
-                    cost_value=round(cost, 2),
-                    unrealized_pnl=round(pnl, 2),
+                    market_value=round(mv_local, 2),
+                    cost_value=round(cost_local, 2),
+                    unrealized_pnl=round(pnl_local, 2),
                     unrealized_pnl_pct=round(pnl_pct, 2),
                     weight_pct=weight,
                     atr14=atr14,
@@ -170,12 +196,12 @@ class PaperPortfolioLedger:
                 )
             )
 
-        total_pnl = total_mv - total_cost
-        total_pnl_pct = (total_pnl / total_cost * 100.0) if total_cost > 0 else 0.0
+        total_pnl = total_mv_base - total_cost_base
+        total_pnl_pct = (total_pnl / total_cost_base * 100.0) if total_cost_base > 0 else 0.0
 
         return PortfolioSnapshot(
             cash=round(self.cash, 2),
-            total_market_value=round(total_mv, 2),
+            total_market_value=round(total_mv_base, 2),
             total_equity=round(total_equity, 2),
             total_unrealized_pnl=round(total_pnl, 2),
             total_unrealized_pnl_pct=round(total_pnl_pct, 2),

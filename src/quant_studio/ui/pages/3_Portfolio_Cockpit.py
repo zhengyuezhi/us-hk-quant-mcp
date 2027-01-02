@@ -560,7 +560,9 @@ else:
                     cov = float(np.cov(pr, br)[0, 1])
                     var_b = float(np.var(br, ddof=1))
                     beta_val = round(cov / var_b, 2) if var_b > 0 else 1.0
-                    alpha_ann = round((float(pr.mean()) - beta_val * float(br.mean())) * 252.0 * 100.0, 2)
+                    # P1 B2: 真实 Jensen Alpha 扣除无风险利率 Rf（按 4.0% 年化美债基准折算日利率）
+                    rf_daily = 0.04 / 252.0
+                    alpha_ann = round(((float(pr.mean()) - rf_daily) - beta_val * (float(br.mean()) - rf_daily)) * 252.0 * 100.0, 2)
                     corr_val = round(float(pr.corr(br)), 2)
         except Exception:
             pass
