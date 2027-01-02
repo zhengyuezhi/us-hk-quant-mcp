@@ -14,6 +14,7 @@ import math
 import time
 from typing import Any
 
+from quant_studio import MODEL_VERSION
 from quant_studio.analytics.v3_quality import build_v3_envelope
 from quant_studio.analytics.v4_chain_graph import compute_chain_lead_lag_signals
 from quant_studio.analytics.v4_lifecycle import (
@@ -54,7 +55,7 @@ def _wrap_v4(
         warnings=warnings,
         error_code=error_code,
     )
-    env["model_version"] = "quant-studio-v5.5.0"
+    env["model_version"] = MODEL_VERSION
     return json.dumps(_sanitize(env), ensure_ascii=False, indent=2)
 
 

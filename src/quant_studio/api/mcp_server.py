@@ -6,6 +6,7 @@ from fastmcp import FastMCP
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
+from quant_studio import APP_VERSION, MODEL_VERSION
 from quant_studio.analyzer.profiler import StockAnalyzer
 from quant_studio.analyzer.regime import MarketRegimeAnalyzer
 from quant_studio.analytics.directional_signal import DirectionalSignalEngine
@@ -85,7 +86,7 @@ async def health_check(request):
     return JSONResponse(
         {
             "status": "ok",
-            "version": "5.5.0",
+            "version": APP_VERSION,
             "rss_mb": rss_mb,
             "mem_limit_mb": mem_limit_mb,
             "mem_pct": mem_pct,
@@ -101,7 +102,7 @@ def get_stock_snapshot(ticker: str) -> dict:
     """获取美股/港股实时行情与基础估值快照（自动规范 5 位港股代码如 06166.HK -> 6166.HK，顶层透传 pe_ratio 与 change_pct）。"""
     payload = data_service.get_snapshot(ticker).model_dump()
     payload["pe_ratio"] = payload.get("trailing_pe")
-    payload["model_version"] = "quant-studio-v5.5.0"
+    payload["model_version"] = MODEL_VERSION
     return payload
 
 
@@ -423,7 +424,7 @@ def batch_fusion_scan(
 
     ranked.sort(key=lambda x: x["fusion_score"], reverse=True)
     return {
-        "model_version": "quant-studio-v5.5.0",
+        "model_version": MODEL_VERSION,
         "intraday_interval": intraday_interval,
         "requested_count": requested_count,
         "scanned_count": len(ranked),
@@ -652,7 +653,7 @@ def forecast_stock_with_evidence(
         "GREEN" if (p_win >= 55.0 and ev_r >= 0.25)
         else ("YELLOW" if (p_win >= 48.0 and ev_r > 0.0) else "RED")
     )
-    out["model_version"] = "quant-studio-v5.5.0"
+    out["model_version"] = MODEL_VERSION
     return out
 
 

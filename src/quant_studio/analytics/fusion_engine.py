@@ -309,9 +309,10 @@ class FusionSignalEngine:
             veto_reasons = list(getattr(nw_rep, "veto_reasons", []) or [])
             hard_veto = bool(getattr(nw_rep, "hard_veto", False) or veto_reasons)
             matched_cnt = int(getattr(nw_rep, "matched_count", 0) or 0)
-            # v5.5.0 修正量纲：sentiment_score 为 0~100（50 中性），需中心化映射到 -100~+100；无新闻时自动剔除该维度并扣减覆盖率
+            # v5.5.1 修正量纲与无信息权重稀释：sentiment_score 为 0~100（50 中性），中心化映射到 -100~+100；
+            # 若无新闻或匹配到的例行新闻无任何方向性信号(|score|<0.5且无VETO)，剔除其活跃权重并重归一化，避免用 0.0 稀释融合分
             nw_score = float(np.clip((float(nw_rep.sentiment_score) - 50.0) * 2.0, -100.0, 100.0))
-            if matched_cnt > 0 or hard_veto:
+            if hard_veto or (matched_cnt > 0 and abs(nw_score) >= 0.5):
                 dim_scores["新闻舆情"] = round(nw_score, 1)
                 raw_weights["新闻舆情"] = w_nw_base
         except Exception as exc:
@@ -447,6 +448,15 @@ class FusionSignalEngine:
                 max_pos_pct = round(float(np.clip(raw_cap, 1.0, base_single_cap_pct)), 1)
             else:
                 max_pos_pct = 0.0
+
+            # v5.5.0 黑天鹅硬规则同步至融合引擎（MCP + Streamlit UI 全链路生效）：触发冻结时禁止新开仓
+            if getattr(geo, "freeze_new_entries", False) and max_pos_pct > 0:
+                max_pos_pct = 0.0
+                action = "⛔ 黑天鹅冻结新开仓 (FREEZE)"
+                flags.insert(
+                    0,
+                    f"⛔ 黑天鹅/休市未定价风控触发（压力 {getattr(geo, 'stress_score', 60)}/100 · {getattr(geo, 'session_state', '')}）：已强制冻结新开仓",
+                )
 
             summary = (
                 f"融合总分 {fusion_score:+.1f}（置信 {conviction_pct}% / 分歧 {conflict_pct}% / 覆盖 {data_coverage_pct}%），"

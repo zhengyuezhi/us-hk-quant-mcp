@@ -196,7 +196,8 @@ def test_pit_snapshot_append_only_and_derived_signals(tmp_path: Path):
 def test_v4_mcp_tool_wrappers():
     rb = json.loads(mcp_get_risk_budget(9300, 10000))
     assert rb["error_code"] is None
-    assert rb["model_version"] == "quant-studio-v5.5.0"
+    from quant_studio import MODEL_VERSION
+    assert rb["model_version"] == MODEL_VERSION
     assert rb["data"]["tier"] == "CAUTION"
 
     holdings_json = json.dumps([

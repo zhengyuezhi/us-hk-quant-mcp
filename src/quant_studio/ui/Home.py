@@ -383,9 +383,9 @@ def _cached_live_geo_radar() -> dict:
         import quant_studio.data.cn_free_feeds as _cn_mod
         import quant_studio.data.geo_politics as _geo_mod
 
-        if not hasattr(_cn_mod, "fetch_cross_asset_pulse") or not hasattr(_cn_mod, "fetch_sina_7x24_flash"):
+        if not hasattr(_cn_mod, "fetch_weekend_and_credit_proxies") or not hasattr(_cn_mod, "fetch_sina_7x24_flash"):
             importlib.reload(_cn_mod)
-        if not hasattr(_geo_mod, "_fetch_live_radar_fast") or getattr(_geo_mod, "_GEO_REV", 0) < 4:
+        if getattr(_geo_mod, "_GEO_REV", 0) < 5:
             _geo_mod = importlib.reload(_geo_mod)
         rep = _geo_mod.fetch_geopolitical_report(force_refresh=False, include_fred=False).model_dump()
         bjt = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%H:%M:%S")
@@ -411,17 +411,34 @@ if active_radar:
     st_score = int(active_radar.get("stress_score", 25))
     rlvl = str(active_radar.get("risk_level", "NORMAL"))
     haircut_pct = int(round(float(active_radar.get("position_haircut", 1.0)) * 100))
+    sess_state = str(active_radar.get("session_state") or "LIVE")
+    freeze_new = bool(active_radar.get("freeze_new_entries", False))
+    audit_req = bool(active_radar.get("existing_position_audit_required", False))
+    unpriced_cnt = int(active_radar.get("unpriced_events_count", 0) or 0)
+    dfresh = active_radar.get("data_freshness") or {}
     srcs = " / ".join(active_radar.get("sources_used") or ["金十实时快讯", "US新闻专线"])
     ts_str = active_radar.get("fetched_bjt") or active_radar.get("generated_at_utc") or "实时"
     r_info_col.caption(
-        f"每 2 分钟自动同步（本次抓取 `{ts_str} BJT`）｜ 风险指数：**{st_score}/100**（`{rlvl}` · 仓位折算 `{haircut_pct}%` · 来源：{srcs}）"
+        f"每 2 分钟自动同步（本次抓取 `{ts_str} BJT` · 时段 `{sess_state}`）｜ 风险指数：**{st_score}/100**（`{rlvl}` · 连续仓位上限 `{haircut_pct}%` · 来源：{srcs}）"
     )
-    if rlvl == "HIGH_ALERT":
-        st.error(f"**高危黑天鹅/政策预警** — {active_radar.get('summary', '')}")
+    if freeze_new or rlvl == "HIGH_ALERT":
+        action_banner = "⛔ **已冻结新开仓**" + (" ｜ ⚠️ **需执行存量持仓跳空/对冲体检**" if audit_req else "")
+        st.error(f"**高危黑天鹅/休市未定价预警** — {action_banner}｜{active_radar.get('summary', '')}")
     elif rlvl == "ELEVATED":
-        st.warning(f"**政策波动抬头提醒** — {active_radar.get('summary', '')}")
+        st.warning(f"**地缘/政策波动抬头提醒** — {active_radar.get('summary', '')}")
     else:
         st.caption(active_radar.get("summary", ""))
+
+    # v5.5.0 领先代理与新鲜度徽章条（BTC 24/7、布伦特原油、HYG/LQD 信用利差、10Y 美债、VIX 新鲜度、未定价事件）
+    if dfresh or unpriced_cnt > 0:
+        btc_s = f"{dfresh['btc_24h_chg_pct']:+.2f}%" if dfresh.get("btc_24h_chg_pct") is not None else "N/A"
+        brent_s = f"{dfresh['brent_chg_pct']:+.2f}%" if dfresh.get("brent_chg_pct") is not None else "N/A"
+        hyg_s = f"{dfresh['hyg_lqd_chg_pct']:+.2f}%" if dfresh.get("hyg_lqd_chg_pct") is not None else "N/A"
+        y10_s = f"{dfresh['us10y_chg_bps']:+.1f}bps" if dfresh.get("us10y_chg_bps") is not None else "N/A"
+        vix_s = f"{dfresh.get('vix_val')} ({'休市过期' if dfresh.get('vix_stale') else '实时'})" if dfresh.get("vix_val") is not None else "N/A"
+        st.caption(
+            f"📡 **领先代理与新鲜度**：BTC 24h `{btc_s}` ｜ 布伦特原油 `{brent_s}` ｜ HYG/LQD `{hyg_s}` ｜ 10Y美债 `{y10_s}` ｜ VIX `{vix_s}` ｜ 休市未定价事件 `{unpriced_cnt}` 类"
+        )
 
     rc1, rc2, rc3 = st.columns(3)
     with rc1:

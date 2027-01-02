@@ -6,6 +6,7 @@ import time
 _FUSION_CACHE: dict[tuple[str, str, float, str], tuple[float, dict]] = {}
 _FUSION_CACHE_TTL_SEC = 900.0  # 15 分钟确定性缓存（按 UTC 日期+收盘时段分桶，收盘后自动失效防旧缓存当实时）
 
+from quant_studio import MODEL_VERSION
 from quant_studio.analytics.fusion_engine import FusionSignalEngine
 from quant_studio.analytics.hmm_regime import GaussianHMMRegime
 from quant_studio.analytics.institutional_sizing import (
@@ -54,7 +55,7 @@ def run_fusion_diagnose(ticker: str, intraday_interval: str = "1h", base_cap_pct
         rep = FusionSignalEngine().evaluate(sym, intraday_interval=intraday_interval, base_single_cap_pct=base_cap_pct)
         earn_days, earn_date = fetch_upcoming_earnings_days(sym)
         out = {
-            "model_version": "quant-studio-v4.7.0",
+            "model_version": MODEL_VERSION,
             "cache_bucket": session_bucket,
             "cache_hit": False,
             "ticker": rep.ticker,
