@@ -166,14 +166,15 @@ def compute_triple_barrier_labels(
     horizon_days: int = 20,
     tp_atr_mult: float = 2.0,
     sl_atr_mult: float = 1.5,
+    round_trip_cost: float = 0.0,
 ) -> pd.DataFrame:
     """
-    构建绑定交易策略的三重障碍标签（Triple-Barrier Labeling）：
+    构建绑定交易策略的三重障碍标签（Triple-Barrier Labeling，净收益口径 + 三分类结果）：
     - 在 t 日收盘入场参考价 Close[t]，设置止盈 = Close[t] + tp_atr_mult * ATR14[t]，
       止损 = Close[t] - sl_atr_mult * ATR14[t]，最长持有 horizon_days 个交易日；
-    - 若未来窗口内先触及止盈线（同日双触按悲观止损计），label = 1；
-    - 若先触及止损线，label = 0；
-    - 若持有到期均未触及，按到期净收益 > 0 判定 1/0。
+    - tb_outcome: +1 = 触及止盈 (TP_HIT), -1 = 触及止损 (SL_HIT, 同日双触悲观按止损计), 0 = 持有到期 (EXPIRY)；
+    - tb_ret: 扣除双边摩擦 round_trip_cost 后的净收益率；
+    - tb_r: 按 1R = sl_atr_mult * ATR14 / Close 折算的真实实现 R 倍数。
     """
     close = df["Close"].to_numpy(dtype=float)
     high = df["High"].to_numpy(dtype=float)
@@ -183,6 +184,8 @@ def compute_triple_barrier_labels(
 
     labels = np.full(n, np.nan, dtype=float)
     realized_ret = np.full(n, np.nan, dtype=float)
+    outcomes = np.full(n, np.nan, dtype=float)
+    realized_r = np.full(n, np.nan, dtype=float)
 
     for i in range(n - horizon_days):
         entry = close[i]
@@ -191,30 +194,37 @@ def compute_triple_barrier_labels(
             continue
         tp_px = entry + tp_atr_mult * a
         sl_px = entry - sl_atr_mult * a
+        one_r_pct = max((sl_atr_mult * a) / entry, 1e-6)
 
         hit_label = None
         hit_ret = None
+        hit_out = 0.0
         for j in range(i + 1, i + horizon_days + 1):
             hit_sl = low[j] <= sl_px
             hit_tp = high[j] >= tp_px
             if hit_sl:  # 同日双触悲观按止损
                 hit_label = 0.0
-                hit_ret = (sl_px - entry) / entry
+                hit_out = -1.0
+                hit_ret = (sl_px - entry) / entry - round_trip_cost
                 break
             if hit_tp:
                 hit_label = 1.0
-                hit_ret = (tp_px - entry) / entry
+                hit_out = 1.0
+                hit_ret = (tp_px - entry) / entry - round_trip_cost
                 break
         if hit_label is None:
             end_px = close[i + horizon_days]
-            hit_ret = (end_px - entry) / entry
+            hit_out = 0.0
+            hit_ret = (end_px - entry) / entry - round_trip_cost
             hit_label = 1.0 if hit_ret > 0.0 else 0.0
 
         labels[i] = hit_label
         realized_ret[i] = hit_ret
+        outcomes[i] = hit_out
+        realized_r[i] = hit_ret / one_r_pct
 
     return pd.DataFrame(
-        {"tb_label": labels, "tb_ret": realized_ret},
+        {"tb_label": labels, "tb_ret": realized_ret, "tb_outcome": outcomes, "tb_r": realized_r},
         index=df.index,
     )
 
@@ -422,7 +432,34 @@ class EvidenceBasedForecaster:
                 ),
             )
 
-        ev_r = p_win * rr_ratio - (1.0 - p_win) * 1.0
+        # P0 三分类真实净期望值 EV(R)：拆分 TP触及 / SL触及 / 到期未触及，杜绝将到期微赚按满额 TP 计入高估 EV
+        p_tp_est = p_win
+        p_sl_est = 1.0 - p_win
+        p_exp_est = 0.0
+        e_r_exp = 0.0
+        if "tb_outcome" in train_all.columns and "tb_r" in train_all.columns:
+            _out = train_all["tb_outcome"].to_numpy(dtype=float)
+            _rr = train_all["tb_r"].to_numpy(dtype=float)
+            _y_all = train_all["tb_label"].to_numpy(dtype=float)
+            _pos_mask = _y_all == 1.0
+            _neg_mask = _y_all == 0.0
+            _exp_mask = _out == 0.0
+            _tp_given_pos = float(np.mean(_out[_pos_mask] == 1.0)) if np.any(_pos_mask) else 1.0
+            _sl_given_neg = float(np.mean(_out[_neg_mask] == -1.0)) if np.any(_neg_mask) else 1.0
+            p_tp_est = float(np.clip(p_win * _tp_given_pos, 0.0, 1.0))
+            p_sl_est = float(np.clip((1.0 - p_win) * _sl_given_neg, 0.0, 1.0 - p_tp_est))
+            p_exp_est = max(0.0, 1.0 - p_tp_est - p_sl_est)
+            if np.any(_exp_mask):
+                _exp_pos = _rr[_exp_mask & _pos_mask]
+                _exp_neg = _rr[_exp_mask & _neg_mask]
+                _r_ep = float(np.mean(_exp_pos)) if len(_exp_pos) > 0 else 0.15
+                _r_en = float(np.mean(_exp_neg)) if len(_exp_neg) > 0 else -0.15
+                _w_ep = p_win * (1.0 - _tp_given_pos)
+                _w_en = (1.0 - p_win) * (1.0 - _sl_given_neg)
+                e_r_exp = ((_w_ep * _r_ep + _w_en * _r_en) / max(p_exp_est, 1e-6)) if p_exp_est > 1e-6 else 0.0
+            ev_r = p_tp_est * rr_ratio - p_sl_est * 1.0 + p_exp_est * e_r_exp
+        else:
+            ev_r = p_win * rr_ratio - (1.0 - p_win) * 1.0
 
         p10_px = max(last_px * (1.0 + exp_ret + float(q10_res)), 0.01)
         p50_px = max(last_px * (1.0 + exp_ret + float(q50_res)), 0.01)
@@ -506,7 +543,16 @@ class EvidenceBasedForecaster:
             suggested_risk_scale=risk_scale,
             supporting_evidence=supporting[:3],
             risk_evidence=risks[:2],
-            oos_validation={"train_samples": len(train_all), "pool_tickers": len(prepared)},
+            oos_validation={
+                "train_samples": len(train_all),
+                "pool_tickers": len(prepared),
+                "ev_method": "3_outcome_net_of_cost",
+                "p_tp_pct": round(p_tp_est * 100.0, 1),
+                "p_sl_pct": round(p_sl_est * 100.0, 1),
+                "p_expiry_pct": round(p_exp_est * 100.0, 1),
+                "e_r_given_expiry": round(e_r_exp, 3),
+                "same_day_double_hit_rule": "pessimistic_sl",
+            },
             summary=summary,
             plain_summary=plain_summary,
         )

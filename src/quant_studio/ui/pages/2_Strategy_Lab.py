@@ -196,13 +196,26 @@ with tab1:
                 st.error(f"{sym} 历史数据不足（当前仅 {0 if df is None else len(df)} 根 K 线）。")
             else:
                 raw_pos = _generate_single_signal(df, bt_strat, p1, p2)
-                # 严格 T+1：昨日收盘信号决定今日持仓，彻底杜绝同棒未来函数
+                # P0 严格 T+1 次日开盘成交（杜绝收盘出信号按同日收盘成交的 1 日前视错位）：
+                # 建仓日赚 Open[t]->Close[t]，持有日赚 Close[t-1]->Close[t]，平仓日赚 Close[t-1]->Open[t]
                 pos = raw_pos.shift(1).fillna(0.0)
-                turnover = pos.diff().abs().fillna(0.0)
+                pos_prev = pos.shift(1).fillna(0.0)
+                turnover = (pos - pos_prev).abs().fillna(0.0)
                 fee_rate = _one_way_friction(sym, slippage_bps=slip_bps)
 
-                asset_ret = df["Close"].pct_change().fillna(0.0)
-                strat_ret_gross = pos * asset_ret
+                close_s = df["Close"].astype(float)
+                open_s = df["Open"].astype(float).where(df["Open"].astype(float) > 0, close_s)
+                asset_ret = close_s.pct_change().fillna(0.0)
+                ret_o2c = (close_s / open_s - 1.0).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+                ret_c2o = (open_s / close_s.shift(1) - 1.0).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+                strat_ret_gross = pd.Series(
+                    np.where(
+                        (pos > 0.5) & (pos_prev <= 0.5),
+                        ret_o2c,
+                        np.where((pos <= 0.5) & (pos_prev > 0.5), ret_c2o, pos * asset_ret),
+                    ),
+                    index=df.index,
+                )
                 strat_ret_net = strat_ret_gross - turnover * fee_rate
 
                 eq_net = (1.0 + strat_ret_net).cumprod()
@@ -301,7 +314,8 @@ with tab2:
 
                 mean_is_sh = float(np.mean([r["样本内夏普"] for r in fold_rows])) if fold_rows else 0.0
                 mean_oos_sh = float(np.mean([r["样本外夏普"] for r in fold_rows])) if fold_rows else 0.0
-                oos_decay_pct = round(((mean_is_sh - mean_oos_sh) / abs(mean_is_sh)) * 100.0, 1) if abs(mean_is_sh) > 1e-6 else 0.0
+                sharpe_abs_diff = round(mean_oos_sh - mean_is_sh, 2)
+                oos_decay_pct = round(((mean_is_sh - mean_oos_sh) / mean_is_sh) * 100.0, 1) if mean_is_sh > 0.05 else None
 
                 audit_wf = compute_psr_dsr(
                     oos_series,
@@ -323,17 +337,18 @@ with tab2:
                 k1, k2, k3, k4, k5 = st.columns(5)
                 k1.metric("样本外拼接年化", f"{m_oos['年化收益%']}%", f"B&H {m_bh_oos['年化收益%']}%")
                 k2.metric("样本外夏普比率", f"{m_oos['夏普比率']}", f"B&H {m_bh_oos['夏普比率']}")
-                k3.metric("IS→OOS 衰减率", f"{oos_decay_pct:+.1f}%", f"IS {mean_is_sh:.2f} → OOS {mean_oos_sh:.2f}", delta_color="inverse")
+                decay_str = f"{oos_decay_pct:+.1f}%" if oos_decay_pct is not None else "N/A (IS≤0)"
+                k3.metric("IS→OOS 衰减 / 绝对差", decay_str, f"IS {mean_is_sh:.2f} → OOS {mean_oos_sh:.2f} ({sharpe_abs_diff:+.2f})", delta_color="inverse")
                 k4.metric("去膨化夏普 DSR", f"{audit_wf.dsr_pct}%", f"原始 PSR {audit_wf.psr_pct}%")
                 k5.metric("蒙特卡洛 95%/99% 回撤", f"{dd_p95}% / {dd_p99}%", delta_color="inverse")
 
-                if oos_decay_pct > 50.0:
-                    st.warning(f"⚠️ **过拟合衰减预警**：样本内平均夏普 `{mean_is_sh:.2f}` 跌至样本外 `{mean_oos_sh:.2f}`（衰减 `{oos_decay_pct:+.1f}%` > 50%），警惕参数过拟合！")
+                if oos_decay_pct is not None and oos_decay_pct > 50.0:
+                    st.warning(f"⚠️ **过拟合衰减预警**：样本内平均夏普 `{mean_is_sh:.2f}` 跌至样本外 `{mean_oos_sh:.2f}`（衰减 `{oos_decay_pct:+.1f}%` > 50%，绝对差 `{sharpe_abs_diff:+.2f}`），警惕参数过拟合！")
 
                 fig_wfa_eq = go.Figure()
                 fig_wfa_eq.add_trace(go.Scatter(x=oos_eq.index, y=oos_eq, name="WFA 样本外策略净值（扣税费）", line=dict(color="#10B981", width=2.2)))
                 fig_wfa_eq.add_trace(go.Scatter(x=bh_oos_eq.index, y=bh_oos_eq, name=f"{sym} 同期买入持有 (Buy & Hold)", line=dict(color="#94A3B8", width=1.6, dash="dash")))
-                fig_wfa_eq.update_layout(title=f"{sym} · Walk-Forward 样本外拼接净值 vs Buy & Hold 基准（IS→OOS 衰减 {oos_decay_pct:+.1f}%）")
+                fig_wfa_eq.update_layout(title=f"{sym} · Walk-Forward 样本外拼接净值 vs Buy & Hold 基准（IS→OOS 衰减 {decay_str}）")
                 st.plotly_chart(style_terminal_chart(fig_wfa_eq, height=340), width="stretch")
 
                 wf_trl = f"{audit_wf.min_trl_years} 年" if audit_wf.min_trl_years is not None else "∞"

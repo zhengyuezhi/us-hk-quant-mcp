@@ -196,7 +196,7 @@ def test_pit_snapshot_append_only_and_derived_signals(tmp_path: Path):
 def test_v4_mcp_tool_wrappers():
     rb = json.loads(mcp_get_risk_budget(9300, 10000))
     assert rb["error_code"] is None
-    assert rb["model_version"] == "quant-studio-v5.0.0"
+    assert rb["model_version"] == "quant-studio-v5.2.0"
     assert rb["data"]["tier"] == "CAUTION"
 
     holdings_json = json.dumps([
@@ -401,3 +401,31 @@ def test_scheme_b_plus_sign_conflict_boundaries():
     assert _calc_conflict({"t": 90.0, "f": -90.0, "n": 90.0}, w) >= 55.0
     # 5. Tiny noise (+2 / -2 / +2): single digits
     assert _calc_conflict({"t": 2.0, "f": -2.0, "n": 2.0}, w) < 10.0
+
+
+def test_v52_reconciliation_vwap_and_notional_weighted_slippage():
+    from quant_studio.portfolio.reconciliation import ExecutionRecord, reconcile_executions
+
+    # 1. 同日同向分批成交按 VWAP 合并（不覆盖丢数）
+    exp = [ExecutionRecord("2027-01-02", "NVDA", "BUY", 200, 100.0, 2.0)]
+    act = [
+        ExecutionRecord("2027-01-02", "NVDA", "BUY", 100, 100.0, 1.0),
+        ExecutionRecord("2027-01-02", "NVDA", "BUY", 100, 100.2, 1.0),
+    ]
+    rep_vwap = reconcile_executions(exp, act)
+    assert rep_vwap.matched_count == 1
+    assert rep_vwap.diffs[0].actual_shares == 200
+    assert abs(rep_vwap.diffs[0].actual_price - 100.1) < 1e-6
+
+    # 2. 金额加权滑点：$200 小单 100bps + $20,000 大单 5bps -> 约 5.94bps（不被小单绑架到 52.5bps）
+    exp2 = [
+        ExecutionRecord("2027-01-02", "SMALL", "BUY", 2, 100.0, 0.0, fill_id="F1"),
+        ExecutionRecord("2027-01-02", "LARGE", "BUY", 200, 100.0, 0.0, fill_id="F2"),
+    ]
+    act2 = [
+        ExecutionRecord("2027-01-02", "SMALL", "BUY", 2, 101.0, 0.0, fill_id="F1"),   # +100 bps
+        ExecutionRecord("2027-01-02", "LARGE", "BUY", 200, 100.05, 0.0, fill_id="F2"), # +5 bps
+    ]
+    rep_nw = reconcile_executions(exp2, act2)
+    assert rep_nw.matched_count == 2
+    assert 5.5 <= rep_nw.avg_implementation_shortfall_bps <= 6.5

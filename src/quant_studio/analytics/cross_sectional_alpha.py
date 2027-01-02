@@ -127,11 +127,26 @@ def audit_subfactors_monotonicity(
         ic_ser = _daily_rank_ic(fdf.iloc[:-forward_days], fwd_ret.iloc[:-forward_days])
         if len(ic_ser) < 10:
             continue
-        ic_mean = float(ic_ser.mean())
-        ic_std = float(ic_ser.std())
-        icir = (ic_mean / ic_std) if ic_std > 1e-12 else 0.0
+        ic_arr = ic_ser.to_numpy(dtype=float)
+        n_ic = len(ic_arr)
+        ic_mean = float(np.mean(ic_arr))
+        ic_std = float(np.std(ic_arr, ddof=1)) if n_ic > 1 else 0.0
+        # P1: Newey-West HAC 自相关稳健标准误（滞后 L = forward_days - 1），消除 20 日重叠窗口导致的 ICIR 虚高
+        lag = min(max(1, forward_days - 1), max(1, n_ic // 3))
+        centered = ic_arr - ic_mean
+        gamma0 = float(np.dot(centered, centered) / n_ic)
+        lrv = gamma0
+        for l_idx in range(1, lag + 1):
+            w_bartlett = 1.0 - l_idx / (lag + 1.0)
+            gamma_l = float(np.dot(centered[l_idx:], centered[:-l_idx]) / n_ic)
+            lrv += 2.0 * w_bartlett * gamma_l
+        nw_se = float(np.sqrt(max(lrv, 1e-12) / n_ic))
+        nw_t = (ic_mean / nw_se) if nw_se > 1e-12 else 0.0
+        n_indep = max(1.0, n_ic / max(forward_days, 1))
+        icir = float(nw_t / np.sqrt(n_indep)) if n_indep > 0 else 0.0
 
-        # 非重叠周期检查 Q_top vs Q_bottom 单调性
+        # 非重叠周期检查全 5 分位真实单调性（Spearman >= 0.8 且 Q5 > Q3 > Q1）
+        q_buckets: list[list[float]] = [[] for _ in range(n_quantiles)]
         top_rets, bot_rets = [], []
         for i in range(65, len(close_df) - forward_days, forward_days):
             dt = close_df.index[i]
@@ -140,18 +155,28 @@ def audit_subfactors_monotonicity(
                 continue
             row.columns = ["f", "r"]
             bins = pd.qcut(row["f"].rank(method="first"), q=n_quantiles, labels=False)
+            for q_i in range(n_quantiles):
+                q_vals = row.loc[bins == q_i, "r"]
+                if not q_vals.empty:
+                    q_buckets[q_i].append(float(q_vals.mean()))
             top_rets.append(float(row.loc[bins == n_quantiles - 1, "r"].mean()))
             bot_rets.append(float(row.loc[bins == 0, "r"].mean()))
 
         if top_rets:
             spread = np.asarray(top_rets) - np.asarray(bot_rets)
             ann_spread = float(np.mean(spread) * (252.0 / forward_days) * 100.0)
-            is_mono = bool(np.mean(top_rets) > np.mean(bot_rets))
+            q_means = [float(np.mean(b)) for b in q_buckets if b]
+            if len(q_means) >= 3:
+                q_rank_corr = float(pd.Series(q_means).rank().corr(pd.Series(range(len(q_means))).rank()))
+                mid_idx = len(q_means) // 2
+                is_mono = bool(q_rank_corr >= 0.8 and q_means[-1] > q_means[mid_idx] > q_means[0])
+            else:
+                is_mono = bool(np.mean(top_rets) > np.mean(bot_rets))
         else:
             ann_spread = 0.0
             is_mono = False
 
-        passed = bool(icir >= min_icir and is_mono)
+        passed = bool((icir >= min_icir or nw_t >= 2.0) and is_mono)
         results[name] = SubFactorAudit(
             factor_name=name,
             forward_days=forward_days,
