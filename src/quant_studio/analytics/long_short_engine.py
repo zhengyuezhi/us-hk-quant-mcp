@@ -711,7 +711,9 @@ def run_long_short_recommendation(
         pass
 
     long_candidates: list[dict[str, Any]] = []
+    long_watch_pool: list[dict[str, Any]] = []
     short_candidates: list[dict[str, Any]] = []
+    short_watch_pool: list[dict[str, Any]] = []
     blocked_shorts: list[dict[str, Any]] = []
     ohlcv_map: dict[str, pd.DataFrame] = {}
 
@@ -736,6 +738,32 @@ def run_long_short_recommendation(
                 regime_report=regime,
                 geo_report=geo,
             )
+            # 识别融合分第一驱动维度（趋势 / 基本面 / 5日概率 / 港股筹码），便于观察梯队分辨信号质量
+            dim_s = getattr(f_rep, "dimension_scores", None) or {}
+            primary_driver = max(dim_s.items(), key=lambda kv: abs(float(kv[1])))[0] if dim_s else "趋势"
+            if not f_rep.hard_veto:
+                gap_txt = (
+                    "待黑天鹅解冻(压力<48)且维持融合≥+20转正"
+                    if (alloc["long_frozen"] and f_rep.fusion_score >= 20.0)
+                    else (
+                        f"待解冻且距+20门槛差 {max(0.0, 20.0 - f_rep.fusion_score):.1f} 分"
+                        if alloc["long_frozen"]
+                        else f"距多头门槛(+20)差 {max(0.0, 20.0 - f_rep.fusion_score):.1f} 分"
+                    )
+                )
+                long_watch_pool.append(
+                    {
+                        "ticker": sym,
+                        "name": name,
+                        "market": "HK" if is_hk else "US",
+                        "currency": ccy,
+                        "last_price": round(last_px, 2),
+                        "fusion_score": f_rep.fusion_score,
+                        "primary_driver": primary_driver,
+                        "qualification_gap": gap_txt,
+                        "position_cap_pct": 0.0,
+                    }
+                )
             if f_rep.fusion_score >= 20.0 and not f_rep.hard_veto:
                 long_candidates.append(
                     {
@@ -788,6 +816,28 @@ def run_long_short_recommendation(
                         "short_score": sc["short_score"],
                         "gate_status": "NO-TRADE",
                         "block_reasons": block_reasons,
+                    }
+                )
+                continue
+
+            # 门禁通过但未达 60 分/15 分趋势门槛 -> 进入做空观察梯队（仅观察 0%，不给入场/止损）
+            if not (sc["short_score"] >= 60.0 and sc["factors"]["趋势破位"] >= 15.0):
+                gap_parts = []
+                if sc["short_score"] < 60.0:
+                    gap_parts.append(f"空头分差 {60.0 - sc['short_score']:.1f} 分达 60 分线")
+                if sc["factors"]["趋势破位"] < 15.0:
+                    gap_parts.append(f"趋势破位差 {15.0 - sc['factors']['趋势破位']:.1f} 分达 15 分线")
+                short_watch_pool.append(
+                    {
+                        "ticker": sym,
+                        "name": name,
+                        "market": "HK" if is_hk else "US",
+                        "currency": ccy,
+                        "last_price": round(last_px, 2),
+                        "short_score": sc["short_score"],
+                        "trend_score": sc["factors"]["趋势破位"],
+                        "qualification_gap": "；".join(gap_parts),
+                        "position_cap_pct": 0.0,
                     }
                 )
                 continue
@@ -860,7 +910,9 @@ def run_long_short_recommendation(
             logger.debug("Long/Short scan skipped %s: %s", sym, exc)
 
     long_candidates.sort(key=lambda x: float(x.get("fusion_score") or 0.0), reverse=True)
+    long_watch_pool.sort(key=lambda x: float(x.get("fusion_score") or 0.0), reverse=True)
     short_candidates.sort(key=lambda x: float(x.get("short_score") or 0.0), reverse=True)
+    short_watch_pool.sort(key=lambda x: float(x.get("short_score") or 0.0), reverse=True)
     blocked_shorts.sort(key=lambda x: float(x.get("short_score") or 0.0), reverse=True)
 
     # 3) 分市场 HMM 状态与独立仓位上限（SPY vs HSI 状态背离时两市场上限自动拉开差距）
@@ -910,7 +962,9 @@ def run_long_short_recommendation(
     for mk in target_markets:
         mk_u = [s for s in universe if (s.endswith(".HK") if mk == "HK" else (not s.endswith(".HK")))]
         mk_long = [x for x in long_candidates if x.get("market") == mk]
+        mk_long_watch = [x for x in long_watch_pool if x.get("market") == mk][:5]
         mk_short = [x for x in short_candidates if x.get("market") == mk]
+        mk_short_watch = [x for x in short_watch_pool if x.get("market") == mk][:3]
         for idx_l, item_l in enumerate(mk_long, start=1):
             item_l["pool_rank"] = f"第 {idx_l}/{max(len(mk_u), 1)}"
         for idx_s, item_s in enumerate(mk_short, start=1):
@@ -925,7 +979,9 @@ def run_long_short_recommendation(
             "hmm_multiplier": mkt_caps[mk]["hmm_multiplier"],
             "universe_scanned": len(mk_u),
             "long_top_n": mk_long[:n_lim],
+            "long_watchlist_top5": mk_long_watch,
             "short_top_n": mk_short[:n_lim],
+            "short_watchlist_top3": mk_short_watch,
             "blocked_short_candidates": mk_blocked[:10],
             "same_chain_pairs": mk_pairs,
             "hedge_plan": hedge_by_market[mk],

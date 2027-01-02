@@ -17,7 +17,7 @@ import quant_studio.data.sec_edgar as _sec_mod
 import quant_studio.ui.shared_cache as _sc_mod
 import quant_studio.ui.theme as _th_mod
 
-if getattr(_qs_root, "APP_VERSION", "") != "6.0.1" or getattr(_sc_mod, "_SHARED_CACHE_REV", 0) < 14:
+if getattr(_qs_root, "APP_VERSION", "") != "6.1.0" or getattr(_sc_mod, "_SHARED_CACHE_REV", 0) < 15:
     for _m in (
         _qs_root, _cn_mod, _geo_mod, _altf_mod, _fund_mod, _fq_mod,
         _nw_ev_mod, _hk_sent_mod, _sec_mod, _at_mod, _fe_mod, _th_mod, _sc_mod,

@@ -255,12 +255,25 @@ def build_premarket_cockpit_brief(
             f"{'⛔ 冻结新多' if is_frz else '✅ 做多放行'} · 上限 **{cap_m}%**（扫描 {scanned_m} 只）"
         )
 
-        # 卡 1：做多 Top-10
+        # 卡 1：做多 Top-10（冻结/空池时附「👀 观察梯队 · 仅观察 · 仓位 0%」，严禁给入场/止损/股数）
+        l_watch = mk_d.get("long_watchlist_top5") or []
         l_lines = [hdr_line, ""]
         if is_frz:
-            l_lines.append("⛔ **今日做多新开仓全面冻结**（黑天鹅/高危防护生效，0 只可买，严禁追高，请优先查看做空/对冲卡保护存量）。")
+            l_lines.append("⛔ **今日做多新开仓全面冻结**（黑天鹅/高危防护生效，可执行仓位 **0%**，严禁追高）。")
+            if l_watch:
+                l_lines.append("\n**👀 观察梯队 · 仅观察 · 仓位 0%（不构成买入指令，解冻后优先跟踪）：**")
+                for w in l_watch[:5]:
+                    l_lines.append(
+                        f"- {w['ticker']} {w['name']} ｜ 融合 {w['fusion_score']:+.1f}（主驱动：{w.get('primary_driver', '趋势')}）｜ 现价 {ccy_s}{w['last_price']} ｜ {w['qualification_gap']} · **0%**"
+                    )
         elif not l_list:
             l_lines.append(f"⚪ 今日 {mk_cn} 池（{scanned_m} 只）无达到融合多头硬门槛（≥+20 且无避雷）的标的，宁缺毋滥空仓观望。")
+            if l_watch:
+                l_lines.append("\n**👀 观察梯队 · 仅观察 · 仓位 0%（距达标最近 Top-5）：**")
+                for w in l_watch[:5]:
+                    l_lines.append(
+                        f"- {w['ticker']} {w['name']} ｜ 融合 {w['fusion_score']:+.1f}（主驱动：{w.get('primary_driver', '趋势')}）｜ 现价 {ccy_s}{w['last_price']} ｜ {w['qualification_gap']} · **0%**"
+                    )
         else:
             l_lines.append(f"**{mk_cn} 做多 Top-{len(l_list)}（最多 10 只 · 含排名/止损/失效条件）**")
             for x in l_list[:10]:
@@ -277,7 +290,8 @@ def build_premarket_cockpit_brief(
             "markdown": "\n".join(l_lines),
         })
 
-        # 卡 2：做空 Top-10 + 存量对冲
+        # 卡 2：做空 Top-10 + 存量对冲（空池时附防逼空被拦 Top-3 + 接近门槛观察 Top-3）
+        s_watch = mk_d.get("short_watchlist_top3") or []
         s_lines = [
             f"**{short_ts}** · 压力 **{mg.get('geo_stress_score')}/100 {mg.get('geo_risk_level')}** · "
             f"单票空头 **≤{mg.get('base_single_directional_short_cap_pct')}%** · 总空头 **≤{mg.get('max_portfolio_short_pct')}%**",
@@ -289,6 +303,12 @@ def build_premarket_cockpit_brief(
                 s_lines.append("\n**🛡️ 防逼空门禁拦截 Top-3（严禁追空）：**")
                 for b in blk_list[:3]:
                     s_lines.append(f"- **{b['ticker']} {b['name']}**（空头分 **{b['short_score']}**）：{b['block_reasons'][0]}")
+            if s_watch:
+                s_lines.append("\n**👀 接近做空门槛观察梯队 · 仅观察 · 仓位 0%：**")
+                for w in s_watch[:3]:
+                    s_lines.append(
+                        f"- {w['ticker']} {w['name']} ｜ 空头分 {w['short_score']}（趋势 {w['trend_score']}/25）｜ 现价 {ccy_s}{w['last_price']} ｜ {w['qualification_gap']} · **0%**"
+                    )
         else:
             s_lines.append(f"**{mk_cn} 做空 Top-{len(s_list)}（最多 10 只 · 5 门禁 + 4 因子 ≥60）**")
             for x in s_list[:10]:

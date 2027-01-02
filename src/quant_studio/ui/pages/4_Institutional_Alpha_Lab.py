@@ -824,6 +824,22 @@ with tab_ls:
                     st.info(
                         f"⛔ 当前 {mk_key} 做多池为空：{'黑天鹅风控已冻结新开仓' if mg.get('long_frozen') else '扫描池内暂无达到融合多头门槛（≥ +20）的标的'}，宁缺毋滥不硬凑。"
                     )
+                    l_watch_ui = mk_data.get("long_watchlist_top5") or []
+                    if l_watch_ui:
+                        w_items_html = "".join(
+                            f'<div style="padding:4px 0;border-bottom:1px solid rgba(148,163,184,0.12);font-size:0.83rem;color:#CBD5E1;">'
+                            f'<span style="font-weight:700;color:#E2E8F0;">{w["ticker"]}</span> {w["name"]} ｜ '
+                            f'<span style="color:#94A3B8;">融合 {w["fusion_score"]:+.1f}（{w.get("primary_driver", "趋势")}）</span> ｜ '
+                            f'现价 {ccy_sym}{w["last_price"]} ｜ {w["qualification_gap"]} · <b>0%</b>'
+                            f'</div>'
+                            for w in l_watch_ui[:5]
+                        )
+                        st.markdown(
+                            f'<div style="border:1px dashed #64748B;border-radius:10px;padding:12px 14px;background:rgba(30,41,59,0.45);margin-top:8px;">'
+                            f'<div style="font-size:0.82rem;font-weight:700;color:#94A3B8;margin-bottom:6px;">👀 观察梯队 · 仅观察 · 仓位 0%（不构成买入指令）</div>'
+                            f'{w_items_html}</div>',
+                            unsafe_allow_html=True,
+                        )
                 else:
                     st.dataframe(
                         pd.DataFrame(
@@ -850,8 +866,24 @@ with tab_ls:
                 s_recs = mk_data.get("short_top_n") or []
                 if not s_recs:
                     st.info(
-                        f"⚪ 当前 {mk_key} 做空池为空（0/{mk_data.get('universe_scanned')} 只）：无同时通过 5 条防逼空硬门禁与独立 4 因子 ≥60 的标的，详见下方已拦截明细。"
+                        f"⚪ 当前 {mk_key} 做空池为空（0/{mk_data.get('universe_scanned')} 只）：无同时通过 5 条防逼空硬门禁与独立 4 因子 ≥60 的标的，详见下方观察梯队与已拦截明细。"
                     )
+                    s_watch_ui = mk_data.get("short_watchlist_top3") or []
+                    if s_watch_ui:
+                        sw_items_html = "".join(
+                            f'<div style="padding:4px 0;border-bottom:1px solid rgba(148,163,184,0.12);font-size:0.83rem;color:#CBD5E1;">'
+                            f'<span style="font-weight:700;color:#E2E8F0;">{w["ticker"]}</span> {w["name"]} ｜ '
+                            f'<span style="color:#94A3B8;">空头分 {w["short_score"]}（趋势 {w["trend_score"]}/25）</span> ｜ '
+                            f'现价 {ccy_sym}{w["last_price"]} ｜ {w["qualification_gap"]} · <b>0%</b>'
+                            f'</div>'
+                            for w in s_watch_ui[:3]
+                        )
+                        st.markdown(
+                            f'<div style="border:1px dashed #64748B;border-radius:10px;padding:12px 14px;background:rgba(30,41,59,0.45);margin-top:8px;">'
+                            f'<div style="font-size:0.82rem;font-weight:700;color:#94A3B8;margin-bottom:6px;">👀 接近做空门槛观察梯队 · 仅观察 · 仓位 0%</div>'
+                            f'{sw_items_html}</div>',
+                            unsafe_allow_html=True,
+                        )
                 else:
                     st.dataframe(
                         pd.DataFrame(
