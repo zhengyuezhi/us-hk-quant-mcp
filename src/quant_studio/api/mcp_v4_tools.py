@@ -194,10 +194,48 @@ def get_pit_alpha_snapshot(ticker: str, live_fallback: bool = True) -> str:
         return _wrap_v4({"ticker": ticker}, source="v4_pit_alpha_store", started_ts=t0, coverage=0.0, stale=True, error_code="PIT_SNAPSHOT_ERROR", warnings=[str(exc)])
 
 
+def recommend_long_short(
+    market: str = "ALL",
+    tickers_csv: str = "",
+    top_n: int = 5,
+    allow_direct_short: bool = False,
+    holdings_json: str = "",
+    target_net_beta: float = 0.30,
+) -> str:
+    """v5.6.0 华尔街机构级做多/做空双边选股、存量对冲计算器与同链配对引擎（Fail-Closed）。
+    - market: "ALL" | "US" | "HK"
+    - tickers_csv: 可选，逗号分隔的自定义扫描池（留空使用高流动性美港股默认池）
+    - top_n: 做多与做空各返回前 N 只
+    - allow_direct_short: 是否展示直接融券做空（默认 False，优先推荐中小资金反向 ETF + Put 期权）
+    - holdings_json: 可选持仓 JSON（留空自动读取 data/desk_state.json 计算存量对冲方案）
+    - target_net_beta: 存量对冲目标净 Beta（默认 0.30）
+    """
+    t0 = time.perf_counter()
+    try:
+        from quant_studio.analytics.long_short_engine import run_long_short_recommendation
+
+        tks = [t.strip() for t in (tickers_csv or "").split(",") if t.strip()] or None
+        h_list = None
+        if (holdings_json or "").strip():
+            h_list = json.loads(holdings_json)
+        res = run_long_short_recommendation(
+            market=market,
+            tickers=tks,
+            top_n=top_n,
+            allow_direct_short=allow_direct_short,
+            holdings=h_list,
+            target_net_beta=target_net_beta,
+        )
+        return _wrap_v4(res, source="v5_long_short_engine", started_ts=t0)
+    except Exception as exc:
+        return _wrap_v4({}, source="v5_long_short_engine", started_ts=t0, error_code="LONG_SHORT_ERROR", warnings=[str(exc)])
+
+
 def register_v4_tools(mcp) -> None:
-    """将全部 5 个 v4.0 交易台级工具无损注册到 FastMCP 实例。"""
+    """将交易台级工具（含 v5.6.0 做多/做空双边推荐）无损注册到 FastMCP 实例。"""
     mcp.tool()(get_position_lifecycle)
     mcp.tool()(evaluate_position_actions)
     mcp.tool()(get_risk_budget)
     mcp.tool()(get_chain_lead_lag_signals)
     mcp.tool()(get_pit_alpha_snapshot)
+    mcp.tool()(recommend_long_short)

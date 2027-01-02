@@ -212,3 +212,63 @@ def test_hk_fundamental_quality_continuous_without_cliff():
         r_hi = evaluate_fundamental_quality("0700.HK")
     # 消除 18 PE 与 4% 股息悬崖：微小变动不会导致 >2 分跳变
     assert abs(r_lo.quality_score - r_hi.quality_score) < 1.5
+
+
+def test_long_short_engine_invariants():
+    from quant_studio.analytics.long_short_engine import (
+        _pick_inverse_etf,
+        audit_short_hard_gates,
+        compute_macro_ls_allocation,
+    )
+
+    # 1. Muse 验收项 1：极端超卖 (RSI<25 或 5日暴跌<=-15%) / 低价股 / 临近财报 / 缺流动性 必须 Fail-Closed 拦截
+    ok_oversold, r_over, _ = audit_short_hard_gates(
+        ticker="NVDA", last_price=120.0, adv20_local=5e9, market_cap_b=3000.0,
+        rsi14=21.0, ret_5d_pct=-8.0, days_to_earnings=30,
+    )
+    assert not ok_oversold and any("OVERSOLD" in r for r in r_over)
+
+    ok_crash, r_cr, _ = audit_short_hard_gates(
+        ticker="AMD", last_price=100.0, adv20_local=1e9, market_cap_b=150.0,
+        rsi14=32.0, ret_5d_pct=-16.5, days_to_earnings=30,
+    )
+    assert not ok_crash and any("CRASH_REBOUND" in r for r in r_cr)
+
+    ok_earn, r_er, _ = audit_short_hard_gates(
+        ticker="INTC", last_price=25.0, adv20_local=8e8, market_cap_b=100.0,
+        rsi14=42.0, ret_5d_pct=-4.0, days_to_earnings=4,
+    )
+    assert not ok_earn and any("EARNINGS_GAP" in r for r in r_er)
+
+    ok_missing, r_ms, _ = audit_short_hard_gates(
+        ticker="0700.HK", last_price=350.0, adv20_local=None, market_cap_b=None,
+        rsi14=40.0, ret_5d_pct=-3.0, days_to_earnings=None,
+    )
+    assert not ok_missing and any("FAIL_CLOSED" in r for r in r_ms)
+
+    ok_good, r_gd, borrow = audit_short_hard_gates(
+        ticker="INTC", last_price=25.0, adv20_local=5e8, market_cap_b=100.0,
+        rsi14=38.0, ret_5d_pct=-4.5, days_to_earnings=45,
+    )
+    assert ok_good and not r_gd and borrow == "US_LARGE_CAP_ETB_EST"
+
+    # 2. Muse 验收项 2：HIGH_ALERT 下做多冻结且方向性空头单票上限砍半 (4.0% -> 2.0%)，存量对冲放行全额
+    alloc_norm = compute_macro_ls_allocation(
+        stress_score=30, risk_level="NORMAL", freeze_new_entries=False,
+        rule_position_mult=1.0, geo_haircut=1.0,
+    )
+    alloc_high = compute_macro_ls_allocation(
+        stress_score=73, risk_level="HIGH_ALERT", freeze_new_entries=True,
+        rule_position_mult=0.5, geo_haircut=0.55,
+    )
+    assert alloc_norm["long_frozen"] is False
+    assert alloc_high["long_frozen"] is True
+    assert alloc_high["base_single_long_cap_pct"] == 0.0
+    assert alloc_high["base_single_directional_short_cap_pct"] == alloc_norm["base_single_directional_short_cap_pct"] * 0.5
+    assert alloc_high["base_single_hedge_cap_pct"] >= 8.0
+
+    # 3. Muse 验收项 3：反向 ETF 必须带每日重置杠杆损耗警告
+    etf_semi = _pick_inverse_etf("NVDA", "AI_HARDWARE_SEMI")
+    etf_hk = _pick_inverse_etf("0700.HK", "PLATFORM_INTERNET")
+    assert etf_semi["ticker"] == "SOXS" and "杠杆损耗" in etf_semi["decay_warning"]
+    assert etf_hk["ticker"] == "7552.HK" and "杠杆损耗" in etf_hk["decay_warning"]
