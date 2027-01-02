@@ -272,3 +272,68 @@ def test_long_short_engine_invariants():
     etf_hk = _pick_inverse_etf("0700.HK", "PLATFORM_INTERNET")
     assert etf_semi["ticker"] == "SOXS" and "杠杆损耗" in etf_semi["decay_warning"]
     assert etf_hk["ticker"] == "7552.HK" and "杠杆损耗" in etf_hk["decay_warning"]
+
+
+def test_realtime_black_swan_alert_state_machine_and_4_locks(tmp_path):
+    from types import SimpleNamespace
+    from quant_studio.ops.realtime_alert_engine import (
+        RealtimeBlackSwanAlertEngine,
+        apply_hysteresis_level,
+        next_patrol_interval_sec,
+    )
+
+    # 1. 迟滞带测试：HIGH_ALERT 降至 66 分不降级（防 68~72 抖动），降至 60 分才降回 ELEVATED
+    assert apply_hysteresis_level(raw_level="ELEVATED", stress_score=66, prev_level="HIGH_ALERT") == "HIGH_ALERT"
+    assert apply_hysteresis_level(raw_level="ELEVATED", stress_score=60, prev_level="HIGH_ALERT") == "ELEVATED"
+    assert next_patrol_interval_sec("HIGH_ALERT") == 60
+    assert next_patrol_interval_sec("ELEVATED") == 120
+    assert next_patrol_interval_sec("NORMAL") == 300
+
+    eng = RealtimeBlackSwanAlertEngine(
+        max_global_per_hour=4,
+        max_global_per_day=12,
+        max_muse_per_hour=3,
+        audit_log_path=tmp_path / "audit.jsonl",
+    )
+    t0 = 1_700_000_000.0
+    mk = lambda sc, lv, frz, unp=0: SimpleNamespace(
+        stress_score=sc, risk_level=lv, freeze_new_entries=frz,
+        existing_position_audit_required=(sc >= 70), unpriced_events_count=unp,
+        position_haircut=0.55 if sc >= 70 else 1.0, session_state="WEEKEND_CLOSED",
+        data_freshness={}, black_swan_alerts=[{"title": "Hormuz escort halted"}],
+    )
+
+    # 2. 冷启动 NORMAL 不推送；升级 ELEVATED 立即推；同状态小波动不推；降级解除推送
+    r0 = eng.evaluate_snapshot(mk(30, "NORMAL", False), now=t0, dry_run=True)
+    assert r0["pushed"] is False
+    r1 = eng.evaluate_snapshot(mk(58, "ELEVATED", True, 1), now=t0 + 60, dry_run=True)
+    assert r1["pushed"] is True
+    r2 = eng.evaluate_snapshot(mk(60, "ELEVATED", True, 1), now=t0 + 120, dry_run=True)
+    assert r2["pushed"] is False and r2["reason"] == "NO_MATERIAL_CHANGE"
+    r3 = eng.evaluate_snapshot(mk(74, "HIGH_ALERT", True, 2), now=t0 + 180, dry_run=True)
+    assert r3["pushed"] is True and r3["effective_level"] == "HIGH_ALERT"
+    r4 = eng.evaluate_snapshot(mk(35, "NORMAL", False, 0), now=t0 + 240, dry_run=True)
+    assert r4["pushed"] is True and r4["effective_level"] == "NORMAL"
+
+    # 3. 方案 B 四道锁校验：非法类别/无链接拦截 + 共享去重指纹 + Muse 限流
+    bad_url = eng.push_muse_first_report(
+        event_category="GEOPOLITICAL_WAR", severity="CRITICAL", relation="NEW_EVENT",
+        headline="Official Pentagon confirms naval escort halt", source_url="not-a-url", now=t0 + 300, dry_run=True,
+    )
+    assert bad_url["pushed"] is False and "MISSING_SOURCE_URL" in bad_url["error"]
+
+    ok_muse = eng.push_muse_first_report(
+        event_category="ENERGY_STRAIT_SHOCK", severity="CRITICAL", relation="NEW_EVENT",
+        headline="Official confirmation: Hormuz commercial vessel escort suspended",
+        source_url="https://www.reuters.com/world/middle-east/hormuz-test",
+        event_cluster_id="hormuz_escort_01", now=t0 + 310, dry_run=True,
+    )
+    assert ok_muse["pushed"] is True
+    dup_muse = eng.push_muse_first_report(
+        event_category="ENERGY_STRAIT_SHOCK", severity="CRITICAL", relation="NEW_EVENT",
+        headline="Official confirmation: Hormuz commercial vessel escort suspended",
+        source_url="https://www.reuters.com/world/middle-east/hormuz-test",
+        event_cluster_id="hormuz_escort_01", now=t0 + 320, dry_run=True,
+    )
+    assert dup_muse["pushed"] is False and "DEDUPE" in dup_muse["reason"]
+    assert (tmp_path / "audit.jsonl").exists()

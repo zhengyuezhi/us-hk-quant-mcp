@@ -83,6 +83,13 @@ async def health_check(request):
 
     mem_limit_mb = float(os.environ.get("RENDER_MEM_LIMIT_MB", "512"))
     mem_pct = round((rss_mb / mem_limit_mb) * 100.0, 1) if mem_limit_mb > 0 else 0.0
+    patrol_hb = {}
+    try:
+        from quant_studio.ops.realtime_alert_engine import get_realtime_alert_engine
+
+        patrol_hb = get_realtime_alert_engine().get_heartbeat_status()
+    except Exception:
+        pass
     return JSONResponse(
         {
             "status": "ok",
@@ -91,6 +98,7 @@ async def health_check(request):
             "mem_limit_mb": mem_limit_mb,
             "mem_pct": mem_pct,
             "cpu_load_1m": load_1m,
+            "black_swan_patrol": patrol_hb,
         }
     )
 
@@ -789,6 +797,14 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
 def main():
     app = mcp.http_app(path="/mcp")
     app.add_middleware(APIKeyMiddleware)
+    # v5.7.0 启动 Render 进程内常驻黑天鹅实时巡检线程（5m/2m/1m 分级，周末不降频）
+    if os.environ.get("ENABLE_REALTIME_BLACK_SWAN_PATROL", "true").strip().lower() not in ("0", "false", "no"):
+        try:
+            from quant_studio.ops.realtime_alert_engine import get_realtime_alert_engine
+
+            get_realtime_alert_engine().start_background_patrol()
+        except Exception:
+            pass
     port = int(os.environ.get("PORT", 8000))
     # 云端容器（Render / HF Spaces 等）默认监听 0.0.0.0，本地自托管默认仅绑定 127.0.0.1 防误暴露
     in_cloud = any(os.environ.get(k) for k in ("RENDER", "SPACE_ID", "K_SERVICE", "FLY_APP_NAME"))

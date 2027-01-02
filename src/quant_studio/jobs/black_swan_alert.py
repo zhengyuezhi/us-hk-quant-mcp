@@ -81,6 +81,9 @@ def main() -> None:
                     triggers.append(f"🔥 Render MCP 内存告警：当前 {rss_mb:.1f} MB / 512 MB（{mem_pct:.1f}%），临近 OOM 上限！")
                 if r_h.elapsed.total_seconds() >= 5.0:
                     triggers.append(f"🔥 Render MCP 响应过慢：/health 耗时 {r_h.elapsed.total_seconds():.1f} 秒，请检查 CPU 负载（host load={cpu_load:.2f}）！")
+                patrol_hb = hd.get("black_swan_patrol") or {}
+                if patrol_hb.get("patrol_stale") or (patrol_hb and not patrol_hb.get("patrol_alive", True)):
+                    triggers.append("⚠️ 死人开关告警：Render 实时黑天鹅巡检线程中断/心跳超时，请立即检查！")
         except Exception as exc:
             triggers.append(f"🔥 Render MCP 服务无法连接/超时（{str(exc)[:60]}），可能正在重启或异常！")
 

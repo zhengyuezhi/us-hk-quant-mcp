@@ -231,11 +231,48 @@ def recommend_long_short(
         return _wrap_v4({}, source="v5_long_short_engine", started_ts=t0, error_code="LONG_SHORT_ERROR", warnings=[str(exc)])
 
 
+def push_feishu_risk_alert(
+    event_category: str,
+    severity: str,
+    relation: str,
+    headline: str,
+    source_url: str,
+    event_cluster_id: str = "",
+    dry_run: bool = False,
+) -> str:
+    """v5.7.0 四道锁飞书突发首报工具（仅供 Muse 在核实重大官方/双源突发事件时调用）：
+    - event_category: GEOPOLITICAL_WAR | ENERGY_STRAIT_SHOCK | US_POLICY_TARIFF | CENTRAL_BANK_MACRO | SYSTEMIC_CREDIT_LIQUIDITY | MARKET_CRASH_CIRCUIT
+    - severity: ELEVATED | HIGH | CRITICAL | RESOLVED
+    - relation: NEW_EVENT | ESCALATION | DEESCALATION
+    - headline: 8~180 字客观事实摘要（严禁传闻/单源猜测）
+    - source_url: 必须为 http/https 主流媒体或官方一手链接
+    - event_cluster_id: 可选事件聚类 ID，与系统巡检共享去重指纹
+    - dry_run: True 时仅演练校验与审计不实际发群（默认 False）
+    """
+    t0 = time.perf_counter()
+    try:
+        from quant_studio.ops.realtime_alert_engine import get_realtime_alert_engine
+
+        res = get_realtime_alert_engine().push_muse_first_report(
+            event_category=event_category,
+            severity=severity,
+            relation=relation,
+            headline=headline,
+            source_url=source_url,
+            event_cluster_id=event_cluster_id,
+            dry_run=dry_run,
+        )
+        return _wrap_v4(res, source="v5_realtime_feishu_alert", started_ts=t0)
+    except Exception as exc:
+        return _wrap_v4({}, source="v5_realtime_feishu_alert", started_ts=t0, error_code="FEISHU_ALERT_ERROR", warnings=[str(exc)])
+
+
 def register_v4_tools(mcp) -> None:
-    """将交易台级工具（含 v5.6.0 做多/做空双边推荐）无损注册到 FastMCP 实例。"""
+    """将交易台级工具（含 v5.6.0 做多/做空双边推荐 + v5.7.0 四道锁实时飞书首报）无损注册到 FastMCP 实例。"""
     mcp.tool()(get_position_lifecycle)
     mcp.tool()(evaluate_position_actions)
     mcp.tool()(get_risk_budget)
     mcp.tool()(get_chain_lead_lag_signals)
     mcp.tool()(get_pit_alpha_snapshot)
     mcp.tool()(recommend_long_short)
+    mcp.tool()(push_feishu_risk_alert)
