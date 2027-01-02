@@ -607,6 +607,18 @@ else:
         st.markdown("---")
         st.subheader("🛡️ 机构级组合尾部风险、相关性与流动性门禁")
         w_map = {k: v / max(tot_mv_usd, 1e-6) for k, v in mv_usd_map.items()}
+        # v5.5.2 同步 MCP 行业集中度穿透审计（含港股主题链 Fallback）
+        try:
+            from quant_studio.analytics.rebalance_blotter import audit_sector_concentration
+
+            sec_rep = audit_sector_concentration(w_map)
+            if sec_rep.sector_weights:
+                sec_summary = " ｜ ".join(f"**{k}** `{v}%`" for k, v in sec_rep.sector_weights.items())
+                st.markdown(f"🏭 **行业集中度穿透（与 MCP 同口径）**：{sec_summary}")
+                for sw in sec_rep.warnings:
+                    st.warning(f"⚠️ {sw}")
+        except Exception:
+            pass
         risk_rep = evaluate_portfolio_risk(ohlcv_hist, w_map, total_mv_usd=tot_mv_usd, hkd_per_usd=fx_rates["HKD"])
 
         if risk_rep is None:

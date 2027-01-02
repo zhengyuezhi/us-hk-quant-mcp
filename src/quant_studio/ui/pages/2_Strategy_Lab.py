@@ -245,7 +245,7 @@ with tab1:
                 fig.add_trace(go.Scatter(x=eq_net.index, y=eq_net, name="策略净值（扣真实税费）", line=dict(color="#00E676", width=2.2)))
                 fig.add_trace(go.Scatter(x=eq_gross.index, y=eq_gross, name="策略毛净值（未扣费）", line=dict(color="#2962FF", dash="dot")))
                 fig.add_trace(go.Scatter(x=eq_bh.index, y=eq_bh, name=f"{sym} 买入持有", line=dict(color="#848E9C", width=1.5)))
-                fig.update_layout(title=f"{sym} · {bt_strat} 净值对比（T+1 严格无前视 · 来源 {health.source}）")
+                fig.update_layout(title=f"{sym} · {bt_strat} 净值对比（T+1 次日开盘价成交 · 严格无前视 · 来源 {health.source}）")
                 st.plotly_chart(style_terminal_chart(fig, height=400), width="stretch")
 
 # ==================== Tab 2: Walk-Forward 防过拟合 + DSR 多重检验审计 + 蒙特卡洛 ====================

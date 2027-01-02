@@ -3,30 +3,29 @@ import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import quant_studio as _qs_root
 import quant_studio.analytics.action_ticket as _at_mod
+import quant_studio.analytics.fundamental_quality as _fq_mod
 import quant_studio.analytics.fusion_engine as _fe_mod
+import quant_studio.data.alt_fundamentals as _altf_mod
+import quant_studio.data.cn_free_feeds as _cn_mod
+import quant_studio.data.fundamentals as _fund_mod
+import quant_studio.data.geo_politics as _geo_mod
 import quant_studio.data.hk_sentiment as _hk_sent_mod
 import quant_studio.data.news_events as _nw_ev_mod
 import quant_studio.data.sec_edgar as _sec_mod
+import quant_studio.ui.shared_cache as _sc_mod
+import quant_studio.ui.theme as _th_mod
 
-_need_sc_reload = False
-if getattr(_at_mod, "_ACTION_TICKET_REV", 0) < 6:
-    importlib.reload(_at_mod)
-if getattr(_fe_mod, "_FUSION_ENGINE_REV", 0) < 3:
-    importlib.reload(_fe_mod)
-    _need_sc_reload = True
-if getattr(_hk_sent_mod, "_HK_SENTIMENT_REV", 0) < 3:
-    importlib.reload(_hk_sent_mod)
-    _need_sc_reload = True
-if getattr(_nw_ev_mod, "_NEWS_EVENTS_REV", 0) < 2:
-    importlib.reload(_nw_ev_mod)
-    _need_sc_reload = True
-if getattr(_sec_mod, "_SEC_EDGAR_REV", 0) < 2:
-    importlib.reload(_sec_mod)
-    _need_sc_reload = True
-if _need_sc_reload:
-    import quant_studio.ui.shared_cache as _sc_mod
-    importlib.reload(_sc_mod)
+if getattr(_qs_root, "APP_VERSION", "") != "5.5.2" or getattr(_sc_mod, "_SHARED_CACHE_REV", 0) < 5:
+    for _m in (
+        _qs_root, _cn_mod, _geo_mod, _altf_mod, _fund_mod, _fq_mod,
+        _nw_ev_mod, _hk_sent_mod, _sec_mod, _at_mod, _fe_mod, _th_mod, _sc_mod,
+    ):
+        try:
+            importlib.reload(_m)
+        except Exception:
+            pass
 
 import pandas as pd
 import plotly.express as px

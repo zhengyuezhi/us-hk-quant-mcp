@@ -373,6 +373,7 @@ def render_page_header(
 ) -> None:
     """渲染统一的机构终端顶部指挥栏（含呼吸状态灯 + 全站统一 as_of/来源/休市日口径条）。"""
     from datetime import datetime, timedelta, timezone
+    from quant_studio import MODEL_VERSION
     from quant_studio.config.market_calendar import MarketCalendar
 
     cst = timezone(timedelta(hours=8))
@@ -401,7 +402,7 @@ def render_page_header(
                 <div class="qs-title">{title}</div>
                 <div class="qs-subtitle">{subtitle}</div>
                 <div style="font-size:0.74rem;color:#94A3B8;margin-top:6px;font-family:'JetBrains Mono',monospace;">
-                    🕒 as_of: {as_of_str} ｜ 来源: {data_source} ｜ {cal_tag}
+                    🕒 as_of: {as_of_str} ｜ 来源: {data_source} ｜ {cal_tag} ｜ 🏷️ {MODEL_VERSION}
                 </div>
             </div>
             <div>{badge_html}</div>

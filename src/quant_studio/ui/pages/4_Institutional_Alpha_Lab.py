@@ -61,7 +61,7 @@ render_admin_gate(sidebar_key="inst_alpha_pwd", require_login=True)
 render_page_header(
     title="Institutional Alpha & Forecast Desk · 机构级预测与风控实验室",
     subtitle="三重障碍策略预测 × 证据归因瀑布图 × 正交因子 ICIR 门禁 × 树状 HERC × 实盘滑点对账",
-    badge_text="INSTITUTIONAL DESK v4.8.0 · LIVE",
+    badge_text=f"INSTITUTIONAL DESK v{__import__('quant_studio').APP_VERSION} · LIVE",
     badge_level="green",
     data_source="Tencent/Yahoo · Fail-Closed Fusion + Institutional Snapshot",
 )
@@ -294,6 +294,14 @@ with tab_fc:
             top_reason=rep.supporting_evidence[0].label_cn if rep.supporting_evidence else "",
             top_risk=rep.risk_evidence[0].label_cn if rep.risk_evidence else "",
         )
+        _oos_ev = rep.oos_validation or {}
+        if _oos_ev.get("p_tp_pct") is not None:
+            st.caption(
+                f"📐 **三分类净期望值 EV 拆解（与 MCP 同口径）**："
+                f"`P_TP = {_oos_ev['p_tp_pct']}%` ｜ `P_SL = {_oos_ev['p_sl_pct']}%` ｜ "
+                f"`P_到期 = {_oos_ev['p_expiry_pct']}%`（到期均 R `{_oos_ev.get('e_r_given_expiry', 0.0):+.3f}R`）｜ "
+                f"扣费净期望 `EV = {rep.expected_value_r:+.3f}R`"
+            )
 
         g_col, cone_col = st.columns([1, 1.5])
         with g_col:

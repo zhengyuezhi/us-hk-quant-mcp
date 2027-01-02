@@ -410,7 +410,17 @@ if not active_radar and _live_r and _live_r.get("_error"):
 if active_radar:
     st_score = int(active_radar.get("stress_score", 25))
     rlvl = str(active_radar.get("risk_level", "NORMAL"))
-    haircut_pct = int(round(float(active_radar.get("position_haircut", 1.0)) * 100))
+    geo_haircut = float(active_radar.get("position_haircut", 1.0))
+    haircut_pct = int(round(geo_haircut * 100))
+    # v5.5.2 与 MCP run_macro_hmm_regime 统一综合仓位上限口径：rule_position_multiplier × geo_haircut
+    _rule_mult = 1.0
+    try:
+        _reg_home = cached_market_regime()
+        if _reg_home is not None:
+            _rule_mult = float(_reg_home.position_multiplier)
+    except Exception:
+        pass
+    combined_cap_pct = int(round(max(0.25, min(1.0, _rule_mult * geo_haircut)) * 100))
     sess_state = str(active_radar.get("session_state") or "LIVE")
     freeze_new = bool(active_radar.get("freeze_new_entries", False))
     audit_req = bool(active_radar.get("existing_position_audit_required", False))
@@ -419,7 +429,8 @@ if active_radar:
     srcs = " / ".join(active_radar.get("sources_used") or ["金十实时快讯", "US新闻专线"])
     ts_str = active_radar.get("fetched_bjt") or active_radar.get("generated_at_utc") or "实时"
     r_info_col.caption(
-        f"每 2 分钟自动同步（本次抓取 `{ts_str} BJT` · 时段 `{sess_state}`）｜ 风险指数：**{st_score}/100**（`{rlvl}` · 连续仓位上限 `{haircut_pct}%` · 来源：{srcs}）"
+        f"每 2 分钟自动同步（`{ts_str} BJT` · 时段 `{sess_state}`）｜ 风险指数：**{st_score}/100**（`{rlvl}`）"
+        f"｜ 地缘折算 `{haircut_pct}%` × 宏观规则 `{int(round(_rule_mult * 100))}%` → **综合仓位上限 `{combined_cap_pct}%`**（来源：{srcs}）"
     )
     if freeze_new or rlvl == "HIGH_ALERT":
         action_banner = "⛔ **已冻结新开仓**" + (" ｜ ⚠️ **需执行存量持仓跳空/对冲体检**" if audit_req else "")
